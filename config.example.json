@@ -41,7 +41,27 @@
   "policy": {
     "only_free": true,
     "require_probe_pass": true,
-    "max_attempts": 2
+    "max_attempts": 2,
+    "weights": {
+      "newest": 0.35,
+      "success": 0.25,
+      "latency": 0.2,
+      "context_fit": 0.1,
+      "manual": 0.1,
+      "target_latency_ms": 5000,
+      "recent_fail_window_seconds": 600
+    },
+    "penalties": {
+      "rate_limit": 0.5,
+      "recent_fail": 0.3
+    },
+    "breaker": {
+      "min_samples": 5,
+      "error_rate": 0.6,
+      "cooldown_seconds": 120,
+      "max_cooldown_seconds": 900,
+      "probe_window_seconds": 15
+    }
   },
   "schedule": {
     "discover_seconds": 1800,

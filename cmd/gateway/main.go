@@ -661,6 +661,27 @@ func cmdInit(args []string) error {
 	}
 
 	cfg := config.Sample()
+	// Spell the tuning knobs out in the example so they are discoverable; the
+	// values come from the routing defaults themselves, not from a copy.
+	w := router.DefaultWeights()
+	b := pool.DefaultBreakerPolicy()
+	cfg.Policy.Weights = &config.WeightsConfig{
+		Newest: w.Newest, Success: w.Success, Latency: w.Latency,
+		ContextFit: w.ContextFit, Manual: w.Manual,
+		TargetLatencyMS:         w.TargetLatencyMS,
+		RecentFailWindowSeconds: int(w.RecentFailWindow / time.Second),
+	}
+	cfg.Policy.Penalties = &config.PenaltiesConfig{
+		RateLimit: w.PenaltyRateLimit, RecentFail: w.PenaltyRecentFail,
+	}
+	cfg.Policy.Breaker = &config.BreakerConfig{
+		MinSamples:         b.MinSamples,
+		ErrorRate:          b.ErrorRate,
+		CooldownSeconds:    int(b.BaseCooldown / time.Second),
+		MaxCooldownSeconds: int(b.MaxCooldown / time.Second),
+		ProbeWindowSeconds: int(b.ProbeWindow / time.Second),
+	}
+
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
