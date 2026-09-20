@@ -160,10 +160,27 @@ failover:   request mock/alpha:free → 429 → served by mock/beta:free
 理由是它零配额，能把每日 50 次额度全部留给真实流量；扫 `trust_l1: false` 则严格回到
 “必须真实调用通过”。该选择已写入 README 的配置说明。
 
-## 7. 下一步（M2）
+## 7. M2 完成情况（2026-09-20）
 
-1. OpenAI 入口补全：`tools`/`tool_choice`/`response_format` 的处理与回归用例（FR-6.1/6.5/6.6）。
-2. 路由打分：新近度/成功率/延迟的加权打分与网页可调的权重（FR-5.1 完整式）。
-3. 熔断：模型级 + 源级滑动窗口与半开探测（FR-5.4）。
-4. 请求级统计回写：成功率/p50/p95/TTFT 滚动窗口（FR-4.2），作为打分输入。
-5. 用官方 `openai` SDK 做冒烟验收（AT-4/AT-5）。
+M2 里程碑（OpenAI 入口补完 + 路由打分 + 熔断 + 统计回写）完成：
+
+| M2 项 | 结果 | 证据 |
+|---|---|---|
+| 请求能力门控（FR-5.2 / FR-6.1） | ✅ 解析 `tools`/`tool_choice`/`response_format` 与消息内容，得出"需工具 / 需视觉 / 需 JSON / 需上下文"；不满足的模型**直接被过滤**（不再只是打分排序） | `TestRequestCapabilitiesFilterCandidates`；演示第 8 步：普通请求选最新模型，带 tools 的请求自动跳过它 |
+| 路由打分（FR-5.1 完整式） | ✅ `internal/router`：`score = w_new·新近度 + w_success·成功率 + w_latency·延迟 + w_ctx·上下文余量 + w_manual·人工权重 − p_ratelimit·限流率 − p_recentfail·近期失败`；权重/惩罚全部可在 `config.json` 调整，固定场景（pinned）优先，显式指定的模型提到最前 | `internal/router` 12 个用例：新近度默认胜出、改权重后成功率/人工权重可翻盘、限流惩罚可翻盘、上下文余量项有效、未验证模型默认排除 |
+| 请求统计回写（FR-4.2） | ✅ 每次真实请求记录 calls/success/failures/rate_limited/client_errors、延迟与 TTFT 环形样本（保留 32 个，可算真实 p50/p95，非估算）；窗口 24h 滚动 | `TestSuccessRecordsLatencyAndTTFT`、`TestStatsCountOutcomes`；`gateway pool` 新增 CALLS/OK%/p50 列 |
+| 熔断（FR-5.4） | ✅ 模型级：最小样本数 + 错误率阈值开启，冷却指数退避（2m→15m 封顶），半开探测窗口限制只放行一批；成功即恢复；4xx（请求自身问题）**不计入**熔断。源级：由各条目标本聚合的错误率避开整源，且不会把可用源全部避开 | `internal/pool/stats_test.go` 8 个用例（含半开窗口、退避增长、客户端错误不计）、`TestClientErrorsDoNotCountAgainstTheModel`、`TestUnhealthySourceIsAvoided` |
+| 官方 SDK 冒烟（AT-4/AT-5） | ✅ `make sdk-smoke`：用官方 `openai` Python SDK 跑非流式、流式、`/v1/models`、工具调用四项，并验证路由头（`X-Gateway-Model`/`Attempts`/`Request-Id`）可达 SDK 用户 | `scripts/sdk-smoke.py`，四项全部 PASS |
+| 未知字段处理（FR-6.9） | ✅ 保留白名单之外的字段继续透传，但记入 debug 日志，避免"静默行为差异" | `unknownRequestFields` + 请求路径日志 |
+
+**修掉的一个真实缺陷（并发与预算）**：探测预算原先在 worker goroutine 内消耗，`concurrency > 1` 时"谁花掉当日最后一个名额"由 goroutine 调度决定而不是队列优先级 —— 实测出现过最旧的模型抢在次新模型之前被探测。现改为在派发循环中按队列顺序**预留**名额，若 L1 已给出结论则**退还**，兼顾确定性与不浪费配额。回归测试 `TestBudgetFollowsQueueOrderNotScheduling`（4 条目/预算 3/并发 2 × 10 轮）经验证在旧实现下会失败（第 4 轮即复现），修复后连续 5 轮 `-race` 通过。
+
+**M2 与需求的对应关系**：FR-5.1 的公式已全部落地，其中 `w_ctx` 语义定为**上下文余量**（余量越大得分越高，避免把小请求送给刚刚够用的窗口）；`policy.require_probe_pass=false` 时才允许未验证模型参与路由（默认不允许）。
+
+## 8. 下一步（M3）
+
+1. Anthropic 入口 `/v1/messages`（含 SSE 事件双向映射）、`anthropic-version` 透传（FR-6.2/6.3/6.7），`internal/sse` 已就位。
+2. 工具调用在两个协议间的映射与回归（FR-6.6）。
+3. 协议选择策略：能直通则不翻译（FR-6.4）。
+4. `internal/sse` 与 CLI 层的单元测试补齐（目前分别由 M3 翻译器与演示脚本覆盖）。
+5. 流式下的预算/限速交互复测（流式请求重试边界已有测试，但还未覆盖 Anthropic 事件流）。

@@ -12,7 +12,7 @@
 | 依赖 | **零第三方依赖**（仅标准库）——引入依赖需有明确理由 |
 | 部署形态 | 单进程、单二进制（`bin/gateway`） |
 | 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
-| 状态 | **M1 已完成**（多源抓取 → 探测 → 池 → 持久化 + CLI），下一个里程碑 M2 |
+| 状态 | **M2 已完成**（打分路由 / 熔断 / 请求统计 / SDK 冒烟），下一个里程碑 M3（Anthropic 兼容） |
 
 ## 环境
 
@@ -33,7 +33,8 @@ cmd/gateway/          服务与 CLI：serve / discover / probe / pool / check-ke
 cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练流式与故障转移）
 internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
 internal/config/      config.json 加载、默认值、校验、环境变量覆盖
-internal/pool/        池条目、状态机、探测队列排序、快照/恢复
+internal/pool/        池条目、状态机、请求统计、熔断、探测队列排序、快照/恢复
+internal/router/      候选打分与排序（FR-5.1）、源级熔断规避
 internal/probe/       探测分级 L0/L1/L2、判定、逆退、每日预算
 internal/upstream/    出站客户端：多 key 轮换、每源速率上限、不转发客户端凭证
 internal/gateway/     OpenAI 入口、模型改写、SSE 透传、首字节前重试
@@ -59,7 +60,8 @@ make demo       # 端到端演示（本地 mock，零上游消耗）
 make init       # 生成 config.json
 make discover   # 真实目录抓取（公开端点，不耗推理额度）
 make probe      # 探测（受每日预算限制，消耗少量额度）
-make pool       # 列出模型池
+make pool       # 列出模型池（含 CALLS/OK%/p50）
+make sdk-smoke  # 用官方 openai SDK 打运行中的网关（先 make serve）
 make check-key  # 查询上游配额（不耗推理额度）
 make serve      # 起服务
 ```
@@ -77,13 +79,17 @@ make serve      # 起服务
 4. **上游错误分级**：网关侧网络故障（DNS/连接/TLS）**不得**降低模型健康状态
    （FR-5.9）。新增错误处理时先问"这是谁的错"。
 5. **状态变更归探测所有**：请求路径只对 429/401/402 做即时反馈（`noteFailure`），
-   其他状态迁移由 `pool.ApplyProbe` 统一处理，便于测试与推理。
+   其他状态迁移由 `pool.ApplyProbe` 统一处理，便于测试与推理。请求结果只进 `Entry.Stats`
+   与熔断器（`pool.RecordOutcome`），不影响探测得来的健康计数。
+6. **路由策略不可硬编码**：打分权重、惩罚、熔断阈值都从 `config.Policy` 流到
+   `router.Weights` / `pool.BreakerPolicy`（见 `routingConfig`），改行为要改配置或默认值，
+   不要在路由路径里写魔法数。
 6. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
    不得在已向客户端写字节后重试（`commit()` 之后一律只记录并终止）。
 7. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
    （`upstream.Mask` 用于展示）；状态文件权限 0600。
 8. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-9. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）。
+9. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`。
 
 ## 上游事实（写代码时的前提）
 

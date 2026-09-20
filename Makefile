@@ -6,7 +6,7 @@ MOCK    := ./cmd/mockupstream
 CONFIG  ?= config.json
 
 .PHONY: help build test race vet fmt tidy demo \
-        init discover probe pool check-key serve mock run clean
+        init discover probe pool check-key serve mock run sdk-smoke clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -52,6 +52,11 @@ check-key: ## Report upstream quota per source (no inference quota)
 
 serve: ## Run the HTTP gateway
 	$(GO) run $(ENTRY) serve -config $(CONFIG)
+
+sdk-smoke: ## Run the official OpenAI SDK against a running gateway (AT-4/AT-5)
+	@test -d .venv-smoke || uv venv .venv-smoke
+	@uv pip install --python .venv-smoke/bin/python -q openai
+	.venv-smoke/bin/python scripts/sdk-smoke.py
 
 mock: ## Run the mock relay alone
 	$(GO) run $(MOCK) -addr 127.0.0.1:9099

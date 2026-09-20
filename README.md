@@ -20,7 +20,12 @@
 | 自动周期任务（抓取 / 探测 / 落盘）+ 手动触发 | ✅ |
 | OpenAI 兼容 `POST /v1/chat/completions`（SSE 真流式）、`GET /v1/models` | ✅ |
 | 首字节前故障转移（429/5xx/超时换模型），网关侧网络故障不惩罚模型 | ✅ |
-| Anthropic `/v1/messages`、网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M2–M4 |
+| 请求能力门控：缺 tools / 视觉 / JSON / 上下文的模型直接不参与 | ✅ |
+| 加权打分路由（新近度/成功率/延迟/上下文余量/人工权重，权重可配） | ✅ |
+| 模型级 + 源级熔断（半开探测、指数退避、4xx 不计入） | ✅ |
+| 请求统计回写（成功率 / p50 / p95 / TTFT） | ✅ |
+| 官方 `openai` SDK 兼容性冒烟 | ✅ |
+| Anthropic `/v1/messages`、网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M3–M4 |
 
 ## 快速开始
 
@@ -65,7 +70,8 @@ X-Request-Id: req_...
 零上游消耗的端到端演示（本地 mock 中转站，覆盖抓取→探测→池→流式→故障转移→重启恢复）：
 
 ```bash
-./scripts/demo.sh
+./scripts/demo.sh          # 端到端：抓取→探测→池→路由→流式→故障转移→重启恢复
+make sdk-smoke             # 另开终端前先 make serve；用官方 openai SDK 验证兼容性
 ```
 
 ## 命令
@@ -92,7 +98,7 @@ gateway init           生成示例 config.json
 | `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
 | `sources[]` | `id`, `type`, `base_url`, `api_key_env`, `extra_api_key_envs`, `enabled`, `rpm_limit`, `free_rules` | 每源一份；**密钥只从环境变量读**，不写进配置文件 |
 | `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels`, `interval_seconds` | 探测策略与**预算** |
-| `policy` | `only_free`, `require_probe_pass`, `max_attempts` | 路由策略；`require_probe_pass` 默认 true |
+| `policy` | `only_free`, `require_probe_pass`, `max_attempts`, `weights`, `penalties`, `breaker` | 路由策略与打分权重；`require_probe_pass` 默认 true |
 | `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |
 
 配置写错会**拒绝启动**并指出具体问题（不静默重建池）。
@@ -160,15 +166,41 @@ internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 翻译预留）
 docs/                 需求文档、M0 报告
 scripts/demo.sh       端到端演示
+scripts/sdk-smoke.py  官方 openai SDK 兼容性冒烟（AT-4/AT-5）
 ```
 
 运行态文件（`state_dir` 下）：
 
 ```
-state/pool.json        模型池（含健康历史，原子写，权限 0600）
+state/pool.json        模型池（含健康史、请求统计、熔断状态；原子写，权限 0600）
 state/budget.json      每源每日探测计数（UTC 零点重置）
 state/backups/         每次覆盖前的带时间戳备份（默认保留 7 份）
 ```
+
+## 路由打分（FR-5.1）
+
+默认权重下**新近度是单项最大权重**，但不再是唯一规则：
+
+```
+score = 0.35·新近度 + 0.25·成功率 + 0.20·延迟 + 0.10·上下文余量 + 0.10·人工权重
+        − 0.50·限流率 − 0.30·近期失败
+```
+
+- 硬门控先执行：探测状态（默认仅 available/degraded）、请求所需能力（tools / 视觉 / JSON）、
+  上下文长度、熔断器状态、源级错误率；**未验证的模型默认不参与**。
+- 固定（pinned）永远最前；客户端显式指定的模型会被提到最前，其余作为故障转移后备。
+- 成功率在打分时用拉普拉斯平滑（无记录按 0.5），避免新模型因缺样本被永久压底；
+  `gateway pool` 显示的 OK% 是真实比值，便于运维判断。
+- 全部系数在 `config.json` 的 `policy.weights` / `policy.penalties` 中调整；
+  给出该对象即**整体覆盖**默认值（因此可以把某项设为 0 关闭）。
+
+## 熔断（FR-5.4）
+
+- 模型级：样本数 ≥ `min_samples` 且错误率 ≥ `error_rate` → 打开；冷却 2m→15m 指数退避；
+  到期进入半开窗口只放行一批探测，成功即关闭，失败则加倍冷却。
+- 请求自身的 4xx（例如某模型不支持某参数）计入 `client_errors`，**不**触发熔断，仍会换模型重试。
+- 源级：按各条目标本聚合的错误率避开整个源；但若所有源都不健康，仍保留候选以避免全体不可用。
+- 网关侧传输失败（DNS/连接/TLS）不计入任何统计，也不改状态（FR-5.9）。
 
 ## 环境要求
 

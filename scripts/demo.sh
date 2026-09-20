@@ -48,13 +48,18 @@ cat > "$CFG" <<EOF
   }],
   "probe": {
     "enabled": true,
-    "daily_l2_limit_per_source": 2,
+    "daily_l2_limit_per_source": 3,
     "concurrency": 2,
     "trust_l1": true,
     "levels": ["L0", "L1", "L2"],
     "interval_seconds": 300
   },
-  "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 }
+  "policy": {
+    "only_free": true,
+    "require_probe_pass": true,
+    "max_attempts": 2,
+    "breaker": { "min_samples": 3, "error_rate": 0.6, "cooldown_seconds": 30 }
+  }
 }
 EOF
 cat "$CFG"
@@ -77,7 +82,7 @@ step "2. pool: everything is a candidate — nothing serves before probing (FR-5
 step "3. probe: L0 -> L1 (no quota) -> L2, stopping at the daily budget (FR-3)"
 "$BIN/gateway" probe -config "$CFG" -force
 
-step "4. pool: the 429'd model is degraded, the rest are available, one hit the budget"
+step "4. pool: the 429'd model is degraded, one candidate hit the budget"
 "$BIN/gateway" pool -config "$CFG"
 
 step "5. persistence: state on disk, with a timestamped backup (FR-12.2/12.3)"
@@ -103,19 +108,35 @@ curl -sS -N -H 'Content-Type: application/json' \
     printf '%s  %s\n' "$(date +%H:%M:%S.%3N)" "${line:0:110}"
   done
 
-step "7. failover: the newest free model answers 429, the next one serves (FR-5.3)"
+step "7. failover: a 429 on the first choice falls through to the next (FR-5.3)"
 curl -sS -D "$WORK/failover.headers" -H 'Content-Type: application/json' \
   -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":"hi"}]}' \
   "http://$GW_ADDR/v1/chat/completions" | python3 -m json.tool
-grep -iE '^(HTTP/|x-gateway-)' "$WORK/failover.headers"
+printf '%s\n' "$(grep -iE '^(HTTP/|x-gateway-)' "$WORK/failover.headers")"
 
-step "8. readiness reflects the pool state machine (FR-11.5)"
-curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool
+step "8. capability gating: a tools request skips the newest model (FR-5.2)"
+printf 'plain request  -> '
+curl -sS -D /dev/stderr -o /dev/null -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/chat/completions" 2>&1 | grep -i '^x-gateway-model' | tr -d '\r'
+printf 'tools request  -> '
+curl -sS -D /dev/stderr -o /dev/null -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}' \
+  "http://$GW_ADDR/v1/chat/completions" 2>&1 | grep -i '^x-gateway-model' | tr -d '\r'
 
-step "9. scheduler ran discovery and probing in the background (FR-7)"
+step "9. routing decisions are logged with their score (FR-5.7)"
+grep -E 'route selected' "$WORK/gateway.log" | tail -3
+
+step "10. request outcomes are written back into the pool (FR-4.2)"
+"$BIN/gateway" pool -config "$CFG"
+
+step "11. readiness reflects the pool state machine (FR-11.5)"
+curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool | head -24
+
+step "12. scheduler ran discovery and probing in the background (FR-7)"
 grep -E 'job finished|discovery complete|probe run finished' "$WORK/gateway.log" | head -8
 
-step "10. shutdown, then the pool is still there on the next run (F5)"
+step "13. shutdown, then the pool is still there on the next run (F5)"
 kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null; GW_PID=
 "$BIN/gateway" pool -config "$CFG"
 

@@ -9,4 +9,4 @@
 
 # Editor / OS noise
 *.swp
-.DS_Store
+.DS_Store.venv-smoke/

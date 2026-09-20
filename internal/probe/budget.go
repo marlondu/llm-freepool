@@ -89,6 +89,21 @@ func (b *Budget) Consume(sourceID string, limit int, now time.Time) (allowed boo
 	return true, sb.L2Used
 }
 
+// Refund returns one reserved slot to the budget.
+//
+// The prober reserves a slot when it dispatches an entry (so the budget is
+// spent in priority order, not in goroutine-scheduling order) and refunds it
+// when the entry turned out not to need a paid probe after all.
+func (b *Budget) Refund(sourceID string, now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sb := b.entry(sourceID, now, false)
+	if sb.L2Used > 0 {
+		sb.L2Used--
+	}
+	return sb.L2Used
+}
+
 // Snapshot returns the persistable budget contents.
 func (b *Budget) Snapshot() BudgetData {
 	b.mu.Lock()

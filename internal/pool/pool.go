@@ -159,11 +159,16 @@ type Entry struct {
 	Created       int64  `json:"created,omitempty"` // upstream creation time; drives "newest first"
 	Tools         bool   `json:"tools,omitempty"`
 	Vision        bool   `json:"vision,omitempty"`
+	JSON          bool   `json:"json,omitempty"`
 
 	State       State  `json:"state"`
 	StateReason string `json:"state_reason,omitempty"`
 
 	Health Health `json:"health"`
+
+	// Stats holds real request outcomes; Health holds probe outcomes.
+	Stats   Stats   `json:"stats"`
+	Breaker Breaker `json:"breaker"`
 
 	Manual Manual `json:"manual"`
 
@@ -213,6 +218,7 @@ type Pool struct {
 	mu      sync.RWMutex
 	entries map[string]*Entry
 	policy  Policy
+	breaker BreakerPolicy
 	rev     uint64
 }
 
@@ -229,7 +235,23 @@ func New() *Pool { return NewWithPolicy(DefaultPolicy()) }
 
 // NewWithPolicy returns an empty pool with explicit state-machine thresholds.
 func NewWithPolicy(policy Policy) *Pool {
-	return &Pool{entries: make(map[string]*Entry), policy: policy}
+	p := &Pool{entries: make(map[string]*Entry), policy: policy}
+	p.setBreakerPolicy(DefaultBreakerPolicy())
+	return p
+}
+
+// SetBreakerPolicy installs an explicit circuit-breaker policy (FR-5.4).
+func (p *Pool) SetBreakerPolicy(b BreakerPolicy) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.setBreakerPolicy(b)
+}
+
+// BreakerPolicy returns the pool's breaker policy.
+func (p *Pool) BreakerPolicy() BreakerPolicy {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.breaker
 }
 
 // Policy returns the pool's state-machine policy.
@@ -267,6 +289,7 @@ func (p *Pool) upsertLocked(e Entry, now time.Time) bool {
 	existing.Created = e.Created
 	existing.Tools = e.Tools
 	existing.Vision = e.Vision
+	existing.JSON = e.JSON
 	existing.Source = e.Source
 	existing.UpdatedAt = now
 	return false
@@ -532,6 +555,7 @@ type SelectOptions struct {
 	OnlyFree   bool
 	NeedTools  bool
 	NeedVision bool
+	NeedJSON   bool
 	MinContext int
 
 	// IncludeUnverified allows candidate/quarantined states in. FR-5.1 requires
@@ -559,6 +583,9 @@ func (p *Pool) Candidates(opts SelectOptions) []Entry {
 			continue
 		}
 		if opts.NeedVision && !e.Vision {
+			continue
+		}
+		if opts.NeedJSON && !e.JSON {
 			continue
 		}
 		if opts.MinContext > 0 && e.ContextLength > 0 && e.ContextLength < opts.MinContext {

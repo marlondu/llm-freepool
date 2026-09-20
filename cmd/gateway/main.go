@@ -36,12 +36,13 @@ import (
 	"llm-api-gateway/internal/gateway"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
+	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/sched"
 	"llm-api-gateway/internal/store"
 	"llm-api-gateway/internal/upstream"
 )
 
-var version = "0.2.0-m1"
+var version = "0.3.0-m2"
 
 const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
 
@@ -295,6 +296,7 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 			Created:       m.Created,
 			Tools:         m.SupportsTools(),
 			Vision:        m.SupportsVision(),
+			JSON:          m.SupportsJSON(),
 			State:         state,
 		}
 		if p.Upsert(e) {
@@ -395,6 +397,46 @@ func discoveredState(cfg config.Config) pool.State {
 		return pool.StateCandidate
 	}
 	return pool.StateAvailable
+}
+
+// routingConfig maps the policy section onto the router and breaker defaults.
+// A missing sub-object means "use the defaults"; a present one is taken
+// literally so individual terms can be switched off with 0.
+func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
+	weights := router.DefaultWeights()
+	if w := cfg.Policy.Weights; w != nil {
+		weights.Newest = w.Newest
+		weights.Success = w.Success
+		weights.Latency = w.Latency
+		weights.ContextFit = w.ContextFit
+		weights.Manual = w.Manual
+		weights.TargetLatencyMS = w.TargetLatencyMS
+		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
+	}
+	if p := cfg.Policy.Penalties; p != nil {
+		weights.PenaltyRateLimit = p.RateLimit
+		weights.PenaltyRecentFail = p.RecentFail
+	}
+
+	breaker := pool.DefaultBreakerPolicy()
+	if b := cfg.Policy.Breaker; b != nil {
+		if b.MinSamples > 0 {
+			breaker.MinSamples = b.MinSamples
+		}
+		if b.ErrorRate > 0 {
+			breaker.ErrorRate = b.ErrorRate
+		}
+		if b.CooldownSeconds > 0 {
+			breaker.BaseCooldown = time.Duration(b.CooldownSeconds) * time.Second
+		}
+		if b.MaxCooldownSeconds > 0 {
+			breaker.MaxCooldown = time.Duration(b.MaxCooldownSeconds) * time.Second
+		}
+		if b.ProbeWindowSeconds > 0 {
+			breaker.ProbeWindow = time.Duration(b.ProbeWindowSeconds) * time.Second
+		}
+	}
+	return weights, breaker
 }
 
 // --- probing ---
@@ -529,14 +571,30 @@ func cmdPool(args []string) error {
 	}
 
 	fmt.Printf("%d of %d entries (states: %s)\n", len(entries), p.Len(), formatCounts(p.CountByState()))
-	fmt.Printf("%-52s %-12s %-22s %-9s %-6s %s\n", "MODEL", "STATE", "FREE EVIDENCE", "CTX", "TOOLS", "NEXT PROBE")
+	fmt.Printf("%-46s %-12s %-22s %-8s %-6s %-6s %-6s %s\n",
+		"MODEL", "STATE", "FREE EVIDENCE", "CTX", "CALLS", "OK%", "p50", "NEXT PROBE")
 	for _, e := range entries {
 		next := "-"
 		if !e.Health.NextProbeAt.IsZero() {
 			next = e.Health.NextProbeAt.UTC().Format("01-02 15:04")
 		}
-		fmt.Printf("%-52s %-12s %-22s %-9d %-6v %s\n",
-			truncate(e.ModelID, 52), e.State, e.FreeEvidence, e.ContextLength, e.Tools, next)
+		ok := "-"
+		if e.Stats.Calls > 0 {
+			// Raw success ratio: the smoothed value is for scoring, and would
+			// misreport a small sample to an operator.
+			ok = fmt.Sprintf("%.0f", 100*float64(e.Stats.Success)/float64(e.Stats.Calls))
+		}
+		p50 := "-"
+		if v := e.Stats.LatencyPercentile(0.5); v > 0 {
+			p50 = fmt.Sprintf("%dms", v)
+		}
+		state := string(e.State)
+		if e.Breaker.State == pool.BreakerOpen {
+			state += "(brk)"
+		}
+		fmt.Printf("%-46s %-12s %-22s %-8d %-6d %-6s %-6s %s\n",
+			truncate(e.ModelID, 46), state, e.FreeEvidence, e.ContextLength,
+			e.Stats.Calls, ok, p50, next)
 	}
 	return nil
 }
@@ -754,12 +812,19 @@ func cmdServe(args []string) error {
 	}
 	defer scheduler.Stop()
 
+	weights, breakerPolicy := routingConfig(cfg)
+	p.SetBreakerPolicy(breakerPolicy)
+	rt := router.New(router.Options{
+		Pool:              p,
+		Weights:           weights,
+		OnlyFree:          cfg.Policy.FreeOnly(),
+		IncludeUnverified: !cfg.Policy.ProbeRequired(),
+		MinSourceSamples:  breakerPolicy.MinSamples,
+		SourceErrorRate:   breakerPolicy.ErrorRate,
+	})
+
 	server := &gateway.Server{
-		Selector: gateway.Selector{
-			Pool:              p,
-			OnlyFree:          cfg.Policy.FreeOnly(),
-			IncludeUnverified: !cfg.Policy.ProbeRequired(),
-		},
+		Router:       rt,
 		Sources:      reg,
 		Pool:         p,
 		Log:          log,

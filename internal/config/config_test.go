@@ -149,6 +149,75 @@ func TestSecretsComeFromEnv(t *testing.T) {
 	}
 }
 
+func TestOptionalPolicySections(t *testing.T) {
+	base := `{"sources": [{"id":"a","type":"openrouter","base_url":"https://x"}]`
+
+	// Absent: routing defaults apply (checked in main through router.DefaultWeights).
+	cfg, err := Load(write(t, base+`}`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Policy.Weights != nil || cfg.Policy.Penalties != nil || cfg.Policy.Breaker != nil {
+		t.Fatalf("optional sections should stay nil when omitted: %+v", cfg.Policy)
+	}
+
+	// Present: taken literally, so a zero weight really disables that term.
+	cfg, err = Load(write(t, base+`,
+		"policy": {
+			"weights": {"newest": 0, "success": 1, "latency": 0.1, "target_latency_ms": 3000},
+			"penalties": {"rate_limit": 2, "recent_fail": 0.5},
+			"breaker": {"min_samples": 3, "error_rate": 0.5, "cooldown_seconds": 30,
+				"max_cooldown_seconds": 300, "probe_window_seconds": 5}
+		}}`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Policy.Weights.Newest != 0 || cfg.Policy.Weights.Success != 1 {
+		t.Fatalf("weights = %+v, want them taken literally", cfg.Policy.Weights)
+	}
+	if cfg.Policy.Breaker.MinSamples != 3 || cfg.Policy.Breaker.ErrorRate != 0.5 {
+		t.Fatalf("breaker = %+v", cfg.Policy.Breaker)
+	}
+}
+
+func TestPolicyValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "negative weight",
+			body: `{"sources": [{"id":"a","type":"openrouter","base_url":"https://x"}],
+				"policy": {"weights": {"newest": -1}}}`,
+			want: "cannot be negative",
+		},
+		{
+			name: "error rate out of range",
+			body: `{"sources": [{"id":"a","type":"openrouter","base_url":"https://x"}],
+				"policy": {"breaker": {"error_rate": 1.5}}}`,
+			want: "within [0,1]",
+		},
+		{
+			name: "cooldown exceeds cap",
+			body: `{"sources": [{"id":"a","type":"openrouter","base_url":"https://x"}],
+				"policy": {"breaker": {"cooldown_seconds": 600, "max_cooldown_seconds": 60}}}`,
+			want: "cannot exceed",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, tc.body))
+			if err == nil {
+				t.Fatal("Load accepted an invalid policy")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestEnvOverrides(t *testing.T) {
 	t.Setenv("GW_PORT", "9999")
 	t.Setenv("GW_BIND", "0.0.0.0")

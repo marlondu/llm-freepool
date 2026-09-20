@@ -35,6 +35,9 @@ func main() {
 		// discovery + free-classification path against the mock.
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[
+		{"id":"mock/plain:free","name":"Mock Plain (free, newest, no tools)","created":9999,"context_length":16384,
+		 "pricing":{"prompt":"0","completion":"0"},"supported_parameters":[],
+		 "architecture":{"input_modalities":["text"]}},
 		{"id":"mock/alpha:free","name":"Mock Alpha (free)","created":2000,"context_length":131072,
 		 "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"],
 		 "architecture":{"input_modalities":["text"]}},

@@ -110,6 +110,92 @@ func cand(id string) pool.Entry {
 	return pool.Entry{ModelID: id, State: pool.StateCandidate, IsFree: true}
 }
 
+func candAt(id string, created int64) pool.Entry {
+	e := cand(id)
+	e.Created = created
+	return e
+}
+
+// TestBudgetFollowsQueueOrderNotScheduling is the regression guard for a real
+// defect: the budget used to be spent inside the probe goroutines, so with
+// concurrency > 1 the lowest-priority entry could win the last daily slot.
+//
+// The shape matters: four candidates with a budget of three and concurrency
+// two puts two entries in the semaphore queue at once, which is where the race
+// showed up in practice.
+func TestBudgetFollowsQueueOrderNotScheduling(t *testing.T) {
+	for attempt := 0; attempt < 10; attempt++ {
+		r := newRelay(t, &relay{noEndpoints: true})
+		pr, p, budget := newProber(t, r,
+			candAt("newest", 4000), candAt("second", 3000),
+			candAt("third", 2000), candAt("oldest", 1000))
+		pr.DailyL2Limit = 3
+		pr.Concurrency = 2
+
+		report := pr.Run(context.Background(), Options{})
+		if report.Probed != 3 || report.SkippedBudget != 1 {
+			t.Fatalf("run %d: report = %+v, want 3 probed and 1 budget-skipped", attempt, report)
+		}
+
+		states := map[string]pool.State{}
+		for _, e := range p.All() {
+			states[e.ModelID] = e.State
+		}
+		for _, model := range []string{"newest", "second", "third"} {
+			if states[model] != pool.StateAvailable {
+				t.Fatalf("run %d: %s should have been probed, states = %v", attempt, model, states)
+			}
+		}
+		if states["oldest"] != pool.StateCandidate {
+			t.Fatalf("run %d: the oldest entry should have been skipped, states = %v", attempt, states)
+		}
+		if used := budget.Used("src", pr.now()); used != 3 {
+			t.Fatalf("run %d: budget used = %d, want 3", attempt, used)
+		}
+	}
+}
+
+// TestBudgetRefund covers the reservation mechanism: an L1 pass must hand the
+// slot back rather than silently consuming quota.
+func TestBudgetRefund(t *testing.T) {
+	b := NewBudget()
+	now := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	b.Consume("s", 5, now)
+	b.Consume("s", 5, now)
+
+	if used := b.Refund("s", now); used != 1 {
+		t.Fatalf("used after one refund = %d, want 1", used)
+	}
+	if used := b.Refund("s", now); used != 0 {
+		t.Fatalf("used after two refunds = %d, want 0", used)
+	}
+	if used := b.Refund("s", now); used != 0 {
+		t.Fatalf("used after an extra refund = %d, want 0 (never negative)", used)
+	}
+}
+
+// TestReservedBudgetIsRefundedWhenL1Decides checks the reservation is only kept
+// when a paid probe actually happens.
+func TestReservedBudgetIsRefundedWhenL1Decides(t *testing.T) {
+	r := newRelay(t, &relay{endpointsFor: map[string]bool{"mock/alpha:free": true}})
+	pr, p, budget := newProber(t, r, cand("mock/alpha:free"))
+
+	report := pr.Run(context.Background(), Options{})
+	if report.ByVerdict[string(pool.VerdictPass)] != 1 {
+		t.Fatalf("report = %+v, want one pass", report)
+	}
+	if r.chatHits.Load() != 0 {
+		t.Fatalf("chat hits = %d, want 0", r.chatHits.Load())
+	}
+	if used := budget.Used("src", pr.now()); used != 0 {
+		t.Fatalf("budget used = %d, want 0 after an L1 verdict", used)
+	}
+	e, _ := p.Get(pool.EntryID("src", "mock/alpha:free"))
+	if e.State != pool.StateAvailable {
+		t.Fatalf("state = %q, want available", e.State)
+	}
+}
+
 // TestL2PassPromotesCandidate is the M1 gate: probing, not discovery, decides
 // what may serve traffic (FR-5.1 rule 5).
 func TestL2PassPromotesCandidate(t *testing.T) {

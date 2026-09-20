@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -73,16 +74,30 @@ func (g *gatedUpstream) handler() http.Handler {
 	return mux
 }
 
-func newTestServer(t *testing.T, upstreamURL string, entries ...pool.Entry) (*Server, *pool.Pool) {
+type testServerOptions struct {
+	upstreamURL string
+	entries     []pool.Entry
+	// strict keeps unverified entries out of routing (the production default).
+	strict bool
+}
+
+func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
 	t.Helper()
 	p := pool.New()
-	for _, e := range entries {
+	for _, e := range opts.entries {
 		p.Upsert(e)
 	}
 	reg := upstream.NewRegistry()
-	reg.Add(upstream.NewSource("src", "test", upstreamURL, []*upstream.Key{upstream.NewKey("k1", "test-key")}, 0))
+	reg.Add(upstream.NewSource("src", "test", opts.upstreamURL,
+		[]*upstream.Key{upstream.NewKey("k1", "test-key")}, 0))
+
+	rt := router.New(router.Options{
+		Pool:              p,
+		Weights:           router.DefaultWeights(),
+		IncludeUnverified: !opts.strict,
+	})
 	return &Server{
-		Selector:     Selector{Pool: p, IncludeUnverified: true},
+		Router:       rt,
 		Sources:      reg,
 		Pool:         p,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -93,7 +108,7 @@ func newTestServer(t *testing.T, upstreamURL string, entries ...pool.Entry) (*Se
 
 func entry(modelID string, created int64, free bool, state pool.State) pool.Entry {
 	return pool.Entry{
-		ID:            "src::" + modelID,
+		ID:            pool.EntryID("src", modelID),
 		Source:        pool.Source{ID: "src", Name: "test", BaseURL: "http://upstream"},
 		ModelID:       modelID,
 		DisplayName:   modelID,
@@ -111,7 +126,10 @@ func TestStreamingIsIncremental(t *testing.T) {
 	mock := httptest.NewServer(g.handler())
 	defer mock.Close()
 
-	srv, _ := newTestServer(t, mock.URL, entry("mock/one:free", 1000, true, pool.StateAvailable))
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: mock.URL,
+		entries:     []pool.Entry{entry("mock/one:free", 1000, true, pool.StateAvailable)},
+	})
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
@@ -192,12 +210,14 @@ func TestFailoverOnRateLimit(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	// "newest first" puts new:free ahead of old:free; force the bad one first by
-	// requesting it explicitly.
-	srv, p := newTestServer(t, mock.URL,
-		entry("mock/old:free", 1000, true, pool.StateAvailable),
-		entry("mock/new:free", 2000, true, pool.StateAvailable),
-	)
+	// Force the bad one first by requesting it explicitly.
+	srv, p := newTestServer(t, testServerOptions{
+		upstreamURL: mock.URL,
+		entries: []pool.Entry{
+			entry("mock/old:free", 1000, true, pool.StateAvailable),
+			entry("mock/new:free", 2000, true, pool.StateAvailable),
+		},
+	})
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
@@ -218,20 +238,24 @@ func TestFailoverOnRateLimit(t *testing.T) {
 		t.Errorf("%s = %q, want mock/new:free", HeaderModel, got)
 	}
 
-	st, ok := p.Get("src::mock/old:free")
+	st, ok := p.Get(pool.EntryID("src", "mock/old:free"))
 	if !ok {
 		t.Fatal("rejected entry missing from pool")
 	}
 	if st.State != pool.StateDegraded {
 		t.Errorf("state of rate-limited entry = %q, want %q", st.State, pool.StateDegraded)
 	}
+	if st.Stats.RateLimited != 1 {
+		t.Errorf("RateLimited = %d, want 1 (FR-4.2 write-back)", st.Stats.RateLimited)
+	}
 }
 
 // TestNoModelInPool checks the structured error path (AT-8).
 func TestNoModelInPool(t *testing.T) {
-	srv, _ := newTestServer(t, "http://127.0.0.1:1")
-	srv.Selector.IncludeUnverified = false
-
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: "http://127.0.0.1:1",
+		strict:      true,
+	})
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
@@ -256,12 +280,14 @@ func TestNoModelInPool(t *testing.T) {
 
 // TestModelListOnlyExposesRoutableModels covers FR-4.6.
 func TestModelListOnlyExposesRoutableModels(t *testing.T) {
-	srv, _ := newTestServer(t, "http://127.0.0.1:1",
-		entry("mock/ready:free", 2000, true, pool.StateAvailable),
-		entry("mock/pending:free", 3000, true, pool.StateCandidate),
-	)
-	srv.Selector.IncludeUnverified = false
-
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: "http://127.0.0.1:1",
+		strict:      true,
+		entries: []pool.Entry{
+			entry("mock/ready:free", 2000, true, pool.StateAvailable),
+			entry("mock/pending:free", 3000, true, pool.StateCandidate),
+		},
+	})
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
@@ -277,5 +303,193 @@ func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	}
 	if len(list.Data) != 1 || list.Data[0].ID != "mock/ready:free" {
 		t.Fatalf("models = %+v, want only mock/ready:free", list.Data)
+	}
+
+	// ?scope=all exposes the raw pool for operators.
+	resp2, err := http.Get(public.URL + "/v1/models?scope=all")
+	if err != nil {
+		t.Fatalf("get scope=all: %v", err)
+	}
+	defer resp2.Body.Close()
+	var all modelList
+	if err := json.NewDecoder(resp2.Body).Decode(&all); err != nil {
+		t.Fatalf("decode scope=all: %v", err)
+	}
+	if len(all.Data) != 2 {
+		t.Fatalf("scope=all models = %d, want 2", len(all.Data))
+	}
+}
+
+// TestRequestCapabilitiesFilterCandidates is FR-5.2: a request that needs tools
+// must not be sent to a model that cannot call them.
+func TestRequestCapabilitiesFilterCandidates(t *testing.T) {
+	var hits []string
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		hits = append(hits, req.Model)
+		_, _ = io.WriteString(w, `{"model":"`+req.Model+`","choices":[{"finish_reason":"stop"}]}`)
+	}))
+	defer mock.Close()
+
+	plain := entry("mock/plain:free", 3000, true, pool.StateAvailable)
+	withTools := entry("mock/tools:free", 1000, true, pool.StateAvailable)
+	withTools.Tools = true
+
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: mock.URL,
+		entries:     []pool.Entry{plain, withTools},
+	})
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","messages":[{"role":"user","content":"hi"}],
+		"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}`
+	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if got := resp.Header.Get(HeaderModel); got != "mock/tools:free" {
+		t.Fatalf("%s = %q, want the tool-capable model even though it is older", HeaderModel, got)
+	}
+	if len(hits) != 1 || hits[0] != "mock/tools:free" {
+		t.Fatalf("upstream saw %v, want only the tool-capable model", hits)
+	}
+
+	// A request without tools keeps the newest model.
+	resp2, err := http.Post(public.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post 2: %v", err)
+	}
+	defer resp2.Body.Close()
+	if got := resp2.Header.Get(HeaderModel); got != "mock/plain:free" {
+		t.Fatalf("%s = %q, want the newest model for a plain request", HeaderModel, got)
+	}
+}
+
+// TestClientErrorsDoNotCountAgainstTheModel covers FR-5.3: a 400 describes the
+// request, so it is recorded as such and the next model still gets a chance.
+func TestClientErrorsDoNotCountAgainstTheModel(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "mock/strict:free" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"unsupported parameter"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"model":"`+req.Model+`","choices":[{"finish_reason":"stop"}]}`)
+	}))
+	defer mock.Close()
+
+	srv, p := newTestServer(t, testServerOptions{
+		upstreamURL: mock.URL,
+		entries: []pool.Entry{
+			entry("mock/strict:free", 2000, true, pool.StateAvailable),
+			entry("mock/lenient:free", 1000, true, pool.StateAvailable),
+		},
+	})
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	// Request the strict model explicitly so it is tried first.
+	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"mock/strict:free","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after failing over", resp.StatusCode)
+	}
+	if got := resp.Header.Get(HeaderModel); got != "mock/lenient:free" {
+		t.Fatalf("%s = %q, want the lenient model", HeaderModel, got)
+	}
+
+	st, _ := p.Get(pool.EntryID("src", "mock/strict:free"))
+	if st.Stats.ClientErrors != 1 {
+		t.Errorf("ClientErrors = %d, want 1", st.Stats.ClientErrors)
+	}
+	if st.Stats.Failures != 0 {
+		t.Errorf("Failures = %d, want 0 (a bad request is not the model's fault)", st.Stats.Failures)
+	}
+	if !p.BreakerAllows(st.ID, time.Now()) {
+		t.Error("a 400 must not open the breaker")
+	}
+}
+
+// TestSuccessRecordsLatencyAndTTFT covers FR-4.2's write-back.
+func TestSuccessRecordsLatencyAndTTFT(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"model":"m","choices":[{"finish_reason":"stop"}]}`)
+	}))
+	defer mock.Close()
+
+	srv, p := newTestServer(t, testServerOptions{
+		upstreamURL: mock.URL,
+		entries:     []pool.Entry{entry("m", 1000, true, pool.StateAvailable)},
+	})
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	st, _ := p.Get(pool.EntryID("src", "m"))
+	if st.Stats.Calls != 1 || st.Stats.Success != 1 {
+		t.Fatalf("stats = %+v, want one success", st.Stats)
+	}
+	if st.Stats.LatencyPercentile(0.5) < 20 {
+		t.Errorf("p50 latency = %d, want >= 20ms", st.Stats.LatencyPercentile(0.5))
+	}
+	if st.Stats.TTFTPercentile(0.5) < 20 {
+		t.Errorf("p50 ttft = %d, want >= 20ms", st.Stats.TTFTPercentile(0.5))
+	}
+	if st.Breaker.State != "" {
+		t.Errorf("breaker = %+v, want closed after a success", st.Breaker)
+	}
+}
+
+// TestTransportFailureDoesNotPenalizeModel is FR-5.9 on the request path.
+func TestTransportFailureDoesNotPenalizeModel(t *testing.T) {
+	srv, p := newTestServer(t, testServerOptions{
+		upstreamURL: "http://127.0.0.1:1", // nothing listens here
+		entries:     []pool.Entry{entry("m", 1000, true, pool.StateAvailable)},
+	})
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	st, _ := p.Get(pool.EntryID("src", "m"))
+	if st.State != pool.StateAvailable {
+		t.Errorf("state = %q, want available (gateway-side fault)", st.State)
+	}
+	if st.Stats.Calls != 0 {
+		t.Errorf("Calls = %d, want 0 (a transport failure is not a model outcome)", st.Stats.Calls)
+	}
+	if st.Breaker.State != "" {
+		t.Errorf("breaker = %+v, want untouched", st.Breaker)
 	}
 }

@@ -48,6 +48,19 @@ func (m Model) SupportsTools() bool {
 	return has(m.SupportedParameters, "tools")
 }
 
+// SupportsJSON reports whether the model advertises structured output.
+//
+// Relays spell this differently ("response_format", "structured_outputs",
+// "json_mode"), so all of them count (FR-6.1 response_format handling).
+func (m Model) SupportsJSON() bool {
+	for _, name := range []string{"response_format", "structured_outputs", "json_mode"} {
+		if has(m.SupportedParameters, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportsVision reports whether the model accepts image input.
 func (m Model) SupportsVision() bool {
 	return has(m.Architecture.InputModalities, "image")

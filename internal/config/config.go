@@ -134,6 +134,39 @@ type Policy struct {
 	// RequireProbePass keeps unverified models out of routing (FR-5.1 rule 5).
 	RequireProbePass *bool `json:"require_probe_pass"`
 	MaxAttempts      int   `json:"max_attempts"`
+
+	// Weights, Penalties and Breaker replace their defaults wholesale when
+	// present: a missing sub-object means "use the defaults", but a present one
+	// is taken literally, so a term can be switched off with 0.
+	Weights   *WeightsConfig   `json:"weights"`
+	Penalties *PenaltiesConfig `json:"penalties"`
+	Breaker   *BreakerConfig   `json:"breaker"`
+}
+
+// WeightsConfig is the routing score configuration (FR-5.1).
+type WeightsConfig struct {
+	Newest                  float64 `json:"newest"`
+	Success                 float64 `json:"success"`
+	Latency                 float64 `json:"latency"`
+	ContextFit              float64 `json:"context_fit"`
+	Manual                  float64 `json:"manual"`
+	TargetLatencyMS         float64 `json:"target_latency_ms"`
+	RecentFailWindowSeconds int     `json:"recent_fail_window_seconds"`
+}
+
+// PenaltiesConfig is the negative half of the score (FR-5.1).
+type PenaltiesConfig struct {
+	RateLimit  float64 `json:"rate_limit"`
+	RecentFail float64 `json:"recent_fail"`
+}
+
+// BreakerConfig is the circuit-breaker policy (FR-5.4).
+type BreakerConfig struct {
+	MinSamples         int     `json:"min_samples"`
+	ErrorRate          float64 `json:"error_rate"`
+	CooldownSeconds    int     `json:"cooldown_seconds"`
+	MaxCooldownSeconds int     `json:"max_cooldown_seconds"`
+	ProbeWindowSeconds int     `json:"probe_window_seconds"`
 }
 
 // FreeOnly reports the effective free-only flag (default true).
@@ -326,6 +359,37 @@ func (c *Config) Validate() error {
 		case "L0", "L1", "L2":
 		default:
 			problems = append(problems, "probe.levels: unknown level "+l)
+		}
+	}
+	if c.Policy.Weights != nil {
+		w := c.Policy.Weights
+		for name, v := range map[string]float64{
+			"newest": w.Newest, "success": w.Success, "latency": w.Latency,
+			"context_fit": w.ContextFit, "manual": w.Manual,
+		} {
+			if v < 0 {
+				problems = append(problems, "policy.weights."+name+" cannot be negative")
+			}
+		}
+		if w.TargetLatencyMS < 0 {
+			problems = append(problems, "policy.weights.target_latency_ms cannot be negative")
+		}
+	}
+	if c.Policy.Penalties != nil {
+		if c.Policy.Penalties.RateLimit < 0 || c.Policy.Penalties.RecentFail < 0 {
+			problems = append(problems, "policy.penalties cannot be negative")
+		}
+	}
+	if c.Policy.Breaker != nil {
+		b := c.Policy.Breaker
+		if b.ErrorRate < 0 || b.ErrorRate > 1 {
+			problems = append(problems, "policy.breaker.error_rate must be within [0,1]")
+		}
+		if b.MinSamples < 0 {
+			problems = append(problems, "policy.breaker.min_samples cannot be negative")
+		}
+		if b.MaxCooldownSeconds > 0 && b.CooldownSeconds > b.MaxCooldownSeconds {
+			problems = append(problems, "policy.breaker.cooldown_seconds cannot exceed max_cooldown_seconds")
 		}
 	}
 	if c.Probe.DailyL2Limit != nil && c.Probe.Limit() < 0 {

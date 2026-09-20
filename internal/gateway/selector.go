@@ -1,16 +1,16 @@
-// Package gateway implements the client-facing HTTP surface: OpenAI-compatible
-// endpoints, model selection, and streaming pass-through (FR-5, FR-6.1, FR-6.4).
 package gateway
 
 import (
-	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"llm-api-gateway/internal/pool"
 )
+
+// Version is reported by /readyz and the startup log.
+const Version = "0.3.0-m2"
 
 // X-Gateway-* diagnostic headers (FR-5.5).
 const (
@@ -20,66 +20,8 @@ const (
 	HeaderRequest  = "X-Request-Id"
 )
 
-// Selector turns a client request into an ordered candidate list.
-type Selector struct {
-	Pool *pool.Pool
-
-	// OnlyFree restricts routing to free models (FR-4.7 alias "free").
-	OnlyFree bool
-
-	// IncludeUnverified lets candidate/quarantined entries through. It is the
-	// negation of policy.require_probe_pass and defaults to off, so a newly
-	// discovered model cannot serve traffic before a probe passes (FR-5.1
-	// rule 5).
-	IncludeUnverified bool
-}
-
-// Candidates resolves the requested model into candidates, newest first.
-//
-// A concrete, routable model is tried first when the client named one that is
-// in the pool; otherwise the request falls back to the newest free model — the
-// behaviour that removes manual model switching (G2/FR-4.7).
-func (s Selector) Candidates(ctx context.Context, requested string) []pool.Entry {
-	if s.Pool == nil {
-		return nil
-	}
-
-	all := s.Pool.Candidates(pool.SelectOptions{
-		OnlyFree:          s.OnlyFree,
-		IncludeUnverified: s.IncludeUnverified,
-	})
-	if len(all) == 0 {
-		return nil
-	}
-
-	requested = strings.TrimSpace(requested)
-	if requested == "" || requested == "auto" || requested == "free" || requested == "free:newest" {
-		if requested == "free" || requested == "free:newest" {
-			filtered := make([]pool.Entry, 0, len(all))
-			for _, e := range all {
-				if e.IsFree {
-					filtered = append(filtered, e)
-				}
-			}
-			if len(filtered) > 0 {
-				return filtered
-			}
-		}
-		return all
-	}
-
-	// Explicit model: put exact matches first, keep the rest as fallbacks.
-	matches := make([]pool.Entry, 0, len(all))
-	others := make([]pool.Entry, 0, len(all))
-	for _, e := range all {
-		if e.ModelID == requested || e.Canonical == requested {
-			matches = append(matches, e)
-			continue
-		}
-		others = append(others, e)
-	}
-	return append(matches, others...)
-}
+// ErrNoCandidate is returned when the pool cannot serve a request.
+var ErrNoCandidate = errors.New("no available model in pool")
 
 // modelListEntry is the OpenAI /v1/models item shape (FR-4.6).
 type modelListEntry struct {
@@ -95,15 +37,17 @@ type modelList struct {
 }
 
 // ModelsHandler serves GET /v1/models from the pool.
+//
+// Only routable entries are listed unless ?scope=all is passed: the model list
+// is what clients pick from, so advertising an unverified model would invite
+// failures (FR-4.6).
 func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
-	// Only verified entries are returned by /v1/models unless the caller asks
-	// for the raw pool (FR-4.6). The pool's own IncludeUnverified flag is
-	// deliberately not applied here: the model list is a user-facing contract.
-	opts := pool.SelectOptions{OnlyFree: s.Selector.OnlyFree}
+	opts := s.Router.Options()
+	sel := pool.SelectOptions{OnlyFree: opts.OnlyFree}
 	if r.URL.Query().Get("scope") == "all" {
-		opts.IncludeUnverified = true
+		sel.IncludeUnverified = true
 	}
-	entries := s.Selector.Pool.Candidates(opts)
+	entries := opts.Pool.Candidates(sel)
 
 	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries))}
 	for _, e := range entries {
@@ -161,5 +105,4 @@ func errorTypeFor(status int) string {
 
 func attemptsHeader(n int) string { return strconv.Itoa(n) }
 
-// ErrNoCandidate is returned when the pool cannot serve a request.
-var ErrNoCandidate = fmt.Errorf("no available model in pool")
+func trimSpace(s string) string { return strings.TrimSpace(s) }

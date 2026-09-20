@@ -212,6 +212,16 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 			continue
 		}
 
+		// Reserve the daily quota slot in queue order, before dispatching. Doing
+		// it inside the worker would let goroutine scheduling decide who gets
+		// the last slot, so the lowest-priority entry could win it.
+		if allowed, _ := p.Budget.Consume(entry.Source.ID, p.DailyL2Limit, started); !allowed {
+			mu.Lock()
+			report.SkippedBudget++
+			mu.Unlock()
+			continue
+		}
+
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(entry pool.Entry) {
@@ -224,6 +234,7 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 			stopReason, isStopped := stopped[entry.Source.ID]
 			mu.Unlock()
 			if isStopped {
+				p.Budget.Refund(entry.Source.ID, started)
 				mu.Lock()
 				report.SkippedSource++
 				report.StoppedSource[entry.Source.ID] = stopReason
@@ -270,13 +281,18 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 
 // probeOne runs the level ladder for a single entry and folds the outcome into
 // the pool. The returned string is "" or the reason the entry was skipped.
+//
+// The caller has already reserved one budget slot for this entry; unused slots
+// are refunded so a free L1 pass does not consume quota.
 func (p *Prober) probeOne(ctx context.Context, entry pool.Entry, opts Options) (Result, pool.Effect, string) {
 	res := Result{EntryID: entry.ID, SourceID: entry.Source.ID, ModelID: entry.ModelID}
+	refund := func() { p.Budget.Refund(entry.Source.ID, p.clock()) }
 
 	if p.hasLevel(LevelL0) {
 		if outcome, ok := checkMetadata(entry, p.clock()); !ok {
 			outcome.Level = LevelL0
 			effect, _ := p.Pool.ApplyProbe(entry.ID, outcome)
+			refund()
 			return fill(res, outcome, effect), effect, ""
 		}
 	}
@@ -288,21 +304,18 @@ func (p *Prober) probeOne(ctx context.Context, entry pool.Entry, opts Options) (
 		// the entry falls through to a real call.
 		if !inconclusive && (outcome.Verdict != pool.VerdictPass || p.TrustL1) {
 			effect, _ := p.Pool.ApplyProbe(entry.ID, outcome)
+			refund()
 			return fill(res, outcome, effect), effect, ""
 		}
 	}
 
 	if !p.hasLevel(LevelL2) {
+		refund()
 		return res, pool.Effect{}, "level"
 	}
 
-	now := p.clock()
-	allowed, _ := p.Budget.Consume(entry.Source.ID, p.DailyL2Limit, now)
-	if !allowed {
-		return res, pool.Effect{}, "budget"
-	}
-
-	outcome := p.probeL2(ctx, entry, now)
+	// The slot reserved by the caller is now spent for real.
+	outcome := p.probeL2(ctx, entry, p.clock())
 	effect, _ := p.Pool.ApplyProbe(entry.ID, outcome)
 	return fill(res, outcome, effect), effect, ""
 }
