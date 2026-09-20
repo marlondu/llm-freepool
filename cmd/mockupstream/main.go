@@ -1,0 +1,120 @@
+// Command mockupstream is a throwaway OpenAI-compatible relay used to exercise
+// the gateway without spending upstream quota (M0 spike, later: integration
+// tests in M1+).
+//
+//	go run ./cmd/mockupstream -addr 127.0.0.1:9099
+//
+// It streams SSE chunks with a delay, and can be told to return 429 for a
+// specific model so failover can be demonstrated:
+//
+//	go run ./cmd/mockupstream -fail-model mock/old:free
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:9099", "listen address")
+	chunks := flag.Int("chunks", 4, "number of SSE chunks to emit")
+	delay := flag.Duration("delay", 150*time.Millisecond, "delay between chunks")
+	failModel := flag.String("fail-model", "", "model id that always returns 429")
+	flag.Parse()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) {
+		// A catalog shaped like OpenRouter's, so the gateway exercises its real
+		// discovery + free-classification path against the mock.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+		{"id":"mock/alpha:free","name":"Mock Alpha (free)","created":2000,"context_length":131072,
+		 "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"],
+		 "architecture":{"input_modalities":["text"]}},
+		{"id":"mock/beta:free","name":"Mock Beta (free)","created":1000,"context_length":32768,
+		 "pricing":{"prompt":"0","completion":"0.0"},"supported_parameters":["tools","temperature"],
+		 "architecture":{"input_modalities":["text","image"]}},
+		{"id":"mock/paid-newest","name":"Mock Paid (newest overall)","created":9000,"context_length":200000,
+		 "pricing":{"prompt":"0.000003","completion":"0.000015"},"supported_parameters":["tools"],
+		 "architecture":{"input_modalities":["text"]}}
+		]}`))
+	})
+	mux.HandleFunc("POST /chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if *failModel != "" && req.Model == *failModel {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"mock rate limited","type":"rate_limit_error"}}`))
+			log.Printf("429 for %s", req.Model)
+			return
+		}
+
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"id":      "chatcmpl-mock",
+				"object":  "chat.completion",
+				"created": time.Now().Unix(),
+				"model":   req.Model,
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": "mock response from " + req.Model},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]int{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+
+		for i := 1; i <= *chunks; i++ {
+			payload := map[string]any{
+				"id":      "chatcmpl-mock",
+				"object":  "chat.completion.chunk",
+				"created": time.Now().Unix(),
+				"model":   req.Model,
+				"choices": []map[string]any{{
+					"index":         0,
+					"delta":         map[string]any{"content": fmt.Sprintf("chunk-%d ", i)},
+					"finish_reason": nil,
+				}},
+			}
+			b, _ := json.Marshal(payload)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+			time.Sleep(*delay)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+		log.Printf("streamed %d chunks for %s", *chunks, req.Model)
+	})
+
+	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Printf("mock upstream on http://%s (fail-model=%q)", *addr, *failModel)
+		if err := srv.ListenAndServe(); err != nil {
+			log.Fatal(err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	_ = srv.Close()
+}

@@ -1,0 +1,12 @@
+# Build artifacts
+/bin/
+/tmp/
+
+# Local state and secrets
+/state/
+*.local.json
+.env
+
+# Editor / OS noise
+*.swp
+.DS_Store
