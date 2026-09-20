@@ -8,20 +8,23 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/probe"
+	"llm-api-gateway/internal/upstream"
 )
 
 // Server is the client-facing HTTP surface.
 type Server struct {
 	Selector     Selector
-	Upstream     *Upstream
+	Sources      *upstream.Registry
 	Log          *slog.Logger
 	MaxAttempts  int
 	MaxBodyBytes int64
 
-	// Pool is used for state feedback after upstream failures.
+	// Pool receives state feedback after upstream failures.
 	Pool *pool.Pool
 }
 
@@ -112,7 +115,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		resp, err := s.Upstream.Do(r.Context(), "/chat/completions", payload, r.Header)
+		resp, err := s.Sources.Do(r.Context(), cand.Source.ID, "/chat/completions", payload, r.Header)
 		if err != nil {
 			lastErr = err
 			s.Log.Warn("upstream dial failed", "model", cand.ModelID, "attempt", attempted, "err", err)
@@ -178,11 +181,16 @@ func (s *Server) noteFailure(cand pool.Entry, status int, msg string) {
 	if s.Pool == nil {
 		return
 	}
-	switch status {
-	case http.StatusTooManyRequests:
+	// A 429 or an auth rejection is the model's or the source's problem. Other
+	// statuses are logged but left alone here: the probe cycle owns transitions,
+	// so one bad request cannot quarantine a healthy model.
+	switch probe.ClassifyStatus(status) {
+	case pool.VerdictRateLimited:
 		s.Pool.SetState(cand.ID, pool.StateDegraded, "rate limited: "+truncate(msg, 200))
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case pool.VerdictUnauthorized:
 		s.Pool.SetState(cand.ID, pool.StateQuarantined, "unauthorized: check source api key")
+	case pool.VerdictQuotaExhausted:
+		s.Pool.SetState(cand.ID, pool.StateDegraded, "source quota exhausted: "+truncate(msg, 200))
 	}
 }
 
@@ -231,6 +239,15 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// readBounded drains at most n bytes of an error body for reporting.
+func readBounded(r io.Reader, n int64) string {
+	b, err := io.ReadAll(io.LimitReader(r, n))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // --- middleware ---

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# M1 end-to-end demo: discovery -> free classification -> pool persistence ->
+# probing (L0/L1/L2 under a budget) -> state machine -> serving -> streaming ->
+# failover, all against the local mock relay so no upstream quota is spent.
+#
+#   ./scripts/demo.sh
+#
+# Requires: go on PATH, curl, python3 (only for pretty-printing JSON).
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+MOCK_ADDR=127.0.0.1:9099
+GW_ADDR=127.0.0.1:8790
+BIN="$ROOT/bin"
+WORK="$ROOT/tmp/m1"
+CFG="$WORK/config.json"
+export PATH="$PATH:/usr/local/go/bin"
+
+rm -rf "$WORK"
+mkdir -p "$BIN" "$WORK"
+
+cleanup() {
+  [[ -n "${GW_PID:-}" ]] && kill "$GW_PID" 2>/dev/null
+  [[ -n "${MOCK_PID:-}" ]] && kill "$MOCK_PID" 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+step() { printf '\n=== %s ===\n' "$1"; }
+
+step "build"
+go build -o "$BIN/mockupstream" ./cmd/mockupstream || exit 1
+go build -o "$BIN/gateway" ./cmd/gateway || exit 1
+
+step "config (probe budget deliberately small to show the guard)"
+cat > "$CFG" <<EOF
+{
+  "state_dir": "$WORK/state",
+  "server": { "bind": "127.0.0.1", "port": 8790 },
+  "sources": [{
+    "id": "mock",
+    "name": "Mock relay",
+    "type": "openai_compatible",
+    "base_url": "http://$MOCK_ADDR",
+    "rpm_limit": 60
+  }],
+  "probe": {
+    "enabled": true,
+    "daily_l2_limit_per_source": 2,
+    "concurrency": 2,
+    "trust_l1": true,
+    "levels": ["L0", "L1", "L2"],
+    "interval_seconds": 300
+  },
+  "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 }
+}
+EOF
+cat "$CFG"
+
+step "start mock relay (3 chunks / 400ms; 429 for mock/alpha:free)"
+"$BIN/mockupstream" -addr "$MOCK_ADDR" -chunks 3 -delay 400ms -fail-model 'mock/alpha:free' \
+  >"$WORK/mock.log" 2>&1 &
+MOCK_PID=$!
+for _ in $(seq 1 50); do
+  curl -sf "http://$MOCK_ADDR/models" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+step "1. discover: fetch the catalog and keep only free models (FR-2)"
+"$BIN/gateway" discover -config "$CFG"
+
+step "2. pool: everything is a candidate — nothing serves before probing (FR-5.1 rule 5)"
+"$BIN/gateway" pool -config "$CFG"
+
+step "3. probe: L0 -> L1 (no quota) -> L2, stopping at the daily budget (FR-3)"
+"$BIN/gateway" probe -config "$CFG" -force
+
+step "4. pool: the 429'd model is degraded, the rest are available, one hit the budget"
+"$BIN/gateway" pool -config "$CFG"
+
+step "5. persistence: state on disk, with a timestamped backup (FR-12.2/12.3)"
+ls -l "$WORK/state" | tail -n +2
+printf 'backups: '
+ls -1 "$WORK/state/backups" | tr '\n' ' '
+printf '\n'
+
+step "6. serve and stream: timestamps show ~400ms gaps (NFR-1)"
+"$BIN/gateway" serve -config "$CFG" -discover-on-start -probe-on-start \
+  >"$WORK/gateway.log" 2>&1 &
+GW_PID=$!
+for _ in $(seq 1 60); do
+  curl -sf "http://$GW_ADDR/healthz" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+curl -sS -N -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/chat/completions" |
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    printf '%s  %s\n' "$(date +%H:%M:%S.%3N)" "${line:0:110}"
+  done
+
+step "7. failover: the newest free model answers 429, the next one serves (FR-5.3)"
+curl -sS -D "$WORK/failover.headers" -H 'Content-Type: application/json' \
+  -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/chat/completions" | python3 -m json.tool
+grep -iE '^(HTTP/|x-gateway-)' "$WORK/failover.headers"
+
+step "8. readiness reflects the pool state machine (FR-11.5)"
+curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool
+
+step "9. scheduler ran discovery and probing in the background (FR-7)"
+grep -E 'job finished|discovery complete|probe run finished' "$WORK/gateway.log" | head -8
+
+step "10. shutdown, then the pool is still there on the next run (F5)"
+kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null; GW_PID=
+"$BIN/gateway" pool -config "$CFG"
+
+printf '\nlogs and state: %s\n' "$WORK"

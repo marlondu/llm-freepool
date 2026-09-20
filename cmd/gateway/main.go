@@ -1,160 +1,789 @@
-// Command gateway is the llm-api-gateway server (M0 spike build).
+// Command gateway is the llm-api-gateway server and CLI.
 //
-// It discovers free models from a relay catalog, keeps them in a pool, and
-// serves an OpenAI-compatible endpoint that routes to the newest free model.
+// Subcommands:
+//
+//	gateway                 serve the compatible API (default)
+//	gateway discover        fetch catalogs, refresh the free-model pool
+//	gateway probe           verify pooled models and update their state
+//	gateway pool            list the model pool
+//	gateway check-key       report upstream quota for each source
+//	gateway init            write a sample config.json
 //
 // Examples:
 //
-//	# one-shot discovery against the real OpenRouter catalog (no key needed)
-//	go run ./cmd/gateway -discover
-//
-//	# serve, pointing upstream at the local mock relay
-//	go run ./cmd/mockupstream &
-//	go run ./cmd/gateway -upstream http://127.0.0.1:9099 -discover-on-start
-//
-//	curl -N -H 'Content-Type: application/json' \
-//	  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}' \
-//	  http://127.0.0.1:8787/v1/chat/completions
+//	gateway init -config config.json
+//	gateway discover -config config.json
+//	gateway probe -config config.json -max 5
+//	gateway pool -config config.json -state available
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"llm-api-gateway/internal/catalog"
+	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/gateway"
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/store"
+	"llm-api-gateway/internal/upstream"
 )
 
-var version = "0.0.0-m0"
+var version = "0.2.0-m1"
+
+const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
+
+usage: gateway [command] [flags]
+
+commands:
+  serve        run the HTTP gateway (default)
+  discover     fetch catalogs and refresh the pool
+  probe        probe pooled models and update their state
+  pool         list the model pool
+  check-key    report upstream quota per source
+  init         write a sample config.json
+
+run "gateway <command> -h" for the flags of a command.`
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	var (
-		addr            = flag.String("addr", "127.0.0.1:8787", "listen address")
-		sourceBase      = flag.String("source-base", catalog.DefaultBaseURL, "catalog/API base URL (includes /api/v1)")
-		upstreamBase    = flag.String("upstream", "", "upstream base URL for inference (defaults to -source-base)")
-		apiKeyEnv       = flag.String("api-key-env", "OPENROUTER_API_KEY", "env var holding the upstream API key")
-		models          = flag.String("models", "", "comma-separated model ids to seed the pool instead of discovering")
-		stateFlag       = flag.String("state", "available", "pool state for discovered models: available|candidate")
-		onlyFree        = flag.Bool("only-free", true, "restrict routing to free models")
-		discover        = flag.Bool("discover", false, "fetch the catalog, print free models, and exit")
-		checkKey        = flag.Bool("check-key", false, "query the relay for API key quota and exit")
-		discoverOnStart = flag.Bool("discover-on-start", true, "run discovery once at startup")
-		refresh         = flag.Duration("refresh", 30*time.Minute, "catalog refresh interval (0 disables)")
-		topN            = flag.Int("top", 10, "how many newest free models to print with -discover")
-		logFormat       = flag.String("log-format", "text", "log format: text|json")
-		maxAttempts     = flag.Int("max-attempts", 2, "max upstream attempts per request")
-	)
-	flag.Parse()
-
-	log := newLogger(*logFormat)
-	slog.SetDefault(log)
-
-	apiKey := os.Getenv(*apiKeyEnv)
-	if *upstreamBase == "" {
-		*upstreamBase = *sourceBase
+func run(args []string) error {
+	command := "serve"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		command = args[0]
+		args = args[1:]
 	}
 
-	client := catalog.NewClient(*sourceBase, apiKey)
-	policy := catalog.FreePolicy{EnableNameRule: false}
-
-	if *discover {
-		return printDiscovery(context.Background(), client, policy, *topN)
+	switch command {
+	case "serve":
+		return cmdServe(args)
+	case "discover":
+		return cmdDiscover(args)
+	case "probe":
+		return cmdProbe(args)
+	case "pool":
+		return cmdPool(args)
+	case "check-key":
+		return cmdCheckKey(args)
+	case "init":
+		return cmdInit(args)
+	case "help", "-h", "--help":
+		fmt.Println(usage)
+		return nil
+	case "version":
+		fmt.Println(version)
+		return nil
+	default:
+		fmt.Println(usage)
+		return fmt.Errorf("unknown command %q", command)
 	}
-	if *checkKey {
-		return printKeyInfo(context.Background(), client)
+}
+
+// --- shared flags ---
+
+type commonFlags struct {
+	configPath string
+	logFormat  string
+	stateDir   string
+	// Synthetic single-source mode, used by scripts and tests when there is no
+	// config file yet.
+	sourceBase string
+	apiKeyEnv  string
+	sourceID   string
+}
+
+func addCommon(fs *flag.FlagSet, cf *commonFlags, withSynthetic bool) {
+	fs.StringVar(&cf.configPath, "config", "", "path to config.json (defaults to ./config.json when present)")
+	fs.StringVar(&cf.logFormat, "log-format", "text", "log format: text|json")
+	fs.StringVar(&cf.stateDir, "state-dir", "", "override the state directory")
+	if withSynthetic {
+		fs.StringVar(&cf.sourceBase, "source-base", "", "override the first source's base URL (synthetic mode)")
+		fs.StringVar(&cf.apiKeyEnv, "api-key-env", "OPENROUTER_API_KEY", "env var holding the API key (synthetic mode)")
+		fs.StringVar(&cf.sourceID, "source-id", "src", "source id used in synthetic mode")
+	}
+}
+
+// loadConfig resolves the configuration: an explicit -config, or ./config.json,
+// or a synthetic single-source config built from flags.
+func loadConfig(cf commonFlags, log logger) (config.Config, error) {
+	path := cf.configPath
+	if path == "" {
+		if _, err := os.Stat("config.json"); err == nil {
+			path = "config.json"
+		}
 	}
 
-	p := pool.New()
-	state := parseState(*stateFlag, log)
+	var cfg config.Config
+	if path != "" {
+		loaded, err := config.Load(path)
+		if err != nil {
+			return config.Config{}, err
+		}
+		cfg = loaded
+		log.Info("config loaded", "path", path, "sources", len(cfg.Sources))
+	} else {
+		base := cf.sourceBase
+		if base == "" {
+			base = catalog.DefaultBaseURL
+		}
+		cfg = config.Default()
+		cfg.Sources = []config.Source{{
+			ID:        cf.sourceID,
+			Name:      "synthetic",
+			Type:      config.TypeOpenRouter,
+			BaseURL:   base,
+			APIKeyEnv: cf.apiKeyEnv,
+		}}
+		log.Info("no config file; using synthetic single-source config", "base_url", base)
+	}
+
+	cfg.ApplyEnvOverrides()
+	if cf.stateDir != "" {
+		cfg.StateDir = cf.stateDir
+	}
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
+// buildRegistry turns configured sources into an upstream registry, resolving
+// credentials from the environment only (FR-10.2).
+func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string) {
+	reg := upstream.NewRegistry()
+	var missing []string
+
+	for _, s := range cfg.Sources {
+		secrets := s.Secrets()
+		keys := make([]*upstream.Key, 0, len(secrets))
+		for i, secret := range secrets {
+			keys = append(keys, upstream.NewKey(fmt.Sprintf("%s-key%d", s.ID, i+1), secret.Value))
+		}
+		if len(keys) == 0 && len(s.KeyEnvs()) > 0 {
+			missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, strings.Join(s.KeyEnvs(), ", ")))
+		}
+
+		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
+		for name, value := range s.ExtraHeaders {
+			if src.Headers == nil {
+				src.Headers = map[string][]string{}
+			}
+			src.Headers.Set(name, value)
+		}
+		src.Disabled = !s.IsEnabled()
+		reg.Add(src)
+
+		log.Info("source registered",
+			"id", s.ID, "type", s.Type, "base_url", s.BaseURL,
+			"keys", len(keys), "enabled", s.IsEnabled(), "rpm_limit", s.RPM)
+	}
+	return reg, missing
+}
+
+// --- state persistence ---
+
+type stateFiles struct {
+	dir    string
+	pool   string
+	budget string
+}
+
+func statePaths(dir string) stateFiles {
+	return stateFiles{
+		dir:    dir,
+		pool:   filepath.Join(dir, "pool.json"),
+		budget: filepath.Join(dir, "budget.json"),
+	}
+}
+
+func restoreState(paths stateFiles, p *pool.Pool, budget *probe.Budget, log logger) error {
+	var poolData pool.StateData
+	err := store.Load(paths.pool, &poolData)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		log.Info("no pool state yet; starting empty", "path", paths.pool)
+	case err != nil:
+		// A recovery or a total loss is important enough to warn about, but it
+		// must not stop the gateway from serving (NFR-2).
+		log.Warn("pool state problem", "path", paths.pool, "err", err)
+		fallthrough
+	default:
+		if len(poolData.Entries) > 0 {
+			p.Restore(poolData.Entries)
+			log.Info("pool restored", "entries", len(poolData.Entries), "path", paths.pool)
+		}
+	}
+
+	var budgetData probe.BudgetData
+	err = store.Load(paths.budget, &budgetData)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		log.Warn("probe budget problem", "path", paths.budget, "err", err)
+	default:
+		budget.Restore(budgetData)
+	}
+
+	return nil
+}
+
+// persistState writes pool and budget state, skipping unchanged pools.
+func persistState(paths stateFiles, p *pool.Pool, budget *probe.Budget, lastRev *uint64, log logger, force bool) uint64 {
+	rev := p.Revision()
+	if !force && rev == *lastRev {
+		return rev
+	}
+	if err := store.Save(paths.pool, p.Snapshot(), store.DefaultBackups); err != nil {
+		log.Error("failed to persist pool", "err", err)
+		return rev
+	}
+	if err := store.Save(paths.budget, budget.Snapshot(), store.DefaultBackups); err != nil {
+		log.Error("failed to persist probe budget", "err", err)
+	}
+	*lastRev = rev
+	return rev
+}
+
+// --- discovery ---
+
+// discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
+func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
+	client := &catalog.Client{
+		BaseURL: s.BaseURL,
+		APIKey:  sourceKey(s),
+		HTTP:    upstream.NewHTTPClient(),
+	}
+	policy := catalog.FreePolicy{
+		Allowlist:          s.FreeRules.Allowlist,
+		Denylist:           s.FreeRules.Denylist,
+		EnableNameRule:     s.FreeRules.EnableNameRule,
+		DenyNonZeroRequest: s.FreeRules.DenyPaidRequest,
+	}
+
+	models, evidence, err := client.DiscoverFree(ctx, policy)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	for _, m := range models {
+		e := pool.Entry{
+			ID:            pool.EntryID(s.ID, m.ID),
+			Source:        pool.Source{ID: s.ID, Name: s.Name, BaseURL: s.BaseURL, Disabled: !s.IsEnabled()},
+			ModelID:       m.ID,
+			DisplayName:   m.Name,
+			Canonical:     m.Canonical(),
+			IsFree:        true,
+			FreeEvidence:  string(evidence[m.ID]),
+			ContextLength: m.ContextLength,
+			Created:       m.Created,
+			Tools:         m.SupportsTools(),
+			Vision:        m.SupportsVision(),
+			State:         state,
+		}
+		if p.Upsert(e) {
+			inserted++
+		} else {
+			updated++
+		}
+	}
+	return inserted, updated, len(models), nil
+}
+
+// sourceKey returns the first configured credential for a source.
+func sourceKey(s config.Source) string {
+	secrets := s.Secrets()
+	if len(secrets) == 0 {
+		return ""
+	}
+	return secrets[0].Value
+}
+
+func cmdDiscover(args []string) error {
+	fs := flag.NewFlagSet("discover", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, true)
+	jsonOut := fs.Bool("json", false, "emit the result as JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+	paths := statePaths(cfg.StateDir)
+
+	p := pool.NewWithPolicy(pool.DefaultPolicy())
+	budget := probe.NewBudget()
+	if err := restoreState(paths, p, budget, log); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	state := discoveredState(cfg)
+	type result struct {
+		Source   string `json:"source"`
+		Free     int    `json:"free"`
+		Inserted int    `json:"inserted"`
+		Updated  int    `json:"updated"`
+		Error    string `json:"error,omitempty"`
+	}
+	results := make([]result, 0, len(cfg.Sources))
+
+	for _, s := range cfg.Sources {
+		if !s.IsEnabled() {
+			log.Info("source disabled; skipping", "source", s.ID)
+			continue
+		}
+		inserted, updated, free, err := discoverSource(ctx, log, cfg, s, p, state)
+		r := result{Source: s.ID, Free: free, Inserted: inserted, Updated: updated}
+		if err != nil {
+			r.Error = err.Error()
+			log.Warn("discovery failed", "source", s.ID, "err", err)
+		} else {
+			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated)
+		}
+		results = append(results, r)
+	}
+
+	var rev uint64
+	persistState(paths, p, budget, &rev, log, true)
+
+	counts := p.CountByState()
+	if *jsonOut {
+		data, _ := json.MarshalIndent(map[string]any{
+			"sources": results, "pool_size": p.Len(), "by_state": counts,
+		}, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	fmt.Printf("pool: %d entries\n", p.Len())
+	for _, r := range results {
+		if r.Error != "" {
+			fmt.Printf("  %-16s ERROR %s\n", r.Source, r.Error)
+			continue
+		}
+		fmt.Printf("  %-16s free=%-4d new=%-4d updated=%-4d\n", r.Source, r.Free, r.Inserted, r.Updated)
+	}
+	fmt.Printf("states: %s\n", formatCounts(counts))
+	return nil
+}
+
+// discoveredState decides what state freshly discovered models get. When
+// probing is on, they are candidates until a probe passes (FR-5.1 rule 5).
+func discoveredState(cfg config.Config) pool.State {
+	if cfg.Probe.IsEnabled() && cfg.Policy.ProbeRequired() {
+		return pool.StateCandidate
+	}
+	return pool.StateAvailable
+}
+
+// --- probing ---
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, true)
+	force := fs.Bool("force", false, "probe even entries that are not due yet")
+	max := fs.Int("max", 0, "maximum number of entries to probe (0 = no cap)")
+	sourceID := fs.String("source", "", "limit probing to one source id")
+	jsonOut := fs.Bool("json", false, "emit the report as JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+	paths := statePaths(cfg.StateDir)
+
+	p := pool.NewWithPolicy(pool.DefaultPolicy())
+	budget := probe.NewBudget()
+	if err := restoreState(paths, p, budget, log); err != nil {
+		return err
+	}
+
+	reg, missing := buildRegistry(cfg, log)
+	for _, m := range missing {
+		log.Warn("no credentials for source; probes will be unauthenticated", "source", m)
+	}
+
+	pr := &probe.Prober{
+		Pool:         p,
+		Registry:     reg,
+		Budget:       budget,
+		Log:          log,
+		HTTPClient:   upstream.NewHTTPClient(),
+		Concurrency:  cfg.Probe.Concurrency,
+		Timeout:      cfg.ProbeTimeout(),
+		DailyL2Limit: cfg.Probe.Limit(),
+		TrustL1:      cfg.Probe.TrustL1Enabled(),
+		Levels:       cfg.Probe.Levels,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	report := pr.Run(ctx, probe.Options{Force: *force, Max: *max, SourceID: *sourceID})
+
+	var rev uint64
+	persistState(paths, p, budget, &rev, log, true)
+
+	if *jsonOut {
+		data, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	fmt.Printf("probed %d of %d considered in %dms (budget-skipped %d, source-skipped %d)\n",
+		report.Probed, report.Considered, report.DurationMS, report.SkippedBudget, report.SkippedSource)
+	if len(report.ByVerdict) > 0 {
+		fmt.Println("verdicts:")
+		for verdict, n := range report.ByVerdict {
+			fmt.Printf("  %-16s %d\n", verdict, n)
+		}
+	}
+	if len(report.Results) > 0 {
+		fmt.Println("results:")
+		for _, r := range report.Results {
+			detail := r.Evidence
+			if detail == "" {
+				detail = r.Error
+			}
+			fmt.Printf("  %-8s %-46s %-14s %s\n", r.Level, truncate(r.ModelID, 46), r.Verdict, truncate(detail, 60))
+		}
+	}
+	for source, reason := range report.StoppedSource {
+		fmt.Printf("stopped source %s: %s\n", source, reason)
+	}
+	fmt.Printf("states: %s\n", formatCounts(p.CountByState()))
+	return nil
+}
+
+// --- pool listing ---
+
+func cmdPool(args []string) error {
+	fs := flag.NewFlagSet("pool", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	stateFilter := fs.String("state", "", "filter by state (available|candidate|degraded|quarantined|disabled)")
+	sourceFilter := fs.String("source", "", "filter by source id")
+	freeOnly := fs.Bool("free", false, "only free models")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+	paths := statePaths(cfg.StateDir)
+
+	p := pool.NewWithPolicy(pool.DefaultPolicy())
+	budget := probe.NewBudget()
+	if err := restoreState(paths, p, budget, log); err != nil {
+		return err
+	}
+
+	entries := p.All()
+	kept := entries[:0]
+	for _, e := range entries {
+		if *stateFilter != "" && string(e.State) != *stateFilter {
+			continue
+		}
+		if *sourceFilter != "" && e.Source.ID != *sourceFilter {
+			continue
+		}
+		if *freeOnly && !e.IsFree {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	entries = kept
+
+	if *jsonOut {
+		data, _ := json.MarshalIndent(map[string]any{
+			"count": len(entries), "by_state": p.CountByState(), "entries": entries,
+		}, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	fmt.Printf("%d of %d entries (states: %s)\n", len(entries), p.Len(), formatCounts(p.CountByState()))
+	fmt.Printf("%-52s %-12s %-22s %-9s %-6s %s\n", "MODEL", "STATE", "FREE EVIDENCE", "CTX", "TOOLS", "NEXT PROBE")
+	for _, e := range entries {
+		next := "-"
+		if !e.Health.NextProbeAt.IsZero() {
+			next = e.Health.NextProbeAt.UTC().Format("01-02 15:04")
+		}
+		fmt.Printf("%-52s %-12s %-22s %-9d %-6v %s\n",
+			truncate(e.ModelID, 52), e.State, e.FreeEvidence, e.ContextLength, e.Tools, next)
+	}
+	return nil
+}
+
+// --- key check ---
+
+func cmdCheckKey(args []string) error {
+	fs := flag.NewFlagSet("check-key", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, true)
+	sourceID := fs.String("source", "", "only check this source id")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var failed int
+	for _, s := range cfg.Sources {
+		if *sourceID != "" && s.ID != *sourceID {
+			continue
+		}
+		if !s.IsEnabled() {
+			fmt.Printf("%-16s disabled\n", s.ID)
+			continue
+		}
+
+		client := &catalog.Client{BaseURL: s.BaseURL, APIKey: sourceKey(s), HTTP: upstream.NewHTTPClient()}
+		info, err := client.GetKey(ctx)
+		if err != nil {
+			// Not every relay exposes /key; that is not fatal.
+			fmt.Printf("%-16s key check unavailable: %v\n", s.ID, err)
+			failed++
+			continue
+		}
+		fmt.Printf("%-16s label=%s free_tier=%v remaining=%.4f limit=%.4f\n",
+			s.ID, info.Label, info.IsFreeTier, info.LimitRemaining, info.Limit)
+	}
+	if failed > 0 && failed == len(cfg.Sources) {
+		return errors.New("no source responded to the key check")
+	}
+	return nil
+}
+
+// --- init ---
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	fs.Parse(args)
+
+	path := cf.configPath
+	if path == "" {
+		path = "config.json"
+	}
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%s already exists; refusing to overwrite", path)
+	}
+
+	cfg := config.Sample()
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s\n", path)
+	return nil
+}
+
+// --- serving ---
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, true)
+	bind := fs.String("bind", "", "listen interface (overrides config)")
+	port := fs.Int("port", 0, "listen port (overrides config)")
+	discoverOnStart := fs.Bool("discover-on-start", true, "run discovery once at startup")
+	probeOnStart := fs.Bool("probe-on-start", false, "run a probe cycle once at startup")
+	seedModels := fs.String("models", "", "comma-separated model ids to seed instead of discovering")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+	if *bind != "" {
+		cfg.Server.Bind = *bind
+	}
+	if *port != 0 {
+		cfg.Server.Port = *port
+	}
+	paths := statePaths(cfg.StateDir)
+
+	p := pool.NewWithPolicy(pool.DefaultPolicy())
+	budget := probe.NewBudget()
+	if err := restoreState(paths, p, budget, log); err != nil {
+		return err
+	}
+
+	reg, missing := buildRegistry(cfg, log)
+	for _, m := range missing {
+		log.Warn("no credentials for source", "source", m)
+	}
+
+	prober := &probe.Prober{
+		Pool:         p,
+		Registry:     reg,
+		Budget:       budget,
+		Log:          log,
+		HTTPClient:   upstream.NewHTTPClient(),
+		Concurrency:  cfg.Probe.Concurrency,
+		Timeout:      cfg.ProbeTimeout(),
+		DailyL2Limit: cfg.Probe.Limit(),
+		TrustL1:      cfg.Probe.TrustL1Enabled(),
+		Levels:       cfg.Probe.Levels,
+	}
+
+	var lastRev uint64
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	seed := func(ctx context.Context) error {
-		if *models != "" {
-			for _, id := range strings.Split(*models, ",") {
+		if *seedModels != "" {
+			for _, id := range strings.Split(*seedModels, ",") {
 				id = strings.TrimSpace(id)
 				if id == "" {
 					continue
 				}
-				p.Upsert(seedEntry(*sourceBase, id, state))
+				s := cfg.Sources[0]
+				p.Upsert(pool.Entry{
+					ID:            pool.EntryID(s.ID, id),
+					Source:        pool.Source{ID: s.ID, Name: s.Name, BaseURL: s.BaseURL},
+					ModelID:       id,
+					DisplayName:   id,
+					Canonical:     id,
+					IsFree:        true,
+					FreeEvidence:  "manual",
+					ContextLength: 0,
+					State:         discoveredState(cfg),
+				})
 			}
-			log.Info("pool seeded from -models", "count", p.Len())
+			log.Info("pool seeded from -models", "entries", p.Len())
 			return nil
 		}
-		return discoverInto(ctx, log, client, policy, p, *sourceBase, state)
+		var total int
+		for _, s := range cfg.Sources {
+			if !s.IsEnabled() {
+				continue
+			}
+			inserted, updated, free, err := discoverSource(ctx, log, cfg, s, p, discoveredState(cfg))
+			if err != nil {
+				log.Warn("discovery failed", "source", s.ID, "err", err)
+				continue
+			}
+			total += free
+			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated)
+		}
+		if total == 0 {
+			return errors.New("no free models discovered from any enabled source")
+		}
+		return nil
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if *discoverOnStart {
 		if err := seed(ctx); err != nil {
-			log.Warn("initial discovery failed; serving with whatever is in the pool", "err", err)
+			log.Warn("initial discovery failed; serving with the restored pool", "err", err)
 		}
 	}
 
 	scheduler := sched.New(log, 50)
-	if *refresh > 0 {
+	if err := scheduler.Add(sched.Job{
+		Name: "discover", Interval: cfg.DiscoveryInterval(), RunOnStart: false,
+		Run: func(ctx context.Context) error { return seed(ctx) },
+	}); err != nil {
+		return err
+	}
+
+	if cfg.Probe.IsEnabled() {
 		if err := scheduler.Add(sched.Job{
-			Name:       "discover",
-			Interval:   *refresh,
-			RunOnStart: false,
+			Name: "probe", Interval: cfg.ProbeInterval(), RunOnStart: *probeOnStart,
 			Run: func(ctx context.Context) error {
-				return discoverInto(ctx, log, client, policy, p, *sourceBase, state)
+				report := prober.Run(ctx, probe.Options{})
+				if report.Probed == 0 && report.Considered == 0 {
+					log.Info("probe cycle: nothing due")
+				}
+				return nil
 			},
 		}); err != nil {
 			return err
 		}
 	}
+
+	if err := scheduler.Add(sched.Job{
+		Name: "persist", Interval: cfg.PersistInterval(), RunOnStart: true,
+		Run: func(ctx context.Context) error {
+			persistState(paths, p, budget, &lastRev, log, false)
+			return nil
+		},
+	}); err != nil {
+		return err
+	}
+
 	if err := scheduler.Start(ctx); err != nil {
 		return err
 	}
 	defer scheduler.Stop()
 
-	srv := &gateway.Server{
+	server := &gateway.Server{
 		Selector: gateway.Selector{
-			Pool:     p,
-			OnlyFree: *onlyFree,
+			Pool:              p,
+			OnlyFree:          cfg.Policy.FreeOnly(),
+			IncludeUnverified: !cfg.Policy.ProbeRequired(),
 		},
-		Upstream:    gateway.NewUpstream(*upstreamBase, apiKey),
-		Pool:        p,
-		Log:         log,
-		MaxAttempts: *maxAttempts,
+		Sources:      reg,
+		Pool:         p,
+		Log:          log,
+		MaxAttempts:  cfg.Policy.MaxAttempts,
+		MaxBodyBytes: cfg.Security.MaxBodyBytes,
 	}
 
 	httpSrv := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.Routes(),
+		Addr:              cfg.Server.Addr(),
+		Handler:           server.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// No WriteTimeout: SSE streams must be allowed to stay open.
+		// No WriteTimeout: SSE streams must stay open (D8).
 	}
 
 	counts := p.CountByState()
 	log.Info("gateway listening",
-		"addr", *addr,
+		"addr", cfg.Server.Addr(),
 		"version", version,
-		"upstream", *upstreamBase,
-		"api_key_set", apiKey != "",
+		"state_dir", cfg.StateDir,
+		"sources", reg.Len(),
 		"pool_size", p.Len(),
 		"pool_available", counts[pool.StateAvailable],
-		"only_free", *onlyFree,
+		"only_free", cfg.Policy.FreeOnly(),
+		"require_probe_pass", cfg.Policy.ProbeRequired(),
 	)
 
 	errCh := make(chan error, 1)
@@ -173,143 +802,7 @@ func run() error {
 	log.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return httpSrv.Shutdown(shutdownCtx)
-}
-
-func newLogger(format string) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
-	if format == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
-	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
-}
-
-func parseState(s string, log *slog.Logger) pool.State {
-	switch s {
-	case string(pool.StateCandidate):
-		return pool.StateCandidate
-	case string(pool.StateAvailable):
-		return pool.StateAvailable
-	default:
-		log.Warn("unknown -state value; using candidate", "state", s)
-		return pool.StateCandidate
-	}
-}
-
-func seedEntry(sourceBase, modelID string, state pool.State) pool.Entry {
-	return pool.Entry{
-		ID:            "src::" + modelID,
-		Source:        pool.Source{ID: "src", Name: "manual", BaseURL: sourceBase},
-		ModelID:       modelID,
-		DisplayName:   modelID,
-		Canonical:     modelID,
-		IsFree:        true,
-		FreeEvidence:  "manual",
-		ContextLength: 0,
-		State:         state,
-	}
-}
-
-// printKeyInfo reports the relay's quota view of the configured key. It costs
-// no inference quota, which makes it the cheapest source health check (FR-1.4).
-func printKeyInfo(ctx context.Context, client *catalog.Client) error {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	info, err := client.GetKey(ctx)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("catalog      : %s\n", client.BaseURL)
-	fmt.Printf("label        : %s\n", info.Label)
-	fmt.Printf("free tier    : %v\n", info.IsFreeTier)
-	fmt.Printf("usage        : %.4f\n", info.Usage)
-	fmt.Printf("limit        : %.4f\n", info.Limit)
-	fmt.Printf("limit remain : %.4f\n", info.LimitRemaining)
-	if info.RateLimit.Requests > 0 {
-		fmt.Printf("rate limit   : %d per %s\n", info.RateLimit.Requests, info.RateLimit.Interval)
-	}
-	return nil
-}
-
-// discoverInto fetches the catalog and refreshes the pool (FR-2.1, FR-2.5).
-func discoverInto(ctx context.Context, log *slog.Logger, client *catalog.Client, policy catalog.FreePolicy, p *pool.Pool, sourceBase string, state pool.State) error {
-	models, evidence, err := client.DiscoverFree(ctx, policy)
-	if err != nil {
-		return err
-	}
-
-	inserted, updated := 0, 0
-	for _, m := range models {
-		e := pool.Entry{
-			ID:            "src::" + m.ID,
-			Source:        pool.Source{ID: "src", Name: "openrouter", BaseURL: sourceBase},
-			ModelID:       m.ID,
-			DisplayName:   m.Name,
-			Canonical:     m.Canonical(),
-			IsFree:        true,
-			FreeEvidence:  string(evidence[m.ID]),
-			ContextLength: m.ContextLength,
-			Created:       m.Created,
-			Tools:         m.SupportsTools(),
-			Vision:        m.SupportsVision(),
-			State:         state,
-		}
-		if p.Upsert(e) {
-			inserted++
-		} else {
-			updated++
-		}
-	}
-
-	counts := p.CountByState()
-	log.Info("discovery complete",
-		"free_models", len(models),
-		"inserted", inserted,
-		"updated", updated,
-		"pool_size", p.Len(),
-		"available", counts[pool.StateAvailable],
-	)
-	return nil
-}
-
-// printDiscovery is the one-shot spike command: it proves outbound HTTPS,
-// JSON parsing, and free classification against the live catalog.
-func printDiscovery(ctx context.Context, client *catalog.Client, policy catalog.FreePolicy, topN int) error {
-	start := time.Now()
-	models, err := client.ListModels(ctx)
-	if err != nil {
-		return err
-	}
-	free := make([]catalog.Model, 0, len(models))
-	evidence := make(map[string]catalog.Rule)
-	for _, m := range models {
-		if ok, rule := catalog.Classify(m, policy); ok {
-			free = append(free, m)
-			evidence[m.ID] = rule
-		}
-	}
-	sort.Slice(free, func(i, j int) bool { return free[i].Created > free[j].Created })
-
-	fmt.Printf("catalog   : %s\n", client.BaseURL)
-	fmt.Printf("fetched   : %d models in %s\n", len(models), time.Since(start).Round(time.Millisecond))
-	fmt.Printf("free      : %d models\n", len(free))
-
-	counts := map[catalog.Rule]int{}
-	for _, r := range evidence {
-		counts[r]++
-	}
-	for r, n := range counts {
-		fmt.Printf("  rule %-24s %d\n", r, n)
-	}
-
-	if topN > len(free) {
-		topN = len(free)
-	}
-	fmt.Printf("\nnewest %d free models:\n", topN)
-	for _, m := range free[:topN] {
-		fmt.Printf("  %-52s ctx=%-8d created=%s tools=%-5v evidence=%s\n",
-			m.ID, m.ContextLength, time.Unix(m.Created, 0).UTC().Format("2006-01-02"), m.SupportsTools(), evidence[m.ID])
-	}
-	return nil
+	err = httpSrv.Shutdown(shutdownCtx)
+	persistState(paths, p, budget, &lastRev, log, true)
+	return err
 }

@@ -11,8 +11,8 @@
 | 语言 | **Go 1.27.1**（`go.mod` 声明 `go 1.27.1`） |
 | 依赖 | **零第三方依赖**（仅标准库）——引入依赖需有明确理由 |
 | 部署形态 | 单进程、单二进制（`bin/gateway`） |
-| 工具链路径 | `/usr/local/go/bin`（若未安装到该处，见下方"环境"） |
-| 状态 | M0 技术验证已通过，进入 M1 |
+| 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
+| 状态 | **M1 已完成**（多源抓取 → 探测 → 池 → 持久化 + CLI），下一个里程碑 M2 |
 
 ## 环境
 
@@ -29,16 +29,21 @@ shell 生效；脚本或 `bash -lc` 需自行加 PATH。
 ## 目录结构
 
 ```
-cmd/gateway/          服务进程：发现、池、路由、OpenAI 兼容入口、周期任务
-cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗地演练流式与故障转移）
-internal/catalog/     目录抓取（FR-2.1）、免费判定规则 R1–R5（FR-2.2）、配额查询（FR-1.4）
-internal/pool/        模型池：条目、状态机、newest-free-first 排序与过滤（FR-4/FR-5.1）
-internal/gateway/     OpenAI 入口、模型改写、SSE 流式透传、首字节前重试（FR-5.3/5.6、FR-6.1）
-internal/sched/       周期任务：互斥、手动触发、运行历史（FR-7.3/7.4/7.7）
+cmd/gateway/          服务与 CLI：serve / discover / probe / pool / check-key / init
+cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练流式与故障转移）
+internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
+internal/config/      config.json 加载、默认值、校验、环境变量覆盖
+internal/pool/        池条目、状态机、探测队列排序、快照/恢复
+internal/probe/       探测分级 L0/L1/L2、判定、逆退、每日预算
+internal/upstream/    出站客户端：多 key 轮换、每源速率上限、不转发客户端凭证
+internal/gateway/     OpenAI 入口、模型改写、SSE 透传、首字节前重试
+internal/sched/       周期任务：互斥、手动触发、运行历史
+internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
 docs/tech-spike.md    M0 技术验证报告与关键发现
-scripts/m0-demo.sh    端到端可复现实验
+config.example.json   参考配置（`gateway init` 会生成同样内容）
+scripts/demo.sh       M1 端到端演示（本地 mock，零上游消耗）
 ```
 
 ## 常用命令
@@ -51,26 +56,34 @@ make race       # go test -race ./...
 make vet        # go vet ./...
 make fmt        # gofmt -l -w .
 make demo       # 端到端演示（本地 mock，零上游消耗）
+make init       # 生成 config.json
 make discover   # 真实目录抓取（公开端点，不耗推理额度）
+make probe      # 探测（受每日预算限制，消耗少量额度）
+make pool       # 列出模型池
 make check-key  # 查询上游配额（不耗推理额度）
-make run        # 起服务
+make serve      # 起服务
 ```
 
 ## 开发约定（重要）
 
-1. **写代码前先读 `docs/requirements.md` 对应 FR/NFR 条目**，实现时在注释或提交信息里
-   引用编号（现有代码即如此，例如 `// FR-5.3 / FR-5.6 重试语义`）。
+1. **写代码前先读 `docs/requirements.md` 对应 FR/NFR 条目**，实现时在注释里引用
+   编号（现有代码即如此，例如 `// FR-5.9`、`// FR-3.2`）。
 2. **测试是交付的一部分**：新增内部包/关键路径必须带 `_test.go`；涉及时序与并发
-   的断言要**确定性**（参考 `internal/gateway/server_test.go` 的 gated mock：不用
-   sleep 猜时序，而是用信号串起两段）。
-3. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
-   不得在已向客户端写字节后重试（`commit()` 之后一律只记录并终止）。
+   的断言要**确定性**（参考 `internal/gateway/server_test.go` 的 gated mock：用信号
+   串联两段，而不是 sleep 猜时序）。
+3. **探测配额是第一约束**：探测默认走 L0/L1（零配额）；只有 L2 会花额度，且必须
+   经 `Budget` 允许。**不要为了验证而真实调用上游模型**，优先用 `cmd/mockupstream`；
+   `discover` 与 `check-key` 不耗推理额度，可以放心跑。
 4. **上游错误分级**：网关侧网络故障（DNS/连接/TLS）**不得**降低模型健康状态
-   （FR-5.9，来自 M0 实测 F1）。
-5. **不要消耗上游免费配额做验证**：优先用 `cmd/mockupstream`；真实目录抓取与
-   `-check-key` 不消耗推理额度，可以放心跑。确实需要真实推理请求时，先说明再执行。
-6. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-7. 改动后至少跑 `make fmt vet test`。
+   （FR-5.9）。新增错误处理时先问"这是谁的错"。
+5. **状态变更归探测所有**：请求路径只对 429/401/402 做即时反馈（`noteFailure`），
+   其他状态迁移由 `pool.ApplyProbe` 统一处理，便于测试与推理。
+6. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
+   不得在已向客户端写字节后重试（`commit()` 之后一律只记录并终止）。
+7. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
+   （`upstream.Mask` 用于展示）；状态文件权限 0600。
+8. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
+9. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）。
 
 ## 上游事实（写代码时的前提）
 

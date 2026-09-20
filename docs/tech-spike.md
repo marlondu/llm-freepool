@@ -134,10 +134,36 @@ failover:   request mock/alpha:free → 429 → served by mock/beta:free
 
 ---
 
-## 6. 下一步（M1）
+## 6. M1 完成情况（2026-09-20）
 
-1. 池持久化（`state/pool.json` 原子写 + 备份轮转）。
-2. 探测状态机：L0/L1/L2 + 每日预算守卫 + 指数退避隔离（FR-3），默认 `require_probe_pass`。
-3. 按错误类型区分惩罚（F1/F4），源级多 key 与 `rpm_limit` 令牌桶。
-4. 网关自身鉴权（`gw-` key，SHA-256 存储）。
-5. `go test -race` 纳入 CI，补 `internal/sse` 与 CLI 层的测试。
+第 4 节列的 F1~F6 已逐项落实，M1 里程碑（FR-1~FR-4 + CLI）完成：
+
+| M1 项 | 结果 | 证据 |
+|---|---|---|
+| 池持久化（F5） | ✅ `internal/store`：原子写（temp+fsync+rename）、时间戳备份轮转（默认 7 份）、损坏时回退到最近可用备份并告警；状态文件权限 0600；仅在池版本变化时落盘 | `internal/store/store_test.go`（含“marshal 失败不得截断旧文件”“损坏主文件回退备份”）；演示第 5/10 步展示重启后池与状态保留 |
+| 探测状态机（FR-3） | ✅ L0/L1/L2 分级 + `pool.ApplyProbe` 统一迁移；`available` 默认 6h 复检；429 → degraded + 冷却；401/403 → 隔离 + 源级停止；退避 5m/15m/1h/6h/24h；隔离恢复需连续 2 次成功 | `internal/pool/health_test.go`（11 个用例）、`internal/probe/probe_test.go`（14 个用例） |
+| 探测配额预算（FR-3.2） | ✅ 每源每日 L2 上限（默认 10，可配）；优先级排序（未验证 → 失败到期 → 例行复检）；L1 端点统计零配额通过；预算耗尽报告 `skipped_budget`；预算随 UTC 日重置 | 演示第 3 步：`probed 2 of 3 ... budget-skipped 1`；`TestBudgetStopsQuotaSpending`、`TestL1PassSpendsNoQuota` |
+| 按错误类型区分惩罚（F1/F4 → FR-5.9） | ✅ 传输层失败（DNS/连接/TLS）归类为 `network_error`：只安排重试、不计入连续失败、不改状态；网关请求路径同样处理 | `TestNetworkErrorDoesNotPenalize`、`TestNetworkErrorFromProberDoesNotDegrade` |
+| 源级多 key 与 `rpm_limit`（FR-1.3/1.6） | ✅ 429/402/401/403 逐 key 冷却并轮换；单 key 冷却时**回退使用**而非本地报错（避免把上游限流变成网关 502）；token bucket 限速（突发上限 5，按 rpm 补充） | `internal/upstream/upstream_test.go`（7 个用例） |
+| 多源与源码配置（FR-1.2、FR-12.1 子集） | ✅ `config.json`：多源、每源密钥环境变量、请求头、开关、速率上限、免费规则覆盖；未知字段与非法值拒绝启动；`GW_BIND/GW_PORT/GW_STATE_DIR` 覆盖 | `internal/config/config_test.go`（12 个用例） |
+| CLI（M1 验收项） | ✅ `discover` / `probe` / `pool` / `check-key` / `init`，均支持 `-json` | `./scripts/demo.sh` 全流程 |
+| `go test -race` 纳入验证（原第 5 项） | ✅ 全部包通过 | 见提交时的验证记录 |
+
+**有意推迟的项**：
+
+- **网关自身鉴权（FR-10）推迟到 M4**（里程碑表将 FR-10 列在 M4）。M1 已完成相关的密钥卫生：不转发客户端凭证、密钥不入配置文件/日志、状态文件 0600。
+- **Anthropic `/v1/messages`（FR-6.2/6.7）在 M3**；`internal/sse` 已就位。
+- **路由打分权重（FR-5.1 的 w_/p_ 系数）在 M2**；M1 的路由是“最新可用优先”的确定性排序。
+- **`internal/sse` 与 CLI 层尚无单测**：前者随 M3 翻译器一起补，后者目前靠演示脚本覆盖。
+
+**M1 中相对 FR-3.1 的一处有意偏差**：允许 L1（端点统计）作为可用性门槛（`probe.trust_l1`，默认开）。
+理由是它零配额，能把每日 50 次额度全部留给真实流量；扫 `trust_l1: false` 则严格回到
+“必须真实调用通过”。该选择已写入 README 的配置说明。
+
+## 7. 下一步（M2）
+
+1. OpenAI 入口补全：`tools`/`tool_choice`/`response_format` 的处理与回归用例（FR-6.1/6.5/6.6）。
+2. 路由打分：新近度/成功率/延迟的加权打分与网页可调的权重（FR-5.1 完整式）。
+3. 熔断：模型级 + 源级滑动窗口与半开探测（FR-5.4）。
+4. 请求级统计回写：成功率/p50/p95/TTFT 滚动窗口（FR-4.2），作为打分输入。
+5. 用官方 `openai` SDK 做冒烟验收（AT-4/AT-5）。

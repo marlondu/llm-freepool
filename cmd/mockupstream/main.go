@@ -41,6 +41,9 @@ func main() {
 		{"id":"mock/beta:free","name":"Mock Beta (free)","created":1000,"context_length":32768,
 		 "pricing":{"prompt":"0","completion":"0.0"},"supported_parameters":["tools","temperature"],
 		 "architecture":{"input_modalities":["text","image"]}},
+		{"id":"mock/gamma:free","name":"Mock Gamma (free)","created":500,"context_length":8192,
+		 "pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"],
+		 "architecture":{"input_modalities":["text"]}},
 		{"id":"mock/paid-newest","name":"Mock Paid (newest overall)","created":9000,"context_length":200000,
 		 "pricing":{"prompt":"0.000003","completion":"0.000015"},"supported_parameters":["tools"],
 		 "architecture":{"input_modalities":["text"]}}

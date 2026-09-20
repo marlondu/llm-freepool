@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/upstream"
 )
 
 // gatedUpstream is a mock relay that emits its first SSE chunk immediately and
@@ -78,9 +79,11 @@ func newTestServer(t *testing.T, upstreamURL string, entries ...pool.Entry) (*Se
 	for _, e := range entries {
 		p.Upsert(e)
 	}
+	reg := upstream.NewRegistry()
+	reg.Add(upstream.NewSource("src", "test", upstreamURL, []*upstream.Key{upstream.NewKey("k1", "test-key")}, 0))
 	return &Server{
 		Selector:     Selector{Pool: p, IncludeUnverified: true},
-		Upstream:     NewUpstream(upstreamURL, "test-key"),
+		Sources:      reg,
 		Pool:         p,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MaxAttempts:  2,

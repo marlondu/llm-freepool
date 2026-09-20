@@ -1,0 +1,60 @@
+package main
+
+import (
+	"log/slog"
+	"os"
+	"sort"
+	"strings"
+
+	"llm-api-gateway/internal/pool"
+)
+
+// logger is a short alias so helper signatures stay readable.
+type logger = *slog.Logger
+
+func newLogger(format string) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+}
+
+// formatCounts renders pool composition as "available=25 candidate=3".
+func formatCounts(counts map[pool.State]int) string {
+	if len(counts) == 0 {
+		return "(empty)"
+	}
+	keys := make([]string, 0, len(counts))
+	for state := range counts {
+		keys = append(keys, string(state))
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+itoa(counts[pool.State(k)]))
+	}
+	return strings.Join(parts, " ")
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits []byte
+	for n > 0 {
+		digits = append([]byte{byte('0' + n%10)}, digits...)
+		n /= 10
+	}
+	return string(digits)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return s[:n]
+	}
+	return s[:n-1] + "…"
+}

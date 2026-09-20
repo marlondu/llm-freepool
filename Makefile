@@ -3,14 +3,16 @@ BIN     := bin
 PKG     := ./...
 ENTRY   := ./cmd/gateway
 MOCK    := ./cmd/mockupstream
+CONFIG  ?= config.json
 
-.PHONY: help build test race vet fmt tidy demo discover run mock check-key clean
+.PHONY: help build test race vet fmt tidy demo \
+        init discover probe pool check-key serve mock run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-build: ## Build gateway and mock relay into bin/
+build: ## Build the gateway and the mock relay into bin/
 	@mkdir -p $(BIN)
 	$(GO) build -o $(BIN)/gateway $(ENTRY)
 	$(GO) build -o $(BIN)/mockupstream $(MOCK)
@@ -30,20 +32,32 @@ fmt: ## Format all Go sources in place
 tidy: ## Tidy go.mod
 	$(GO) mod tidy
 
-demo: ## End-to-end M0 demo against the local mock relay
-	./scripts/m0-demo.sh
+demo: ## End-to-end M1 demo against the local mock relay (spends no upstream quota)
+	./scripts/demo.sh
 
-discover: ## Fetch the real catalog and print free models
-	$(GO) run $(ENTRY) -discover -top 10
+init: ## Write a sample config.json
+	$(GO) run $(ENTRY) init -config $(CONFIG)
 
-check-key: ## Query upstream quota for the configured API key
-	$(GO) run $(ENTRY) -check-key
+discover: ## Fetch catalogs and refresh the pool (no inference quota)
+	$(GO) run $(ENTRY) discover -config $(CONFIG)
 
-run: ## Serve locally (needs OPENROUTER_API_KEY for real upstreams)
-	$(GO) run $(ENTRY) -only-free -discover-on-start
+probe: ## Probe pooled models and update their state (budget-limited)
+	$(GO) run $(ENTRY) probe -config $(CONFIG)
+
+pool: ## List the model pool
+	$(GO) run $(ENTRY) pool -config $(CONFIG)
+
+check-key: ## Report upstream quota per source (no inference quota)
+	$(GO) run $(ENTRY) check-key -config $(CONFIG)
+
+serve: ## Run the HTTP gateway
+	$(GO) run $(ENTRY) serve -config $(CONFIG)
 
 mock: ## Run the mock relay alone
 	$(GO) run $(MOCK) -addr 127.0.0.1:9099
 
-clean: ## Remove build artifacts
+run: build ## Build, then serve
+	$(BIN)/gateway serve -config $(CONFIG)
+
+clean: ## Remove build artifacts and local state
 	rm -rf $(BIN) tmp

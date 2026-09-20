@@ -1,35 +1,48 @@
 # llm-api-gateway
 
 从各 LLM 中转站自动抓取**免费模型**，实测可用性后放入模型池，并对外提供
-**OpenAI 兼容 + Anthropic 兼容** 的统一入口，默认路由到**最新的可用免费模型** ——
-避免手动切换模型。
+**OpenAI 兼容**的统一入口，默认路由到**最新的可用免费模型** —— 免去手动切换模型。
 
-- 语言/运行时：**Go 1.27**，单进程、单二进制、零第三方依赖
-- 上游：OpenRouter（内置适配器）及其他 OpenAI/Anthropic 兼容中转站
-- 状态：**M0 技术验证已通过**（见 `docs/tech-spike.md`），当前进入 M1
+- 语言/运行时：**Go 1.27+**，单进程、单二进制、**零第三方依赖**
+- 状态：**M1 已完成**（多源抓取 → 探测 → 池 → 持久化闭环 + CLI）；
+  详见 [`docs/requirements.md`](docs/requirements.md)、[`docs/tech-spike.md`](docs/tech-spike.md)
 
-## 文档
+## 现在能做什么
 
-| 文档 | 内容 |
+| 能力 | 状态 |
 |---|---|
-| [`docs/requirements.md`](docs/requirements.md) | 需求文档：背景/目标、FR-1~FR-12、NFR、数据模型、接口契约、技术选型、里程碑、风险、验收标准、开放问题 |
-| [`docs/tech-spike.md`](docs/tech-spike.md) | M0 技术验证报告：四项门槛结果、真实上游记录、关键发现（F1~F6）与 M1 行动项 |
+| 抓取中转站目录、按规则判定"免费"并留证据（R1–R5） | ✅ |
+| 多源配置、每源独立密钥与请求速率上限、多 key 轮换 | ✅ |
+| 分级探测 L0（元数据）/ L1（端点统计，**不耗配额**）/ L2（最小对话请求） | ✅ |
+| 探测配额预算守卫（免费档 50 请求/日，探测不能把额度吃光） | ✅ |
+| 状态机：candidate → available → degraded → quarantined，指数退避 + 连续成功恢复 | ✅ |
+| 池持久化（原子写 + 时间戳备份 + 损坏回退） | ✅ |
+| 自动周期任务（抓取 / 探测 / 落盘）+ 手动触发 | ✅ |
+| OpenAI 兼容 `POST /v1/chat/completions`（SSE 真流式）、`GET /v1/models` | ✅ |
+| 首字节前故障转移（429/5xx/超时换模型），网关侧网络故障不惩罚模型 | ✅ |
+| Anthropic `/v1/messages`、网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M2–M4 |
 
 ## 快速开始
 
 ```bash
-# 1. 一次性抓取真实目录，看有多少免费模型（公开端点，不需要 key）
-go run ./cmd/gateway -discover -top 10
-
-# 2. 查看上游配额（不消耗推理额度）
+# 0. 依赖：Go 1.27+（见文末），以及可选的上游密钥
 export OPENROUTER_API_KEY=sk-or-v1-...
-go run ./cmd/gateway -check-key
 
-# 3. 本地端到端演示：抓取 → 免费判定 → 池 → 路由 → 流式 → 故障转移
-./scripts/m0-demo.sh
+# 1. 生成配置（可手改）
+make init                       # -> config.json
 
-# 4. 起服务（默认监听 127.0.0.1:8787）
-go run ./cmd/gateway -only-free -discover-on-start
+# 2. 抓取免费模型（公开端点，不消耗推理额度）
+make discover
+
+# 3. 探测可用性（受每日预算限制，消耗少量上游额度）
+make probe
+
+# 4. 查看模型池
+make pool
+make pool ARGS=...              # 或：go run ./cmd/gateway pool -state available -free
+
+# 5. 起服务
+make serve                      # 默认 127.0.0.1:8787
 ```
 
 客户端调用（OpenAI 格式，流式）：
@@ -40,68 +53,134 @@ curl -N -H 'Content-Type: application/json' \
   http://127.0.0.1:8787/v1/chat/completions
 ```
 
-响应头会告诉你实际用了哪个模型、来自哪个源、尝试了几次：
+响应头说明实际用了什么：
 
 ```
 X-Gateway-Model: nex-agi/nex-n2.5-mini:free
-X-Gateway-Source: src
+X-Gateway-Source: openrouter
 X-Gateway-Attempts: 2
+X-Request-Id: req_...
 ```
+
+零上游消耗的端到端演示（本地 mock 中转站，覆盖抓取→探测→池→流式→故障转移→重启恢复）：
+
+```bash
+./scripts/demo.sh
+```
+
+## 命令
+
+```
+gateway                起服务（默认命令）
+gateway discover       抓取目录并刷新池
+gateway probe          探测池中模型、更新状态
+gateway pool           列出模型池
+gateway check-key      查询每源配额（不消耗推理额度）
+gateway init           生成示例 config.json
+```
+
+常用参数：`-config <path>`、`-state-dir <dir>`、`-json`（结构化输出）、
+`probe -force -max N -source <id>`、`serve -discover-on-start -probe-on-start -models a,b`。
+
+## 配置
+
+`config.json`（`gateway init` 生成，`config.example.json` 为参考）：
+
+| 段 | 关键字段 | 说明 |
+|---|---|---|
+| `state_dir` | | 运行态目录，默认 `state` |
+| `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
+| `sources[]` | `id`, `type`, `base_url`, `api_key_env`, `extra_api_key_envs`, `enabled`, `rpm_limit`, `free_rules` | 每源一份；**密钥只从环境变量读**，不写进配置文件 |
+| `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels`, `interval_seconds` | 探测策略与**预算** |
+| `policy` | `only_free`, `require_probe_pass`, `max_attempts` | 路由策略；`require_probe_pass` 默认 true |
+| `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |
+
+配置写错会**拒绝启动**并指出具体问题（不静默重建池）。
+
+## 免费模型判定（R1–R5）
+
+按序求值，白/黑名单优先级最高，每条判定都记录 `free_evidence`：
+
+| 规则 | 条件 |
+|---|---|
+| R5 | `free_rules.denylist` / `allowlist` 显式指定 |
+| **R1** | 模型 id 以 `:free` 结尾（中转站的免费目录变体） |
+| **R2** | `pricing.prompt` 与 `pricing.completion` 均为 0 |
+| R3 | 每请求价 `pricing.request` 为 0（配合 `deny_nonzero_request_price`） |
+| R4 | 名称含 "free"（默认**关闭**，避免误纳付费模型） |
+
+价格字段为空或无法解析时**不视为免费**；`-1`（动态定价）同样不算，避免池被静默放大。
+实测 OpenRouter：447 个模型里 25 个免费（R1 命中 22、R2 命中 3）。
+
+## 探测与预算（关键约束）
+
+免费档配额是**账号级共享且很小**（OpenRouter 免费档 20 请求/分、50 请求/日；充值
+≥$10 后 1000 请求/日）。因此探测分三级，尽可能不花配额：
+
+| 级别 | 做什么 | 是否耗配额 |
+|---|---|---|
+| **L0** | 元数据校验（id/上下文/时间戳是否可用） | 否 |
+| **L1** | 查询中转站的端点统计（如 `/models/{author}/{slug}/endpoints`），有健康证据即通过 | **否** |
+| **L2** | 发一次最小对话请求（`max_tokens=1`，"ping"） | 是，每次 1 次额度 |
+
+- `daily_l2_limit_per_source` 限制每源每日 L2 次数；**默认 10**（可按账号档位调整，
+  设为负数表示不限）。预算耗尽时该轮探测自动跳过并报告 `skipped_budget`。
+- `trust_l1: true`（默认）允许 L1 证据直接判定可用；设为 false 则一律走 L2。
+- 探测优先级（FR-3.2）：从未验证的候选 → 失败且到期的 → 例行复检。
+- 单源出现 401/403 或配额耗尽时，该源在**本轮**停止探测，避免继续浪费请求。
+
+## 状态机
+
+```
+candidate ──pass──► available ──fail×1──► degraded ──fail×3──► quarantined
+    ▲                   ▲                                          │
+    │                   └────── 连续 2 次成功 ◄────────────────────┘
+    └─ 新发现（不能参与路由，直到探测通过）
+
+429 → degraded + 冷却（读 Retry-After，否则 60s）
+401/403 → quarantined + 源级告警
+网关侧网络故障（DNS/连接/TLS）→ 只重试与告警，不改变状态、不计失败
+```
+
+退避：5m → 15m → 1h → 6h → 24h。`available` 默认每 6 小时复检一次。
 
 ## 目录结构
 
 ```
-cmd/gateway/          服务进程：发现、池、路由、OpenAI 兼容入口、周期任务
-cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗地演练流式与故障转移）
-internal/catalog/     目录抓取、免费判定规则 R1–R5、上游配额查询
-internal/pool/        模型池：条目、状态机、newest-free-first 排序与过滤
-internal/gateway/     OpenAI 入口、模型改写、流式透传、首字节前重试、状态回写
-internal/sched/       周期任务：互斥、手动触发、运行历史
-internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
-docs/                 需求文档与 M0 报告
-scripts/m0-demo.sh    M0 可复现实验脚本
+cmd/gateway/          服务与 CLI：serve / discover / probe / pool / check-key / init
+cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练）
+internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
+internal/config/      config.json 加载、默认值、校验、环境变量覆盖
+internal/pool/        池条目、状态机、探测队列排序、快照/恢复
+internal/probe/       探测分级、判定、退避、每日预算
+internal/upstream/    出站客户端：多 key 轮换、每源速率上限、不转发客户端凭证
+internal/gateway/     OpenAI 入口、模型改写、SSE 透传、首字节前重试
+internal/sched/       周期任务（互斥 / 手动触发 / 历史）
+internal/store/       原子写 + 备份轮转 + 损坏回退
+internal/sse/         SSE 编解码（为 Anthropic 翻译预留）
+docs/                 需求文档、M0 报告
+scripts/demo.sh       端到端演示
 ```
 
-## 常用命令
+运行态文件（`state_dir` 下）：
 
-```bash
-make build      # 编译到 bin/
-make test       # go test ./...
-make race       # go test -race ./...
-make vet        # go vet ./...
-make fmt        # gofmt -l -w .
-make demo       # 端到端演示（脚本）
-make discover   # 真实目录抓取
-make run        # 起服务
-make clean
 ```
-
-## 已实现 / 未实现（截至 M0）
-
-**已实现**：免费模型发现与规则化判定（R1–R5，含证据留档）、模型池与状态机常量、
-newest-free-first 路由与能力/上下文过滤、OpenAI `/v1/chat/completions` 与 `/v1/models`、
-SSE 真流式透传（不缓冲）、首字节前故障转移与 429 状态回写、健康/就绪检查、
-周期任务调度、结构化日志。
-
-**未实现（M1+）**：可用性探测与配额预算（FR-3）、池持久化（FR-12）、
-网关自身鉴权（FR-10）、Anthropic `/v1/messages`（FR-6.2/6.7）、
-熔断与多 key 轮换（FR-5.4/FR-1.3）、管理 API 与 Web 控制台（FR-8/FR-9）。
-
-> M0 的已知捷径：发现后的模型直接标记为 `available`（尚未探测）。M1 会改回
-> `candidate`，只有探测通过才进入路由。
+state/pool.json        模型池（含健康历史，原子写，权限 0600）
+state/budget.json      每源每日探测计数（UTC 零点重置）
+state/backups/         每次覆盖前的带时间戳备份（默认保留 7 份）
+```
 
 ## 环境要求
 
-Go 1.27+（`go.mod` 声明 1.27.1）。官方 tarball 安装：
+Go 1.27+：
 
 ```bash
 curl -LO https://go.dev/dl/go1.27.1.linux-amd64.tar.gz
 sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go1.27.1.linux-amd64.tar.gz
-export PATH=$PATH:/usr/local/go/bin     # 建议写入 ~/.bashrc
-go version                              # go version go1.27.1 linux/amd64
+export PATH=$PATH:/usr/local/go/bin     # 建议写入 ~/.bashrc（仅对交互式 shell 生效）
 ```
 
 ## 免责声明
 
 免费模型的可用性、内容策略与合规性由使用者自行判断与承担；本项目不绕过任何上游
-ToS 或配额限制，速率限制仅为自我保护。
+ToS 或配额限制，速率上限与探测预算都是为自我约束而设。

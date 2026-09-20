@@ -27,8 +27,10 @@ type Selector struct {
 	// OnlyFree restricts routing to free models (FR-4.7 alias "free").
 	OnlyFree bool
 
-	// IncludeUnverified is the documented M0 shortcut: without a prober the
-	// pool has no verified entries yet. M1 flips this off (FR-5.1 rule 5).
+	// IncludeUnverified lets candidate/quarantined entries through. It is the
+	// negation of policy.require_probe_pass and defaults to off, so a newly
+	// discovered model cannot serve traffic before a probe passes (FR-5.1
+	// rule 5).
 	IncludeUnverified bool
 }
 
@@ -41,18 +43,11 @@ func (s Selector) Candidates(ctx context.Context, requested string) []pool.Entry
 	if s.Pool == nil {
 		return nil
 	}
-	opts := pool.SelectOptions{
+
+	all := s.Pool.Candidates(pool.SelectOptions{
 		OnlyFree:          s.OnlyFree,
 		IncludeUnverified: s.IncludeUnverified,
-	}
-
-	all := s.Pool.Candidates(opts)
-	if len(all) == 0 && !s.IncludeUnverified {
-		// Nothing verified: degrade to unverified entries instead of failing,
-		// and let the request-level retry/circuit breaker deal with failures.
-		opts.IncludeUnverified = true
-		all = s.Pool.Candidates(opts)
-	}
+	})
 	if len(all) == 0 {
 		return nil
 	}
@@ -101,14 +96,14 @@ type modelList struct {
 
 // ModelsHandler serves GET /v1/models from the pool.
 func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
+	// Only verified entries are returned by /v1/models unless the caller asks
+	// for the raw pool (FR-4.6). The pool's own IncludeUnverified flag is
+	// deliberately not applied here: the model list is a user-facing contract.
 	opts := pool.SelectOptions{OnlyFree: s.Selector.OnlyFree}
 	if r.URL.Query().Get("scope") == "all" {
 		opts.IncludeUnverified = true
 	}
 	entries := s.Selector.Pool.Candidates(opts)
-	if len(entries) == 0 {
-		entries = s.Selector.Pool.Candidates(pool.SelectOptions{IncludeUnverified: true})
-	}
 
 	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries))}
 	for _, e := range entries {
