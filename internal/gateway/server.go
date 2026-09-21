@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
+	"llm-api-gateway/internal/anthropic"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/translate"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -35,7 +39,7 @@ type Server struct {
 	Now func() time.Time
 }
 
-// Routes builds the HTTP handler for the compatible API (FR-6.1).
+// Routes builds the HTTP handler for the compatible APIs (FR-6.1, FR-6.2).
 func (s *Server) Routes() http.Handler {
 	if s.Log == nil {
 		s.Log = slog.Default()
@@ -49,6 +53,7 @@ func (s *Server) Routes() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("POST /v1/messages", s.handleMessages)
 	mux.HandleFunc("GET /v1/models", s.ModelsHandler)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -82,14 +87,12 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleChatCompletions proxies an OpenAI chat completion to a pooled model.
+// handleChatCompletions serves the OpenAI-compatible entry point.
 //
-// Retry semantics (FR-5.3 / FR-5.6): every attempt happens before the first byte
-// reaches the client. Once headers are written the response is committed and a
-// mid-stream failure terminates the connection rather than retrying.
+// When the chosen relay speaks OpenAI chat completions the request body is
+// forwarded untouched apart from the model name (FR-6.4); when it only speaks
+// the Messages API the request and response are translated.
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
-	started := s.clock()
-
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read request body: "+err.Error())
@@ -106,137 +109,226 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if unknown := unknownRequestFields(body, 5); len(unknown) > 0 {
-		// Forwarded anyway; logged so a silent behaviour difference is visible
-		// (FR-6.9).
-		s.Log.Debug("forwarding unrecognised request fields", "fields", unknown)
+		s.Log.Debug("forwarding unrecognised request fields", "protocol", "openai", "fields", unknown)
 	}
 
 	requirements := req.requirements()
 	cands := s.Router.Candidates(requirements, req.Model)
 	if len(cands) == 0 {
-		s.Log.Warn("no candidate for request",
-			"requested", req.Model,
-			"need_tools", requirements.NeedTools,
-			"need_vision", requirements.NeedVision,
-			"need_json", requirements.NeedJSON,
-			"required_context", requirements.RequiredContext,
-			"pool", s.Pool.CountByState())
+		s.logNoCandidate("openai", req.Model, requirements)
 		writeError(w, http.StatusServiceUnavailable, "no_model",
 			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
 		return
 	}
+	s.logRoute("openai", req.Model, cands)
 
-	// FR-5.7: record why this model was chosen, plus the runners-up.
+	// A translated path needs the request as a typed structure; build it once.
+	var anthropicPayload []byte
+	prepare := func(cand pool.Entry) (string, []byte, error) {
+		openaiProto, anthropicProto := s.sourceProtocols(cand)
+		switch {
+		case openaiProto:
+			payload, err := rewriteModel(body, cand.ModelID)
+			return "/chat/completions", payload, err
+		case anthropicProto:
+			if anthropicPayload == nil {
+				var openaiReq translate.OpenAIRequest
+				if err := json.Unmarshal(body, &openaiReq); err != nil {
+					return "", nil, fmt.Errorf("translate request: %w", err)
+				}
+				openaiReq.Model = cand.ModelID
+				converted, dropped := translate.RequestToAnthropic(openaiReq)
+				if msg := translate.DescribeDropped(dropped); msg != "" {
+					s.Log.Debug(msg, "protocol", "openai->anthropic", "model", cand.ModelID)
+				}
+				payload, err := json.Marshal(converted)
+				if err != nil {
+					return "", nil, fmt.Errorf("translate request: %w", err)
+				}
+				anthropicPayload = payload
+			}
+			return "/messages", anthropicPayload, nil
+		default:
+			return "", nil, fmt.Errorf("source %s speaks neither openai nor anthropic", cand.Source.ID)
+		}
+	}
+
+	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
+		upstreamOpenAI, _ := s.sourceProtocols(cand)
+		if upstreamOpenAI {
+			// Same protocol as the client asked for: pass it through.
+			if isEventStream(resp) {
+				return copyFlush(out, resp.Body)
+			}
+			return copyFlush(out, resp.Body)
+		}
+		// The relay answered in Anthropic format and the client wants OpenAI.
+		switch {
+		case req.Stream && isEventStream(resp):
+			return s.anthropicStreamToOpenAI(out, resp.Body)
+		case req.Stream:
+			// The relay ignored stream=true; synthesise a stream from the body.
+			return s.anthropicJSONToOpenAIStream(out, resp.Body)
+		case isEventStream(resp):
+			return s.anthropicStreamToOpenAIJSON(out, resp.Body)
+		default:
+			return s.anthropicJSONToOpenAI(out, resp.Body)
+		}
+	}
+
+	s.serveCandidates(w, r, cands, attemptSpec{
+		clientProto: "openai",
+		prepare:     prepare,
+		contentType: func(cand pool.Entry) string {
+			if req.Stream {
+				return "text/event-stream"
+			}
+			return ""
+		},
+		write:      write,
+		writeError: writeError,
+	})
+}
+
+// handleMessages serves the Anthropic-compatible entry point (FR-6.2).
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_body", "failed to read request body: "+err.Error())
+		return
+	}
+
+	req, err := anthropic.Parse(body)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if unknown := unknownRequestFields(body, 5); len(unknown) > 0 {
+		s.Log.Debug("forwarding unrecognised request fields", "protocol", "anthropic", "fields", unknown)
+	}
+
+	requirements := anthropicRequirements(req)
+	cands := s.Router.Candidates(requirements, req.Model)
+	if len(cands) == 0 {
+		s.logNoCandidate("anthropic", req.Model, requirements)
+		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model",
+			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
+		return
+	}
+	s.logRoute("anthropic", req.Model, cands)
+
+	var openaiPayload []byte
+	prepare := func(cand pool.Entry) (string, []byte, error) {
+		openaiProto, anthropicProto := s.sourceProtocols(cand)
+		switch {
+		case anthropicProto:
+			// Native passthrough: only the model name changes (FR-6.4).
+			payload, err := rewriteModel(body, cand.ModelID)
+			return "/messages", payload, err
+		case openaiProto:
+			if openaiPayload == nil {
+				converted, dropped := translate.RequestToOpenAI(req)
+				if msg := translate.DescribeDropped(dropped); msg != "" {
+					s.Log.Debug(msg, "protocol", "anthropic->openai", "model", cand.ModelID)
+				}
+				converted.Model = cand.ModelID
+				payload, err := json.Marshal(converted)
+				if err != nil {
+					return "", nil, fmt.Errorf("translate request: %w", err)
+				}
+				openaiPayload = payload
+			}
+			return "/chat/completions", openaiPayload, nil
+		default:
+			return "", nil, fmt.Errorf("source %s speaks neither anthropic nor openai", cand.Source.ID)
+		}
+	}
+
+	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
+		_, upstreamAnthropic := s.sourceProtocols(cand)
+		if upstreamAnthropic {
+			// Native Messages passthrough (FR-6.4).
+			return copyFlush(out, resp.Body)
+		}
+		// The relay answered in OpenAI format and the client wants Anthropic.
+		switch {
+		case req.Stream && isEventStream(resp):
+			return s.openAIStreamToAnthropic(out, resp.Body)
+		case req.Stream:
+			// The relay ignored stream=true; synthesise an event stream.
+			return s.openAIJSONToAnthropicStream(out, resp.Body)
+		case isEventStream(resp):
+			return s.openAIStreamToAnthropicJSON(out, resp.Body)
+		default:
+			return s.openAIJSONToAnthropic(out, resp.Body)
+		}
+	}
+
+	s.serveCandidates(w, r, cands, attemptSpec{
+		clientProto: "anthropic",
+		prepare:     prepare,
+		contentType: func(cand pool.Entry) string {
+			if req.Stream {
+				return "text/event-stream"
+			}
+			return "application/json"
+		},
+		write:      write,
+		writeError: writeAnthropicError,
+	})
+}
+
+// --- shared logging helpers ---
+
+func (s *Server) logRoute(protocol, requested string, cands []router.Candidate) {
 	s.Log.Info("route selected",
-		"requested", req.Model,
+		"protocol", protocol,
+		"requested", requested,
 		"chosen", cands[0].Entry.ModelID,
 		"score", round3(cands[0].Score),
 		"candidates", len(cands),
 		"order", describeRoute(cands, 3))
 	for _, c := range cands[:min(3, len(cands))] {
-		s.Log.Debug("candidate detail", "model", c.Entry.ModelID, "score", round3(c.Score), "detail", c.Detail)
+		s.Log.Debug("candidate detail",
+			"model", c.Entry.ModelID, "score", round3(c.Score), "detail", c.Detail)
 	}
-
-	limit := min(s.MaxAttempts, len(cands))
-
-	var lastErr error
-	for attempt, cand := range cands[:limit] {
-		attempted := attempt + 1
-		s.Pool.AdmitRequest(cand.Entry.ID, s.clock())
-
-		payload, err := rewriteModel(body, cand.Entry.ModelID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "rewrite_failed", err.Error())
-			return
-		}
-
-		attemptStart := s.clock()
-		resp, err := s.Sources.Do(r.Context(), cand.Entry.Source.ID, "/chat/completions", payload, r.Header)
-		if err != nil {
-			// Gateway-side transport failure: retry, but never blame the model
-			// (FR-5.9).
-			lastErr = err
-			s.Log.Warn("upstream dial failed",
-				"model", cand.Entry.ModelID, "source", cand.Entry.Source.ID,
-				"attempt", attempted, "err", err)
-			continue
-		}
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			msg := readBounded(resp.Body, 4096)
-			resp.Body.Close()
-			latencyMS := s.clock().Sub(attemptStart).Milliseconds()
-			lastErr = fmt.Errorf("upstream %d: %s", resp.StatusCode, msg)
-			s.recordUpstreamFailure(cand.Entry, resp.StatusCode, msg, latencyMS)
-			s.Log.Warn("upstream rejected attempt",
-				"model", cand.Entry.ModelID, "source", cand.Entry.Source.ID,
-				"attempt", attempted, "status", resp.StatusCode)
-			continue
-		}
-
-		s.commit(w, resp, cand.Entry, attempted, started, req.Stream)
-		return
-	}
-
-	status := http.StatusBadGateway
-	if lastErr == nil {
-		status = http.StatusServiceUnavailable
-		lastErr = ErrNoCandidate
-	}
-	s.Log.Error("all attempts failed", "attempts", limit, "err", lastErr)
-	writeError(w, status, "upstream_error", lastErr.Error())
 }
 
-// commit writes the upstream response head and streams the body, flushing each
-// read so SSE reaches the client as it is produced (NFR-1: no full buffering).
-func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.Entry, attempted int, started time.Time, stream bool) {
-	defer resp.Body.Close()
+func (s *Server) logNoCandidate(protocol, requested string, requirements router.Requirements) {
+	s.Log.Warn("no candidate for request",
+		"protocol", protocol,
+		"requested", requested,
+		"need_tools", requirements.NeedTools,
+		"need_vision", requirements.NeedVision,
+		"need_json", requirements.NeedJSON,
+		"required_context", requirements.RequiredContext,
+		"pool", s.Pool.CountByState())
+}
 
-	for _, name := range []string{"Content-Type", "Cache-Control"} {
-		if v := resp.Header.Get(name); v != "" {
-			w.Header().Set(name, v)
-		}
-	}
-	// Disable intermediary buffering so proxies and CDNs do not batch SSE.
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set(HeaderModel, cand.ModelID)
-	w.Header().Set(HeaderSource, cand.Source.ID)
-	w.Header().Set(HeaderAttempts, attemptsHeader(attempted))
+// --- helpers used by the translation writers ---
 
-	w.WriteHeader(resp.StatusCode)
+// isEventStream reports whether the upstream answered with SSE.
+func isEventStream(resp *http.Response) bool {
+	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+}
 
-	out := &ttftWriter{w: w, started: started}
-	n, err := copyFlush(out, resp.Body)
-
-	ended := s.clock()
-	latencyMS := ended.Sub(started).Milliseconds()
-	ttftMS := out.ttft.Milliseconds()
-
-	outcome := pool.OutcomeRecord{
-		At:        ended,
-		LatencyMS: latencyMS,
-		TTFTMS:    ttftMS,
-	}
+// isClientGone reports whether an error came from the client disconnecting or
+// the request being cancelled.
+func isClientGone(err error) bool {
 	if err == nil {
-		outcome.Success = true
-	} else if errors.Is(err, context.Canceled) {
-		// The client hung up: neither success nor the model's fault.
-		s.Log.Info("client disconnected mid-stream", "model", cand.ModelID, "bytes", n)
-		return
-	} else {
-		outcome.Err = err.Error()
+		return false
 	}
-	s.Pool.RecordOutcome(cand.ID, outcome)
-
-	s.Log.Info("request served",
-		"model", cand.ModelID,
-		"source", cand.Source.ID,
-		"attempt", attempted,
-		"stream", stream,
-		"bytes", n,
-		"latency_ms", latencyMS,
-		"ttft_ms", ttftMS,
-		"interrupted", err != nil)
+	if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && !netErr.Timeout() {
+		// A reset while writing to the client is also a disconnect.
+		return strings.Contains(err.Error(), "broken pipe") ||
+			strings.Contains(err.Error(), "connection reset")
+	}
+	return strings.Contains(err.Error(), "broken pipe") ||
+		strings.Contains(err.Error(), "connection reset")
 }
 
 // recordUpstreamFailure feeds an upstream rejection back into the pool.
@@ -268,47 +360,6 @@ func (s *Server) recordUpstreamFailure(cand pool.Entry, status int, msg string, 
 		}
 	}
 	s.Pool.RecordOutcome(cand.ID, rec)
-}
-
-// ttftWriter records when the first body byte reached the client.
-type ttftWriter struct {
-	w       http.ResponseWriter
-	started time.Time
-	ttft    time.Duration
-	wrote   bool
-}
-
-func (t *ttftWriter) Write(b []byte) (int, error) {
-	if !t.wrote {
-		t.wrote = true
-		t.ttft = time.Since(t.started)
-	}
-	n, err := t.w.Write(b)
-	if f, ok := t.w.(http.Flusher); ok {
-		f.Flush()
-	}
-	return n, err
-}
-
-// copyFlush copies src to w, flushing after every read.
-func copyFlush(w io.Writer, src io.Reader) (int64, error) {
-	buf := make([]byte, 16<<10)
-	var total int64
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return total, werr
-			}
-			total += int64(n)
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return total, nil
-			}
-			return total, err
-		}
-	}
 }
 
 // rewriteModel replaces the "model" field, preserving every other client field

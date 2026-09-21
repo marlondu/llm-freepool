@@ -182,6 +182,7 @@ func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string)
 		}
 
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
+		src.SetProtocols(s.EffectiveProtocols())
 		for name, value := range s.ExtraHeaders {
 			if src.Headers == nil {
 				src.Headers = map[string][]string{}
@@ -193,6 +194,7 @@ func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string)
 
 		log.Info("source registered",
 			"id", s.ID, "type", s.Type, "base_url", s.BaseURL,
+			"protocols", strings.Join(s.EffectiveProtocols(), "+"),
 			"keys", len(keys), "enabled", s.IsEnabled(), "rpm_limit", s.RPM)
 	}
 	return reg, missing
@@ -680,6 +682,12 @@ func cmdInit(args []string) error {
 		CooldownSeconds:    int(b.BaseCooldown / time.Second),
 		MaxCooldownSeconds: int(b.MaxCooldown / time.Second),
 		ProbeWindowSeconds: int(b.ProbeWindow / time.Second),
+	}
+
+	// Spell out the effective protocols too, so the example shows what each
+	// source type defaults to (OpenRouter serves both wire formats).
+	for i := range cfg.Sources {
+		cfg.Sources[i].Protocols = cfg.Sources[i].EffectiveProtocols()
 	}
 
 	data, err := json.MarshalIndent(cfg, "", "  ")

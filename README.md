@@ -25,7 +25,10 @@
 | 模型级 + 源级熔断（半开探测、指数退避、4xx 不计入） | ✅ |
 | 请求统计回写（成功率 / p50 / p95 / TTFT） | ✅ |
 | 官方 `openai` SDK 兼容性冒烟 | ✅ |
-| Anthropic `/v1/messages`、网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M3–M4 |
+| **Anthropic 兼容** `POST /v1/messages`（含 SSE 事件映射、工具调用） | ✅ |
+| **协议原生直通优先**：源支持该协议就不翻译，否则自动双向翻译 | ✅ |
+| 官方 `anthropic` SDK 兼容性冒烟 | ✅ |
+| 网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M4 |
 
 ## 快速开始
 
@@ -71,13 +74,15 @@ X-Request-Id: req_...
 
 ```bash
 ./scripts/demo.sh          # 端到端：抓取→探测→池→路由→流式→故障转移→重启恢复
-make sdk-smoke             # 另开终端前先 make serve；用官方 openai SDK 验证兼容性
+make sdk-smoke             # 先 make serve；用官方 openai + anthropic SDK 验证兼容性
 ```
 
 ## 命令
 
 ```
 gateway                起服务（默认命令）
+gateway probe -force   忽略调度立即探测
+gateway pool -json     池的 JSON 快照
 gateway discover       抓取目录并刷新池
 gateway probe          探测池中模型、更新状态
 gateway pool           列出模型池
@@ -96,7 +101,7 @@ gateway init           生成示例 config.json
 |---|---|---|
 | `state_dir` | | 运行态目录，默认 `state` |
 | `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
-| `sources[]` | `id`, `type`, `base_url`, `api_key_env`, `extra_api_key_envs`, `enabled`, `rpm_limit`, `free_rules` | 每源一份；**密钥只从环境变量读**，不写进配置文件 |
+| `sources[]` | `id`, `type`, `base_url`, `api_key_env`, `extra_api_key_envs`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；**密钥只从环境变量读**，不写进配置文件。`protocols` 默认 `["openai"]`，`type: openrouter` 默认 `["openai","anthropic"]` |
 | `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels`, `interval_seconds` | 探测策略与**预算** |
 | `policy` | `only_free`, `require_probe_pass`, `max_attempts`, `weights`, `penalties`, `breaker` | 路由策略与打分权重；`require_probe_pass` 默认 true |
 | `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |
@@ -155,6 +160,8 @@ candidate ──pass──► available ──fail×1──► degraded ──fa
 ```
 cmd/gateway/          服务与 CLI：serve / discover / probe / pool / check-key / init
 cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练）
+internal/anthropic/   Anthropic Messages 协议的 wire 类型、解析与校验
+internal/translate/   OpenAI ↔ Anthropic 双向翻译（请求/响应/SSE/工具调用/错误）
 internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
 internal/config/      config.json 加载、默认值、校验、环境变量覆盖
 internal/pool/        池条目、状态机、探测队列排序、快照/恢复
@@ -166,7 +173,8 @@ internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 翻译预留）
 docs/                 需求文档、M0 报告
 scripts/demo.sh       端到端演示
-scripts/sdk-smoke.py  官方 openai SDK 兼容性冒烟（AT-4/AT-5）
+scripts/sdk-smoke.py            官方 openai SDK 兼容性冒烟（AT-4/AT-5）
+scripts/sdk-smoke-anthropic.py  官方 anthropic SDK 兼容性冒烟
 ```
 
 运行态文件（`state_dir` 下）：
@@ -176,6 +184,38 @@ state/pool.json        模型池（含健康史、请求统计、熔断状态；
 state/budget.json      每源每日探测计数（UTC 零点重置）
 state/backups/         每次覆盖前的带时间戳备份（默认保留 7 份）
 ```
+
+## Anthropic 兼容入口（FR-6.2 / 6.4 / 6.7）
+
+`POST /v1/messages` 与 OpenAI 入口并存，两个协议共用同一套"抓取→探测→池→打分路由"
+逻辑。客户端用 `x-api-key` 鉴权、可带 `anthropic-version`（缺省按 `2023-06-01` 透传）。
+
+**协议选择：能直通则不翻译。**
+
+| 客户端协议 | 源声明 `protocols` | 行为 |
+|---|---|---|
+| Anthropic | 含 `anthropic` | 原样转发到 `/messages`，只改模型名 —— 零语义损耗，`ping`/未知字段全部保留 |
+| Anthropic | 仅 `openai` | 请求 A→O、响应 O→A，含 SSE 事件双向映射 |
+| OpenAI | 含 `openai` | 原样转发到 `/chat/completions` |
+| OpenAI | 仅 `anthropic` | 请求 O→A、响应 A→O |
+
+翻译覆盖的字段（FR-6.5/6.6/6.7）：
+
+- 结构差异：Anthropic 的 `system` 提升为 OpenAI 的 system 消息；Anthropic 把 `tool_result`
+  嵌在 user 轮里，OpenAI 需要独立的 `role:"tool"` 消息 → 一条 Anthropic 消息可拆成多条；
+  `tool_use` ↔ `tool_calls`（`input` 对象 ↔ JSON 字符串参数）
+- 参数差异：`max_tokens`（Anthropic 必填）↔ OpenAI 可选；`stop_sequences` ↔ `stop`；
+  `tool_choice` 的 `any` ↔ `required`；`top_k`、`thinking` 等无对应字段的会被**丢弃并记入日志**
+- 图像：Anthropic `base64` → OpenAI `data:` URL，反向亦然
+- SSE：OpenAI 的松散 delta ↔ Anthropic 的
+  `message_start` / `content_block_start` / `content_block_delta` / `content_block_stop` /
+  `message_delta` / `message_stop`；工具参数分片映射为 `input_json_delta`
+- 用量与停因：`prompt_tokens/completion_tokens` ↔ `input_tokens/output_tokens`；
+  `stop/length/tool_calls/content_filter` ↔ `end_turn/max_tokens/tool_use/refusal`
+- 错误：Anthropic 客户端收到 Anthropic 错误信封（`invalid_request_error` 等），OpenAI
+  客户端收到 OpenAI 信封；流式上游用 `stream_options.include_usage` 索取真实用量
+
+若中转站忽略了 `stream` 标志（有的会），网关会把另一协议的流汇总成单个响应，反之亦然。
 
 ## 路由打分（FR-5.1）
 
@@ -201,6 +241,23 @@ score = 0.35·新近度 + 0.25·成功率 + 0.20·延迟 + 0.10·上下文余量
 - 请求自身的 4xx（例如某模型不支持某参数）计入 `client_errors`，**不**触发熔断，仍会换模型重试。
 - 源级：按各条目标本聚合的错误率避开整个源；但若所有源都不健康，仍保留候选以避免全体不可用。
 - 网关侧传输失败（DNS/连接/TLS）不计入任何统计，也不改状态（FR-5.9）。
+
+## 客户端接入示例
+
+```bash
+# OpenAI 风格
+curl -N http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Anthropic 风格（x-api-key 即可，anthropic-version 缺省 2023-06-01）
+curl -N http://127.0.0.1:8787/v1/messages \
+  -H 'Content-Type: application/json' -H 'x-api-key: anything-for-now' \
+  -d '{"model":"auto","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+> 客户端鉴权尚未实现（FR-10 排在 M4）：目前两个入口都不校验客户端 key，请勿把网关
+> 暴露到不受信任的网络。
 
 ## 环境要求
 

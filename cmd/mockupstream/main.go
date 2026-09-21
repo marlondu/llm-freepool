@@ -111,6 +111,65 @@ func main() {
 		log.Printf("streamed %d chunks for %s", *chunks, req.Model)
 	})
 
+	mux.HandleFunc("POST /messages", func(w http.ResponseWriter, r *http.Request) {
+		// Native Anthropic Messages endpoint, so the demo can exercise both the
+		// passthrough path (protocols include "anthropic") and the translation
+		// path (OpenAI-only sources).
+		var req struct {
+			Model     string `json:"model"`
+			Stream    bool   `json:"stream"`
+			MaxTokens int    `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if *failModel != "" && req.Model == *failModel {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"mock rate limited"}}`))
+			log.Printf("429 (anthropic) for %s", req.Model)
+			return
+		}
+
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"id":            "msg_mock",
+				"type":          "message",
+				"role":          "assistant",
+				"model":         req.Model,
+				"content":       []map[string]any{{"type": "text", "text": "anthropic mock reply from " + req.Model}},
+				"stop_reason":   "end_turn",
+				"stop_sequence": nil,
+				"usage":         map[string]int{"input_tokens": 4, "output_tokens": 6},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			log.Printf("messages (non-stream) for %s", req.Model)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		writeEvent := func(name, payload string) {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, payload)
+			flusher.Flush()
+		}
+
+		writeEvent("message_start", `{"type":"message_start","message":{"id":"msg_mock","type":"message","role":"assistant","model":"`+req.Model+`","content":[],"stop_reason":null,"usage":{"input_tokens":4,"output_tokens":0}}}`)
+		writeEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		writeEvent("ping", `{"type":"ping"}`)
+		for i := 1; i <= *chunks; i++ {
+			writeEvent("content_block_delta", fmt.Sprintf(
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"part-%d "}}`, i))
+			time.Sleep(*delay)
+		}
+		writeEvent("content_block_stop", `{"type":"content_block_stop","index":0}`)
+		writeEvent("message_delta", fmt.Sprintf(
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":4,"output_tokens":%d}}`, *chunks))
+		writeEvent("message_stop", `{"type":"message_stop"}`)
+		log.Printf("streamed %d anthropic chunks for %s", *chunks, req.Model)
+	})
+
 	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("mock upstream on http://%s (fail-model=%q)", *addr, *failModel)

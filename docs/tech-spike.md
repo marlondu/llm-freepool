@@ -177,10 +177,31 @@ M2 里程碑（OpenAI 入口补完 + 路由打分 + 熔断 + 统计回写）完�
 
 **M2 与需求的对应关系**：FR-5.1 的公式已全部落地，其中 `w_ctx` 语义定为**上下文余量**（余量越大得分越高，避免把小请求送给刚刚够用的窗口）；`policy.require_probe_pass=false` 时才允许未验证模型参与路由（默认不允许）。
 
-## 8. 下一步（M3）
+## 8. M3 完成情况（2026-09-21）
 
-1. Anthropic 入口 `/v1/messages`（含 SSE 事件双向映射）、`anthropic-version` 透传（FR-6.2/6.3/6.7），`internal/sse` 已就位。
-2. 工具调用在两个协议间的映射与回归（FR-6.6）。
-3. 协议选择策略：能直通则不翻译（FR-6.4）。
-4. `internal/sse` 与 CLI 层的单元测试补齐（目前分别由 M3 翻译器与演示脚本覆盖）。
-5. 流式下的预算/限速交互复测（流式请求重试边界已有测试，但还未覆盖 Anthropic 事件流）。
+M3 里程碑（Anthropic 兼容 + 协议直通）完成：
+
+| M3 项 | 结果 | 证据 |
+|---|---|---|
+| Anthropic 入口（FR-6.2/6.3） | ✅ `POST /v1/messages`，与 OpenAI 入口并存，共用同一套池与打分路由；接受 `x-api-key` 与 `anthropic-version`（缺省 2023-06-01）并透传；`max_tokens` 缺失按 Anthropic 语义返回 400 | `internal/anthropic`（11 个用例）、`TestMessagesTranslatedFromOpenAISource`、`TestMessagesValidationUsesAnthropicEnvelope` |
+| 协议直通优先（FR-6.4） | ✅ `sources[].protocols` 声明源支持的协议；同协议则只改模型名直接转发（未知字段与 `ping` 事件原样保留），否则双向翻译。OpenRouter 类型默认 `["openai","anthropic"]` | 演示第 13/14 步：同一份 Anthropic 请求，翻译路径上游命中 `/chat/completions`，直通路径命中 `/messages` 且 mock 的 `ping` 事件被原样转发 |
+| 字段映射（FR-6.5/6.6） | ✅ `system`↔system 消息、`tool_result` 拆分、`tool_use`↔`tool_calls`、`max_tokens`、`stop`、`tool_choice`（`any`↔`required`）、图像 base64↔data URL；无对应字段（`top_k`、`thinking`）丢弃并记日志 | `internal/translate` 12 个用例，含“工具结果必须紧跟 assistant 的 tool_calls”与非法 JSON 参数包装 |
+| SSE 双向映射（FR-6.7） | ✅ OpenAI 松散 delta ↔ Anthropic `message_start`/`content_block_*`/`message_delta`/`message_stop`；工具参数分片 ↔ `input_json_delta`；流结束必然闭合块并发 `message_stop`（即使上游没有 `[DONE]`） | `internal/translate` 流式用例 8 个 + `internal/sse` 用例 8 个（多行 data、CRLF、1MB 单行、残缺尾事件） |
+| 用量与错误（FR-6.8） | ✅ token 计数双向映射（流式路径用 `stream_options.include_usage` 索取真实用量）；两个入口各自返回自己的错误信封；停因双向映射 | `TestMessagesStreamingTranslation`（7/2 token）、`TestOpenAIClientWithAnthropicOnlySource`（5/3/8） |
+| 官方 SDK 冒烟（AT-6 类） | ✅ `scripts/sdk-smoke-anthropic.py`：非流式、流式、工具调用、路由头四项；两条路径（翻译 / 直通）各跑一遍全部 PASS | `make sdk-smoke` 同时跑 openai 与 anthropic 两个 SDK |
+| `internal/sse` 补测（原 M2 遗留） | ✅ 8 个用例 | `internal/sse/sse_test.go` |
+
+**M3 中发现并处理的问题**：Anthropic 要求内容块按 index 严格递增且必须先关闭再开启，而 OpenAI 的
+delta 是无序拼接的。初版转换器在“文本块后接工具块”时漏发了一个 `content_block_stop`（流式测试
+断言捕获），已修正为“开启新块前必然关闭旧块”。
+
+**仍未实现**：`/v1/messages/count_tokens`（P2）、`budget_tokens`/thinking 块的转发（P2）、
+客户端鉴权（FR-10 → M4）。
+
+## 9. 下一步（M4）
+
+1. 网关自身鉴权（FR-10）：`gw-` key（仅存 SHA-256）、per-key 模型白名单/速率/日额度、管理面独立鉴权。
+2. 管理 API（FR-8）：源与密钥 CRUD、手动加模型、探测触发、池导出导入。
+3. Web 控制台（FR-9）：无构建静态页 + `embed` 内嵌，Dashboard/源/池/策略/任务五屏。
+4. 观测性收尾（FR-11）：Prometheus 指标（`/metrics`）、路由决策可按请求 id 查询。
+5. 打包与部署（FR-12/M5 前置）：Dockerfile、systemd 单元、配置校验命令。

@@ -23,6 +23,7 @@ mkdir -p "$BIN" "$WORK"
 
 cleanup() {
   [[ -n "${GW_PID:-}" ]] && kill "$GW_PID" 2>/dev/null
+  [[ -n "${GW2_PID:-}" ]] && kill "$GW2_PID" 2>/dev/null
   [[ -n "${MOCK_PID:-}" ]] && kill "$MOCK_PID" 2>/dev/null
   wait 2>/dev/null
 }
@@ -136,7 +137,55 @@ curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool | head -24
 step "12. scheduler ran discovery and probing in the background (FR-7)"
 grep -E 'job finished|discovery complete|probe run finished' "$WORK/gateway.log" | head -8
 
-step "13. shutdown, then the pool is still there on the next run (F5)"
+step "13. Anthropic entry, translated path (source declares only openai)"
+mock_lines_before=$(wc -l <"$WORK/mock.log")
+curl -sS -N -H 'Content-Type: application/json' \
+  -d '{"model":"auto","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/messages" |
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    printf '%s  %s\n' "$(date +%H:%M:%S.%3N)" "${line:0:100}"
+  done
+sleep 0.3
+printf 'upstream endpoint hit: '
+tail -n +"$((mock_lines_before + 1))" "$WORK/mock.log" | grep -oE 'streamed [0-9]+ (anthropic )?chunks' || echo "(none)"
+
+step "14. Anthropic entry, native passthrough (source also declares anthropic)"
+cat > "$WORK/config-native.json" <<EOF2
+{
+  "state_dir": "$WORK/state-native",
+  "server": { "bind": "127.0.0.1", "port": 8791 },
+  "sources": [{
+    "id": "mock-native",
+    "type": "openai_compatible",
+    "base_url": "http://$MOCK_ADDR",
+    "protocols": ["openai", "anthropic"]
+  }],
+  "probe": { "daily_l2_limit_per_source": 3 },
+  "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 }
+}
+EOF2
+"$BIN/gateway" serve -config "$WORK/config-native.json" -discover-on-start -probe-on-start \
+  >"$WORK/gateway-native.log" 2>&1 &
+GW2_PID=$!
+for _ in $(seq 1 60); do
+  curl -sf "http://127.0.0.1:8791/healthz" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+mock_lines_before=$(wc -l <"$WORK/mock.log")
+curl -sS -N -H 'Content-Type: application/json' \
+  -d '{"model":"auto","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:8791/v1/messages" |
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    printf '%s  %s\n' "$(date +%H:%M:%S.%3N)" "${line:0:100}"
+  done
+sleep 0.3
+printf 'upstream endpoint hit: '
+tail -n +"$((mock_lines_before + 1))" "$WORK/mock.log" | grep -oE 'streamed [0-9]+ (anthropic )?chunks' || echo "(none)"
+kill "$GW2_PID" 2>/dev/null; wait "$GW2_PID" 2>/dev/null; GW2_PID=
+
+step "15. shutdown, then the pool is still there on the next run (F5)"
 kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null; GW_PID=
 "$BIN/gateway" pool -config "$CFG"
 

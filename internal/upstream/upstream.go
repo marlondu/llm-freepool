@@ -122,6 +122,12 @@ func Mask(secret string) string {
 	return secret[:8] + "…" + secret[len(secret)-4:]
 }
 
+// Wire protocols a source may speak.
+const (
+	ProtocolOpenAI    = "openai"    // /chat/completions
+	ProtocolAnthropic = "anthropic" // /messages
+)
+
 // Source is one relay endpoint plus its credentials.
 type Source struct {
 	ID       string
@@ -129,6 +135,10 @@ type Source struct {
 	BaseURL  string
 	Headers  http.Header
 	Disabled bool
+
+	// Protocols lists the wire formats the relay accepts, which decides whether
+	// a client request can be passed through or must be translated (FR-6.4).
+	Protocols []string
 
 	// RPM caps gateway-side request rate for this source. 0 disables it.
 	RPM int
@@ -139,13 +149,15 @@ type Source struct {
 }
 
 // NewSource builds a source. baseURL should include the API version segment
-// (e.g. https://openrouter.ai/api/v1).
+// (e.g. https://openrouter.ai/api/v1). An empty protocols list means OpenAI
+// chat completions, the only format every relay is assumed to serve.
 func NewSource(id, name, baseURL string, keys []*Key, rpm int) *Source {
 	s := &Source{
-		ID:      id,
-		Name:    name,
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		RPM:     rpm,
+		ID:        id,
+		Name:      name,
+		BaseURL:   strings.TrimRight(baseURL, "/"),
+		Protocols: []string{ProtocolOpenAI},
+		RPM:       rpm,
 	}
 	s.keys = keys
 	if rpm > 0 {
@@ -153,6 +165,29 @@ func NewSource(id, name, baseURL string, keys []*Key, rpm int) *Source {
 	}
 	return s
 }
+
+// SetProtocols declares which wire formats the relay accepts.
+func (s *Source) SetProtocols(protocols []string) {
+	if len(protocols) == 0 {
+		protocols = []string{ProtocolOpenAI}
+	}
+	s.Protocols = protocols
+}
+
+// SupportsAny reports whether the source speaks any of the given protocols.
+func (s *Source) SupportsAny(want ...string) bool {
+	for _, have := range s.Protocols {
+		for _, w := range want {
+			if have == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Supports reports whether the source speaks one protocol.
+func (s *Source) Supports(protocol string) bool { return s.SupportsAny(protocol) }
 
 // Keys returns the configured keys.
 func (s *Source) Keys() []*Key { return s.keys }

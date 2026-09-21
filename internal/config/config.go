@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"llm-api-gateway/internal/upstream"
 )
 
 // SchemaVersion is the current config schema.
@@ -72,6 +74,12 @@ type Source struct {
 
 	ExtraHeaders map[string]string `json:"extra_headers"`
 
+	// Protocols lists the wire formats this relay accepts. Empty means
+	// ["openai"]; add "anthropic" for relays that also serve /messages
+	// (OpenRouter does), which lets Anthropic clients go through untouched
+	// (FR-6.4).
+	Protocols []string `json:"protocols"`
+
 	// Enabled defaults to true; use a pointer so "absent" differs from false.
 	Enabled *bool `json:"enabled"`
 
@@ -86,6 +94,22 @@ type Source struct {
 
 // IsEnabled reports the effective enabled flag.
 func (s Source) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
+
+// EffectiveProtocols returns the protocols to declare upstream.
+func (s Source) EffectiveProtocols() []string {
+	if len(s.Protocols) > 0 {
+		return s.Protocols
+	}
+	// A relay known to expose the Messages API can serve both formats, so
+	// Anthropic clients can pass through without translation.
+	if s.Type == TypeOpenRouter {
+		return []string{upstream.ProtocolOpenAI, upstream.ProtocolAnthropic}
+	}
+	if s.Type == TypeAnthropicOnly {
+		return []string{upstream.ProtocolAnthropic}
+	}
+	return []string{upstream.ProtocolOpenAI}
+}
 
 // FreeRules configures free detection per source (FR-2.2).
 type FreeRules struct {
@@ -351,6 +375,13 @@ func (c *Config) Validate() error {
 		}
 		if s.RPM < 0 {
 			problems = append(problems, where+": rpm_limit cannot be negative")
+		}
+		for _, p := range s.Protocols {
+			switch p {
+			case upstream.ProtocolOpenAI, upstream.ProtocolAnthropic:
+			default:
+				problems = append(problems, where+": unknown protocol "+p)
+			}
 		}
 	}
 

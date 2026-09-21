@@ -14,6 +14,10 @@
       "api_key_env": "OPENROUTER_API_KEY",
       "extra_api_key_envs": null,
       "extra_headers": null,
+      "protocols": [
+        "openai",
+        "anthropic"
+      ],
       "enabled": true,
       "rpm_limit": 0,
       "weight": 0,
