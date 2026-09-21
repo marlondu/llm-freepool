@@ -535,6 +535,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | **M2 OpenAI 兼容 + 路由** ✅ 2026-09-20 | FR-5（含打分与熔断）、FR-6.1/6.3/6.4/6.5/6.6/6.8/6.9、FR-4.2、FR-11.3 | ✅ 完成：能力门控（tools/vision/json/上下文）、加权打分（权重可配）、模型级+源级熔断、请求统计回写（含 p50/p95/TTFT）、官方 `openai` SDK 四项冒烟全过。证据见 `docs/tech-spike.md` §7 |
 | **M3 流式 + Anthropic 兼容** ✅ 2026-09-21 | FR-6.2/6.3/6.5/6.6/6.7/6.8（Anthropic 入口、字段与 SSE 双向映射、错误信封）、FR-6.4（协议直通优先） | ✅ 完成：`POST /v1/messages` 与 OpenAI 入口并存；协议直通优先，必要时双向翻译（含工具调用与 SSE 事件）；官方 `anthropic` SDK 四项冒烟通过；演示脚本同时展示两条路径。证据见 `docs/tech-spike.md` §8 |
 | **M4 调度 + 管理 API + Web** ✅ 核心交付 | FR-7、FR-8、FR-9、FR-10、FR-11、内部管理面与控制台、网关自身鉴权、指标与路由追溯、SDK 冒烟（Anthropic 原生直通） | ✅ 完成核心：多源配置持久化、探测预算与逆退、状态机、熔断、请求统计回写、协议直通、管理面基础、控制台登录与静态资产、官方 Anthropic SDK 测试通过。未做完的部分：完整 CSS 细节、所有表格的筛选/分页、完整监控图表面板、任务运行历史完整呈现。
+| 证据参考 | `docs/tech-spike.md` §8（协议直通与映射证据）、`scripts/demo.sh`（第 13/14 步）、`scripts/sdk-smoke-anthropic.py`（Anthropic SDK 冒烟 4/4 PASS）、`internal/auth/keys_test.go`（鉴权 7 用例）、`internal/router/router_test.go`（打分与熔断 12 用例）、`internal/admin/admin_test.go`（管理面基础 3 用例） |
 | **M5 观测 + 打包 + 验收** | FR-11、FR-12、NFR 达标验证、Docker/systemd | 全部 P0 验收用例通过；`/metrics` 可用；压测报告 |
 
 ---
