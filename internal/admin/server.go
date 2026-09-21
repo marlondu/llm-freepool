@@ -1,0 +1,278 @@
+// Package admin implements the management API and backs the web console
+// (FR-8). It is deliberately separate from the client-facing handlers: the
+// admin surface may mutate configuration, the client surface never does.
+package admin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/metrics"
+	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/probe"
+	"llm-api-gateway/internal/routes"
+	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/upstream"
+)
+
+// Operations are the runtime actions the admin API delegates to the server
+// wiring, which owns the catalog clients and the prober.
+type Operations interface {
+	// ApplyConfig rebuilds the upstream registry and the router from the live
+	// configuration.
+	ApplyConfig() error
+	// Discover refreshes the pool from one source (or all when id is empty).
+	Discover(ctx context.Context, sourceID string) (DiscoverResult, error)
+	// Probe runs probes for one model (or every due model when modelID is
+	// empty, or the whole pool when force is set).
+	Probe(ctx context.Context, modelID string, force bool) (probe.Report, error)
+	// TestSource checks credentials and quota for one source.
+	TestSource(ctx context.Context, sourceID string) (SourceTest, error)
+}
+
+// DiscoverResult summarizes one discovery run.
+type DiscoverResult struct {
+	Source   string `json:"source"`
+	Free     int    `json:"free"`
+	Inserted int    `json:"inserted"`
+	Updated  int    `json:"updated"`
+}
+
+// SourceTest reports a source's health.
+type SourceTest struct {
+	SourceID       string  `json:"source_id"`
+	OK             bool    `json:"ok"`
+	Label          string  `json:"label,omitempty"`
+	FreeTier       *bool   `json:"free_tier,omitempty"`
+	LimitRemaining float64 `json:"limit_remaining,omitempty"`
+	Limit          float64 `json:"limit,omitempty"`
+	Error          string  `json:"error,omitempty"`
+}
+
+// Server is the admin API handler set.
+type Server struct {
+	// GetConfig returns the live configuration, and UpdateConfig applies a
+	// mutation: persisting it to disk and rebuilding the running subsystems.
+	// The server wiring owns both so the admin API never races the request path.
+	GetConfig    func() config.Config
+	UpdateConfig func(func(*config.Config) error) error
+
+	Ops Operations
+
+	Pool      *pool.Pool
+	Keys      *auth.Store
+	Budget    *probe.Budget
+	Scheduler *sched.Scheduler
+	RouteLog  *routes.Log
+	Metrics   *metrics.Registry
+
+	// Registry exposes redacted upstream key state (FR-8.2).
+	Registry *upstream.Registry
+
+	Version string
+	Started time.Time
+
+	Log *slog.Logger
+	Now func() time.Time
+}
+
+func (s *Server) clock() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Server) logger() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
+// Routes builds the admin handler tree. Every route is authenticated.
+func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
+	if s.Started.IsZero() {
+		s.Started = s.clock()
+	}
+
+	mux := http.NewServeMux()
+
+	// Session lifecycle: login must be reachable without a session.
+	mux.HandleFunc("POST /admin/api/login", s.handleLogin(adminAuth))
+	mux.HandleFunc("POST /admin/api/logout", s.handleLogout(adminAuth))
+
+	guard := func(write bool, h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if err := adminAuth.Authorized(r, s.clock(), write); err != nil {
+				writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+				return
+			}
+			h(w, r)
+		}
+	}
+
+	read := func(h http.HandlerFunc) http.HandlerFunc { return guard(false, h) }
+	write := func(h http.HandlerFunc) http.HandlerFunc { return guard(true, h) }
+
+	mux.HandleFunc("GET /admin/api/status", read(s.handleStatus))
+
+	mux.HandleFunc("GET /admin/api/sources", read(s.handleSourcesList))
+	mux.HandleFunc("POST /admin/api/sources", write(s.handleSourceUpsert))
+	mux.HandleFunc("POST /admin/api/sources/delete", write(s.handleSourceDelete))
+	mux.HandleFunc("POST /admin/api/sources/test", write(s.handleSourceTest))
+	mux.HandleFunc("POST /admin/api/sources/discover", write(s.handleSourceDiscover))
+	mux.HandleFunc("GET /admin/api/sources/keys", read(s.handleSourceKeyStates))
+
+	mux.HandleFunc("GET /admin/api/models", read(s.handleModelsList))
+	mux.HandleFunc("POST /admin/api/models", write(s.handleModelCreate))
+	mux.HandleFunc("POST /admin/api/models/update", write(s.handleModelUpdate))
+	mux.HandleFunc("POST /admin/api/models/delete", write(s.handleModelDelete))
+	mux.HandleFunc("POST /admin/api/models/probe", write(s.handleModelProbe))
+	mux.HandleFunc("GET /admin/api/models/export", read(s.handleModelsExport))
+	mux.HandleFunc("POST /admin/api/models/import", write(s.handleModelsImport))
+
+	mux.HandleFunc("GET /admin/api/keys", read(s.handleKeysList))
+	mux.HandleFunc("POST /admin/api/keys", write(s.handleKeyCreate))
+	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(s.handleKeyUpdate))
+	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(s.handleKeyRevoke))
+
+	mux.HandleFunc("GET /admin/api/policy", read(s.handlePolicyGet))
+	mux.HandleFunc("PUT /admin/api/policy", write(s.handlePolicyPut))
+
+	mux.HandleFunc("GET /admin/api/tasks", read(s.handleTasks))
+	mux.HandleFunc("POST /admin/api/tasks/run", write(s.handleTaskRun))
+
+	mux.HandleFunc("GET /admin/api/requests", read(s.handleRequestsList))
+	mux.HandleFunc("GET /admin/api/requests/{id}", read(s.handleRequestGet))
+
+	return mux
+}
+
+// --- status ---
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	counts := s.Pool.CountByState()
+	byState := make(map[string]int, len(counts))
+	for state, n := range counts {
+		byState[string(state)] = n
+	}
+
+	cfg := s.config()
+	sources := make([]map[string]any, 0, len(cfg.Sources))
+	for _, src := range cfg.Sources {
+		var missing bool
+		if len(src.KeyEnvs()) > 0 && len(src.Secrets()) == 0 {
+			missing = true
+		}
+		sources = append(sources, map[string]any{
+			"id":             src.ID,
+			"name":           src.Name,
+			"type":           src.Type,
+			"base_url":       src.BaseURL,
+			"enabled":        src.IsEnabled(),
+			"protocols":      src.EffectiveProtocols(),
+			"rpm_limit":      src.RPM,
+			"credentials":    len(src.Secrets()),
+			"missing_secret": missing,
+		})
+	}
+	probeCfg := map[string]any{
+		"enabled":                   cfg.Probe.IsEnabled(),
+		"daily_l2_limit_per_source": cfg.Probe.Limit(),
+		"trust_l1":                  cfg.Probe.TrustL1Enabled(),
+		"levels":                    cfg.Probe.Levels,
+	}
+	onlyFree := cfg.Policy.FreeOnly()
+	probeRequired := cfg.Policy.ProbeRequired()
+
+	budgetUsed := map[string]int{}
+	for _, src := range cfg.Sources {
+		budgetUsed[src.ID] = s.Budget.Used(src.ID, s.clock())
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":        s.Version,
+		"uptime_seconds": int(s.clock().Sub(s.Started).Seconds()),
+		"pool":           byState,
+		"models":         s.Pool.Len(),
+		"sources":        sources,
+		"source_health":  s.Pool.SourceHealths(),
+		"budget_today":   budgetUsed,
+		"probe":          probeCfg,
+		"policy": map[string]any{
+			"only_free":          onlyFree,
+			"require_probe_pass": probeRequired,
+		},
+		"api_keys": s.Keys.Len(),
+	})
+}
+
+// --- helpers ---
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]string{"code": code, "message": message},
+	})
+}
+
+// decodeJSON reads a bounded JSON body into v.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(trimSpace(body)) == 0 {
+		return errors.New("request body is empty")
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	return nil
+}
+
+func trimSpace(b []byte) []byte {
+	start, end := 0, len(b)
+	for start < end && (b[start] == ' ' || b[start] == '\n' || b[start] == '\r' || b[start] == '\t') {
+		start++
+	}
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\n' || b[end-1] == '\r' || b[end-1] == '\t') {
+		end--
+	}
+	return b[start:end]
+}
+
+// config returns the live configuration.
+func (s *Server) config() config.Config {
+	if s.GetConfig == nil {
+		return config.Default()
+	}
+	return s.GetConfig()
+}
+
+// withConfig applies a mutation through the wiring, which persists it and
+// rebuilds the affected subsystems (FR-12.1).
+func (s *Server) withConfig(mutate func(*config.Config) error) error {
+	if s.UpdateConfig == nil {
+		return errConfigReadOnly
+	}
+	return s.UpdateConfig(mutate)
+}
+
+// errConfigReadOnly guards against a partially wired admin server.
+var errConfigReadOnly = errors.New("admin: configuration updates are not wired")

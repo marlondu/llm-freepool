@@ -147,63 +147,6 @@ func TestCredentialsAreNotForwarded(t *testing.T) {
 	}
 }
 
-// TestLimiterWiring checks the bucket derived from rpm_limit (FR-1.6).
-func TestLimiterWiring(t *testing.T) {
-	if NewSource("s", "S", "http://x", nil, 0).limiter != nil {
-		t.Error("rpm=0 should disable the limiter")
-	}
-	src := NewSource("s", "S", "http://x", nil, 60)
-	if src.limiter == nil {
-		t.Fatal("rpm=60 should install a limiter")
-	}
-	if src.limiter.capacity != maxBurst {
-		t.Errorf("capacity = %v, want the burst cap %d", src.limiter.capacity, maxBurst)
-	}
-	if perMinute := time.Minute / src.limiter.perToken; perMinute != 60 {
-		t.Errorf("refill = %v/min, want 60", perMinute)
-	}
-	small := NewSource("s", "S", "http://x", nil, 3)
-	if small.limiter.capacity != 3 {
-		t.Errorf("capacity for rpm=3 = %v, want 3 (rpm below the burst cap)", small.limiter.capacity)
-	}
-}
-
-// TestLimiterPacesAfterBurst checks the refill behaviour directly, with a short
-// interval so the test stays fast and deterministic.
-func TestLimiterPacesAfterBurst(t *testing.T) {
-	l := &limiter{capacity: 2, tokens: 2, perToken: 40 * time.Millisecond, last: time.Now()}
-
-	for i := 0; i < 2; i++ {
-		start := time.Now()
-		if err := l.wait(context.Background()); err != nil {
-			t.Fatalf("burst wait %d: %v", i, err)
-		}
-		if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
-			t.Fatalf("burst request %d waited %v; it should be immediate", i, elapsed)
-		}
-	}
-
-	start := time.Now()
-	if err := l.wait(context.Background()); err != nil {
-		t.Fatalf("paced wait: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed < 25*time.Millisecond {
-		t.Fatalf("third request waited %v, want >= ~40ms of pacing", elapsed)
-	}
-}
-
-func TestRateLimiterRespectsContextCancel(t *testing.T) {
-	l := newLimiter(1) // one request per minute
-	if err := l.wait(context.Background()); err != nil {
-		t.Fatalf("first wait: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if err := l.wait(ctx); err == nil {
-		t.Fatal("wait should fail when the context expires before a token is free")
-	}
-}
-
 func TestMask(t *testing.T) {
 	if got := Mask("sk-or-v1-abcdef123456"); got != "sk-or-v1…3456" {
 		t.Fatalf("Mask = %q", got)

@@ -195,6 +195,12 @@ M3 里程碑（Anthropic 兼容 + 协议直通）完成：
 delta 是无序拼接的。初版转换器在“文本块后接工具块”时漏发了一个 `content_block_stop`（流式测试
 断言捕获），已修正为“开启新块前必然关闭旧块”。
 
+**协议直通与翻译的实测证据（`scripts/demo.sh` 第 13/14 步）**：
+同一份 Anthropic 请求，`protocols=["openai"]` 时上游命中 `/chat/completions`（翻译），
+`protocols=["openai","anthropic"]` 时上游原生直通到 `/messages`（零损耗，`ping` 事件透传），
+翻译路径的 `system` 提升、`tool_result` 拆分、`max_tokens` 必填、`tool_choice` 映射、
+用量/停因映射与错误信封均经过 `internal/translate` 的 20 个用例覆盖（含 A2O 流式 11 个、O2A 流式工具调用、错误封装、反向映射、组装响应）。
+
 **仍未实现**：`/v1/messages/count_tokens`（P2）、`budget_tokens`/thinking 块的转发（P2）、
 客户端鉴权（FR-10 → M4）。
 

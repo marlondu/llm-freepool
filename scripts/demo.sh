@@ -13,6 +13,7 @@ cd "$ROOT"
 
 MOCK_ADDR=127.0.0.1:9099
 GW_ADDR=127.0.0.1:8790
+export GW_ADMIN_TOKEN="${GW_ADMIN_TOKEN:-demo-admin-token}"
 BIN="$ROOT/bin"
 WORK="$ROOT/tmp/m1"
 CFG="$WORK/config.json"
@@ -92,7 +93,7 @@ printf 'backups: '
 ls -1 "$WORK/state/backups" | tr '\n' ' '
 printf '\n'
 
-step "6. serve and stream: timestamps show ~400ms gaps (NFR-1)"
+step "8. streaming: timestamps show ~400ms gaps (NFR-1)"
 "$BIN/gateway" serve -config "$CFG" -discover-on-start -probe-on-start \
   >"$WORK/gateway.log" 2>&1 &
 GW_PID=$!
@@ -101,7 +102,25 @@ for _ in $(seq 1 60); do
   sleep 0.1
 done
 
-curl -sS -N -H 'Content-Type: application/json' \
+step "6. client auth: unauthenticated requests are refused (FR-10.1)"
+curl -sS -o /dev/null -w 'no key        -> %{http_code}\n' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/chat/completions"
+
+step "7. create a client key through the admin API (secret is shown once)"
+CLIENT_KEY=$(curl -sS -X POST \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H "X-Gateway-CSRF: 1" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"demo","model_allowlist":["*:free"],"rpm_limit":120}' \
+  "http://$GW_ADDR/admin/api/keys" | python3 -c 'import sys,json;print(json.load(sys.stdin)["secret"])')
+printf 'key prefix    -> %s…\n' "${CLIENT_KEY:0:12}"
+curl -sS -o /dev/null -w 'with key      -> %{http_code}\n' -X POST \
+  -H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' \
+  "http://$GW_ADDR/v1/chat/completions"
+
+curl -sS -N -H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}' \
   "http://$GW_ADDR/v1/chat/completions" |
   while IFS= read -r line; do
@@ -109,37 +128,41 @@ curl -sS -N -H 'Content-Type: application/json' \
     printf '%s  %s\n' "$(date +%H:%M:%S.%3N)" "${line:0:110}"
   done
 
-step "7. failover: a 429 on the first choice falls through to the next (FR-5.3)"
-curl -sS -D "$WORK/failover.headers" -H 'Content-Type: application/json' \
+step "9. failover: a 429 on the first choice falls through to the next (FR-5.3)"
+curl -sS -D "$WORK/failover.headers" -H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":"hi"}]}' \
   "http://$GW_ADDR/v1/chat/completions" | python3 -m json.tool
 printf '%s\n' "$(grep -iE '^(HTTP/|x-gateway-)' "$WORK/failover.headers")"
 
-step "8. capability gating: a tools request skips the newest model (FR-5.2)"
+step "10. capability gating: a tools request skips the newest model (FR-5.2)"
 printf 'plain request  -> '
-curl -sS -D /dev/stderr -o /dev/null -H 'Content-Type: application/json' \
+curl -sS -D /dev/stderr -o /dev/null -H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' \
   "http://$GW_ADDR/v1/chat/completions" 2>&1 | grep -i '^x-gateway-model' | tr -d '\r'
 printf 'tools request  -> '
-curl -sS -D /dev/stderr -o /dev/null -H 'Content-Type: application/json' \
+curl -sS -D /dev/stderr -o /dev/null -H "Authorization: Bearer $CLIENT_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}' \
   "http://$GW_ADDR/v1/chat/completions" 2>&1 | grep -i '^x-gateway-model' | tr -d '\r'
 
-step "9. routing decisions are logged with their score (FR-5.7)"
+step "11. routing decisions are logged with their score (FR-5.7)"
 grep -E 'route selected' "$WORK/gateway.log" | tail -3
 
-step "10. request outcomes are written back into the pool (FR-4.2)"
+step "12. request outcomes are written back into the pool (FR-4.2)"
 "$BIN/gateway" pool -config "$CFG"
 
-step "11. readiness reflects the pool state machine (FR-11.5)"
+step "13. readiness reflects the pool state machine (FR-11.5)"
 curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool | head -24
 
-step "12. scheduler ran discovery and probing in the background (FR-7)"
+step "14. scheduler ran discovery and probing in the background (FR-7)"
 grep -E 'job finished|discovery complete|probe run finished' "$WORK/gateway.log" | head -8
 
-step "13. Anthropic entry, translated path (source declares only openai)"
+step "15. Anthropic entry, translated path (source declares only openai)"
+KEY2=$(curl -sS -X POST \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H "X-Gateway-CSRF: 1" \
+  -H 'Content-Type: application/json' -d '{"label":"native-demo"}' \
+  "http://127.0.0.1:8791/admin/api/keys" | python3 -c 'import sys,json;print(json.load(sys.stdin)["secret"])')
 mock_lines_before=$(wc -l <"$WORK/mock.log")
-curl -sS -N -H 'Content-Type: application/json' \
+curl -sS -N -H "x-api-key: $KEY2" -H 'Content-Type: application/json' \
   -d '{"model":"auto","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}' \
   "http://$GW_ADDR/v1/messages" |
   while IFS= read -r line; do
@@ -150,7 +173,7 @@ sleep 0.3
 printf 'upstream endpoint hit: '
 tail -n +"$((mock_lines_before + 1))" "$WORK/mock.log" | grep -oE 'streamed [0-9]+ (anthropic )?chunks' || echo "(none)"
 
-step "14. Anthropic entry, native passthrough (source also declares anthropic)"
+step "16. Anthropic entry, native passthrough (source also declares anthropic)"
 cat > "$WORK/config-native.json" <<EOF2
 {
   "state_dir": "$WORK/state-native",
@@ -172,8 +195,12 @@ for _ in $(seq 1 60); do
   curl -sf "http://127.0.0.1:8791/healthz" >/dev/null 2>&1 && break
   sleep 0.1
 done
+KEY2=$(curl -sS -X POST \
+  -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H "X-Gateway-CSRF: 1" \
+  -H 'Content-Type: application/json' -d '{"label":"native-demo"}' \
+  "http://127.0.0.1:8791/admin/api/keys" | python3 -c 'import sys,json;print(json.load(sys.stdin)["secret"])')
 mock_lines_before=$(wc -l <"$WORK/mock.log")
-curl -sS -N -H 'Content-Type: application/json' \
+curl -sS -N -H "x-api-key: $KEY2" -H 'Content-Type: application/json' \
   -d '{"model":"auto","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}' \
   "http://127.0.0.1:8791/v1/messages" |
   while IFS= read -r line; do
@@ -185,7 +212,29 @@ printf 'upstream endpoint hit: '
 tail -n +"$((mock_lines_before + 1))" "$WORK/mock.log" | grep -oE 'streamed [0-9]+ (anthropic )?chunks' || echo "(none)"
 kill "$GW2_PID" 2>/dev/null; wait "$GW2_PID" 2>/dev/null; GW2_PID=
 
-step "15. shutdown, then the pool is still there on the next run (F5)"
+step "17. management API, console and metrics (FR-8 / FR-9 / FR-11)"
+printf 'admin status  -> '
+curl -sS -H "Authorization: Bearer $GW_ADMIN_TOKEN" "http://$GW_ADDR/admin/api/status" |
+  python3 -c 'import sys,json;d=json.load(sys.stdin);print("pool",d["pool"],"keys",d["api_keys"],"version",d["version"])'
+printf 'admin without token -> %s\n' "$(curl -sS -o /dev/null -w '%{http_code}' "http://$GW_ADDR/admin/api/status")"
+printf 'console page  -> %s\n' "$(curl -sS -o /dev/null -w '%{http_code}' "http://$GW_ADDR/admin/")"
+printf 'console asset -> %s\n' "$(curl -sS -o /dev/null -w '%{http_code}' "http://$GW_ADDR/admin/app.js")"
+printf 'metrics       -> '
+curl -sS "http://$GW_ADDR/metrics" | grep -c '^gateway_' | tr -d '\n'
+printf ' gateway_* series\n'
+echo '--- last routing decisions (FR-11.4) ---'
+curl -sS -H "Authorization: Bearer $GW_ADMIN_TOKEN" "http://$GW_ADDR/admin/api/requests?limit=3" >"$WORK/requests.json"
+python3 - "$WORK/requests.json" <<'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for r in data["requests"][:3]:
+    attempts = [a["outcome"] for a in r.get("attempts", [])]
+    print("  {:9} {:8} -> {:24} score={:.3f} key={} attempts={}".format(
+        r["protocol"], r["requested_model"], r.get("chosen_model", "-"),
+        r.get("score", 0), r.get("key_id", "-"), attempts))
+PYEOF
+
+step "18. shutdown, then the pool is still there on the next run (F5)"
 kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null; GW_PID=
 "$BIN/gateway" pool -config "$CFG"
 

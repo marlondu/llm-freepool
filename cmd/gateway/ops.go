@@ -1,0 +1,355 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"llm-api-gateway/internal/admin"
+	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/catalog"
+	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/probe"
+	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/upstream"
+)
+
+// adminOps implements admin.Operations against the running server, which owns
+// the catalog clients, the prober and the live registry.
+type adminOps struct {
+	log      logger
+	cfg      func() config.Config
+	pool     *pool.Pool
+	budget   *probe.Budget
+	prober   *probe.Prober
+	registry func() *upstream.Registry
+	router   *router.Router
+	// setRegistry swaps the registry used by the request path.
+	setRegistry func(*upstream.Registry)
+	discover    func(ctx context.Context, cfg config.Config, sourceID string) (admin.DiscoverResult, error)
+}
+
+func (o *adminOps) ApplyConfig() error {
+	cfg := o.cfg()
+
+	// Rebuild the upstream registry so edits to sources, protocols and limits
+	// take effect without a restart.
+	reg, missing := buildRegistry(cfg, o.log)
+	for _, m := range missing {
+		o.log.Warn("no credentials for source", "source", m)
+	}
+	o.setRegistry(reg)
+
+	// Sync pool entries with the new source set: disable what was turned off,
+	// and drop entries whose source disappeared.
+	known := map[string]bool{}
+	for _, src := range cfg.Sources {
+		known[src.ID] = true
+		o.pool.SetSourceEnabled(src.ID, src.IsEnabled())
+	}
+	for _, e := range o.pool.All() {
+		if !known[e.Source.ID] {
+			o.pool.RemoveSource(e.Source.ID)
+			break
+		}
+	}
+
+	// Retune routing weights and the breaker policy.
+	weights, breakerPolicy := routingConfig(cfg)
+	o.pool.SetBreakerPolicy(breakerPolicy)
+	o.router.Update(func(opts *router.Options) {
+		opts.Weights = weights
+		opts.OnlyFree = cfg.Policy.FreeOnly()
+		opts.IncludeUnverified = !cfg.Policy.ProbeRequired()
+		opts.MinSourceSamples = breakerPolicy.MinSamples
+		opts.SourceErrorRate = breakerPolicy.ErrorRate
+	})
+
+	// Probing parameters that the prober reads per run.
+	o.prober.DailyL2Limit = cfg.Probe.Limit()
+	o.prober.TrustL1 = cfg.Probe.TrustL1Enabled()
+	o.prober.Levels = cfg.Probe.Levels
+	o.prober.Concurrency = cfg.Probe.Concurrency
+	o.prober.Timeout = cfg.ProbeTimeout()
+
+	o.log.Info("configuration applied",
+		"sources", len(cfg.Sources), "only_free", cfg.Policy.FreeOnly(),
+		"require_probe_pass", cfg.Policy.ProbeRequired())
+	return nil
+}
+
+func (o *adminOps) Discover(ctx context.Context, sourceID string) (admin.DiscoverResult, error) {
+	cfg := o.cfg()
+	result := admin.DiscoverResult{}
+	state := discoveredState(cfg)
+
+	for _, src := range cfg.Sources {
+		if sourceID != "" && src.ID != sourceID {
+			continue
+		}
+		if !src.IsEnabled() {
+			continue
+		}
+		inserted, updated, free, err := discoverSource(ctx, o.log, cfg, src, o.pool, state)
+		if err != nil {
+			return result, err
+		}
+		result.Source = src.ID
+		result.Free += free
+		result.Inserted += inserted
+		result.Updated += updated
+	}
+	if result.Source == "" && sourceID != "" {
+		return result, fmt.Errorf("unknown or disabled source %q", sourceID)
+	}
+	return result, nil
+}
+
+func (o *adminOps) Probe(ctx context.Context, modelID string, force bool) (probe.Report, error) {
+	if modelID == "" {
+		return o.prober.Run(ctx, probe.Options{Force: force}), nil
+	}
+	entry, ok := o.pool.Get(modelID)
+	if !ok {
+		return probe.Report{}, fmt.Errorf("unknown model entry %q", modelID)
+	}
+	// Probe exactly this entry: clear its schedule so the queue picks it up.
+	o.pool.SetState(entry.ID, entry.State, entry.StateReason)
+	report := o.prober.Run(ctx, probe.Options{Force: true, SourceID: entry.Source.ID})
+	filtered := report
+	filtered.Results = nil
+	for _, res := range report.Results {
+		if res.EntryID == modelID {
+			filtered.Results = append(filtered.Results, res)
+		}
+	}
+	if len(filtered.Results) == 0 {
+		return report, nil
+	}
+	filtered.Probed = len(filtered.Results)
+	filtered.ByVerdict = map[string]int{}
+	for _, res := range filtered.Results {
+		filtered.ByVerdict[string(res.Verdict)]++
+	}
+	return filtered, nil
+}
+
+func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.SourceTest, error) {
+	cfg := o.cfg()
+	for _, src := range cfg.Sources {
+		if sourceID != "" && src.ID != sourceID {
+			continue
+		}
+		client := &catalog.Client{
+			BaseURL: src.BaseURL, APIKey: sourceKey(src), HTTP: upstream.NewHTTPClient(),
+		}
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		info, err := client.GetKey(ctx)
+		cancel()
+
+		result := admin.SourceTest{SourceID: src.ID}
+		if err != nil {
+			result.Error = err.Error()
+			return result, nil
+		}
+		result.OK = true
+		result.Label = info.Label
+		result.FreeTier = &info.IsFreeTier
+		result.LimitRemaining = info.LimitRemaining
+		result.Limit = info.Limit
+		return result, nil
+	}
+	return admin.SourceTest{}, fmt.Errorf("unknown source %q", sourceID)
+}
+
+// --- key hot reload ---
+
+// keyReloader watches the keys file so keys created by the CLI (or edited by
+// hand) become usable without restarting the server.
+type keyReloader struct {
+	path  string
+	store *auth.Store
+	mtime time.Time
+	size  int64
+}
+
+func newKeyReloader(path string, store *auth.Store) *keyReloader {
+	return &keyReloader{path: path, store: store}
+}
+
+// reloadIfChanged swaps in a new key set when the file moved on disk.
+func (r *keyReloader) reloadIfChanged(log logger) {
+	if r == nil || r.path == "" {
+		return
+	}
+	info, err := os.Stat(r.path)
+	if err != nil {
+		return
+	}
+	if info.ModTime().Equal(r.mtime) && info.Size() == r.size {
+		return
+	}
+
+	fresh := auth.NewStore(r.path)
+	if err := fresh.Load(); err != nil {
+		log.Warn("could not reload the api keys file", "path", r.path, "err", err)
+		return
+	}
+	r.store.ReplaceFrom(fresh)
+	r.mtime, r.size = info.ModTime(), info.Size()
+	log.Info("api keys reloaded from disk", "path", r.path, "keys", fresh.Len())
+}
+
+// --- admin token bootstrap ---
+
+// resolveAdminToken reads the admin token from the environment, or mints one
+// into the state directory on first start so the console is usable out of the
+// box without shipping a default credential.
+func resolveAdminToken(cfg config.Config, log logger) string {
+	env := cfg.Security.AdminEnv()
+	if token := strings.TrimSpace(os.Getenv(env)); token != "" {
+		return token
+	}
+
+	path := filepath.Join(cfg.StateDir, "admin-token")
+	if data, err := os.ReadFile(path); err == nil {
+		token := strings.TrimSpace(string(data))
+		if token != "" {
+			log.Info("admin token loaded from state file", "path", path, "env", env)
+			return token
+		}
+	}
+
+	token, err := auth.GenerateSecret()
+	if err != nil {
+		log.Error("could not generate an admin token; the console stays disabled", "err", err)
+		return ""
+	}
+	if err := auth.EnsureDir(cfg.StateDir); err != nil {
+		log.Error("could not create the state directory", "err", err)
+		return ""
+	}
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		log.Error("could not persist the admin token; the console stays disabled", "err", err)
+		return ""
+	}
+	log.Warn("generated a new admin token for the console and management API",
+		"path", path, "env", env,
+		"hint", "export "+env+"=$(cat "+path+") to reuse it from scripts")
+	return token
+}
+
+// --- keys CLI ---
+
+func cmdKeys(args []string) error {
+	fs := newFlagSet("keys", args)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	action := fs.String("action", "list", "list|create|revoke|disable|enable")
+	label := fs.String("label", "", "label for a new key")
+	allowlist := fs.String("allow", "", "comma-separated model allowlist patterns (for example *:free)")
+	rpm := fs.Int("rpm", 0, "requests-per-minute cap")
+	tokenCap := fs.Int("daily-tokens", 0, "daily token budget")
+	ttl := fs.Int("ttl", 0, "validity in seconds (0 = no expiry)")
+	keyID := fs.String("id", "", "key id for revoke/disable/enable")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+
+	store := auth.NewStore(auth.DefaultPath(cfg.StateDir))
+	if err := store.Load(); err != nil {
+		return err
+	}
+
+	switch *action {
+	case "list":
+		views := store.List()
+		if len(views) == 0 {
+			fmt.Println("no keys yet; create one with: gateway keys -action create -label laptop")
+			return nil
+		}
+		fmt.Printf("%-14s %-16s %-8s %-22s %-6s %-10s %s\n",
+			"ID", "LABEL", "ENABLED", "ALLOWLIST", "RPM", "DAILY CAP", "USAGE TODAY")
+		for _, k := range views {
+			allow := strings.Join(k.ModelAllowlist, ",")
+			if allow == "" {
+				allow = "(any)"
+			}
+			fmt.Printf("%-14s %-16s %-8v %-22s %-6d %-10d %d req / %d tok\n",
+				k.ID, truncate(k.Label, 16), k.Enabled, truncate(allow, 22), k.RPM, k.DailyTokenCap,
+				k.Usage.Requests, k.Usage.Tokens)
+		}
+		return nil
+
+	case "create":
+		secret, view, err := store.Create(auth.CreateOptions{
+			Label:          *label,
+			ModelAllowlist: splitCSV(*allowlist),
+			RPM:            *rpm,
+			DailyTokenCap:  *tokenCap,
+			TTL:            time.Duration(*ttl) * time.Second,
+		})
+		if err != nil {
+			return err
+		}
+		if err := store.Save(); err != nil {
+			return err
+		}
+		log.Info("client key created", "id", view.ID, "label", view.Label)
+		// Print the secret as JSON so scripts can capture it.
+		out := map[string]any{"id": view.ID, "label": view.Label, "secret": secret}
+		data, _ := json.Marshal(out)
+		fmt.Println(string(data))
+		return nil
+
+	case "revoke", "disable", "enable":
+		if *keyID == "" {
+			return fmt.Errorf("-id is required for %s", *action)
+		}
+		var err error
+		if *action == "revoke" {
+			err = store.Revoke(*keyID)
+		} else {
+			_, err = store.Update(*keyID, func(k *auth.Key) error {
+				k.Enabled = *action == "enable"
+				return nil
+			})
+		}
+		if err != nil {
+			return err
+		}
+		if err := store.Save(); err != nil {
+			return err
+		}
+		fmt.Printf("%s: %s ok\n", *action, *keyID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown action %q (list|create|revoke|disable|enable)", *action)
+	}
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}

@@ -11,6 +11,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"llm-api-gateway/internal/pool"
@@ -80,13 +81,20 @@ type Options struct {
 	Now func() time.Time
 }
 
-// Router selects and orders candidates.
+// Router selects and orders candidates. Its options are guarded so the admin
+// API can retune weights while traffic is flowing (FR-8.5).
 type Router struct {
+	mu   sync.RWMutex
 	opts Options
 }
 
 // New builds a Router.
 func New(opts Options) *Router {
+	return &Router{opts: normalise(opts)}
+}
+
+// normalise fills the defaults that keep a zero option usable.
+func normalise(opts Options) Options {
 	if opts.Weights == (Weights{}) {
 		opts.Weights = DefaultWeights()
 	}
@@ -102,7 +110,7 @@ func New(opts Options) *Router {
 	if opts.SourceErrorRate <= 0 {
 		opts.SourceErrorRate = 0.6
 	}
-	return &Router{opts: opts}
+	return opts
 }
 
 // Candidate is one scored entry.
@@ -112,33 +120,47 @@ type Candidate struct {
 	Detail string
 }
 
-// Options returns the router's configuration, so callers (the model list
-// handler, the admin surface) can reuse the same pool and policy view.
-func (r *Router) Options() Options { return r.opts }
+// Options returns a copy of the router's configuration, so callers (the model
+// list handler, the admin surface) can reuse the same pool and policy view.
+func (r *Router) Options() Options {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.opts
+}
+
+// Update mutates the router's options under lock. The pool, weights and
+// breakers are all rebuilt from the result.
+func (r *Router) Update(mutate func(*Options)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	mutate(&r.opts)
+	r.opts = normalise(r.opts)
+}
 
 // Candidates returns the ordered candidate list for a request.
 func (r *Router) Candidates(req Requirements, requested string) []Candidate {
-	if r.opts.Pool == nil {
+	opts := r.Options()
+	if opts.Pool == nil {
 		return nil
 	}
 	now := r.clock()
 
-	entries := r.opts.Pool.Candidates(pool.SelectOptions{
-		OnlyFree:          r.opts.OnlyFree,
+	entries := opts.Pool.Candidates(pool.SelectOptions{
+		OnlyFree:          opts.OnlyFree,
 		NeedTools:         req.NeedTools,
 		NeedVision:        req.NeedVision,
 		NeedJSON:          req.NeedJSON,
 		MinContext:        req.RequiredContext,
-		IncludeUnverified: r.opts.IncludeUnverified,
+		IncludeUnverified: opts.IncludeUnverified,
 	})
 	if len(entries) == 0 {
 		return nil
 	}
 
-	entries, breakerNotes := r.applyBreakers(entries, now)
+	entries, breakerNotes := r.applyBreakers(entries, now, opts)
 
 	ctx := scoreContext{
-		weights:         r.opts.Weights,
+		weights:         opts.Weights,
 		requiredContext: req.RequiredContext,
 		now:             now,
 		entries:         entries,
@@ -196,12 +218,12 @@ func (r *Router) promoteRequested(cands []Candidate, requested string) []Candida
 // applyBreakers drops entries whose breaker is open, unless that would leave
 // nothing to try: a hard failure is worse than a risky attempt, and the request
 // path still has failover.
-func (r *Router) applyBreakers(entries []pool.Entry, now time.Time) ([]pool.Entry, map[string]string) {
+func (r *Router) applyBreakers(entries []pool.Entry, now time.Time, opts Options) ([]pool.Entry, map[string]string) {
 	notes := map[string]string{}
 
 	open := make([]pool.Entry, 0, len(entries))
 	for _, e := range entries {
-		if r.opts.Pool.BreakerAllows(e.ID, now) {
+		if opts.Pool.BreakerAllows(e.ID, now) {
 			open = append(open, e)
 			continue
 		}
@@ -217,10 +239,10 @@ func (r *Router) applyBreakers(entries []pool.Entry, now time.Time) ([]pool.Entr
 	}
 
 	// Source-level breaker: avoid a source that is failing broadly.
-	healths := r.opts.Pool.SourceHealths()
+	healths := opts.Pool.SourceHealths()
 	bad := map[string]bool{}
 	for _, h := range healths {
-		if h.Calls >= int64(r.opts.MinSourceSamples) && h.ErrorRate >= r.opts.SourceErrorRate {
+		if h.Calls >= int64(opts.MinSourceSamples) && h.ErrorRate >= opts.SourceErrorRate {
 			bad[h.SourceID] = true
 		}
 	}

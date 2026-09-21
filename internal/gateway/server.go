@@ -10,12 +10,16 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"llm-api-gateway/internal/anthropic"
+	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/metrics"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/translate"
 	"llm-api-gateway/internal/upstream"
 )
@@ -25,11 +29,20 @@ type Server struct {
 	// Router selects and orders candidates (FR-5.1).
 	Router *router.Router
 
-	// Sources performs the outbound calls, including key rotation (FR-1.3).
-	Sources *upstream.Registry
+	// sources performs the outbound calls, including key rotation (FR-1.3).
+	// It is swappable so the admin API can apply configuration changes while
+	// requests are in flight.
+	sources atomic.Pointer[upstream.Registry]
 
 	// Pool receives request outcomes and breaker state (FR-4.2, FR-5.4).
 	Pool *pool.Pool
+
+	// Keys charges client keys and enforces their limits (FR-10.1).
+	Keys *auth.Store
+
+	// Metrics and RouteLog are optional observability sinks (FR-11).
+	Metrics  *metrics.Registry
+	RouteLog *routes.Log
 
 	Log          *slog.Logger
 	MaxAttempts  int
@@ -59,6 +72,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	return s.withRequestID(s.withLogging(mux))
 }
+
+// SetSources installs (or replaces) the upstream registry.
+func (s *Server) SetSources(reg *upstream.Registry) { s.sources.Store(reg) }
+
+// sourceRegistry returns the active registry, if any.
+func (s *Server) sourceRegistry() *upstream.Registry { return s.sources.Load() }
+
+// Sources returns the active upstream registry (nil before it is installed).
+func (s *Server) Sources() *upstream.Registry { return s.sourceRegistry() }
 
 func (s *Server) clock() time.Time {
 	if s.Now != nil {
@@ -113,8 +135,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requirements := req.requirements()
-	cands := s.Router.Candidates(requirements, req.Model)
+	cands, ok := filterByKey(s.Router.Candidates(requirements, req.Model), r)
 	if len(cands) == 0 {
+		if !ok && len(req.Model) >= 0 && s.keyScopeExcluded(r, requirements, req.Model) {
+			writeKeyScopeError(w, r)
+			return
+		}
 		s.logNoCandidate("openai", req.Model, requirements)
 		writeError(w, http.StatusServiceUnavailable, "no_model",
 			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
@@ -178,6 +204,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	s.serveCandidates(w, r, cands, attemptSpec{
 		clientProto: "openai",
+		requested:   req.Model,
+		bodyBytes:   int64(len(body)),
+		stream:      req.Stream,
 		prepare:     prepare,
 		contentType: func(cand pool.Entry) string {
 			if req.Stream {
@@ -208,8 +237,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requirements := anthropicRequirements(req)
-	cands := s.Router.Candidates(requirements, req.Model)
+	cands, ok := filterByKey(s.Router.Candidates(requirements, req.Model), r)
 	if len(cands) == 0 {
+		if !ok && s.keyScopeExcluded(r, requirements, req.Model) {
+			writeKeyScopeError(w, r)
+			return
+		}
 		s.logNoCandidate("anthropic", req.Model, requirements)
 		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model",
 			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
@@ -266,6 +299,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	s.serveCandidates(w, r, cands, attemptSpec{
 		clientProto: "anthropic",
+		requested:   req.Model,
+		bodyBytes:   int64(len(body)),
+		stream:      req.Stream,
 		prepare:     prepare,
 		contentType: func(cand pool.Entry) string {
 			if req.Stream {
@@ -420,6 +456,10 @@ func (s *Server) withRequestID(next http.Handler) http.Handler {
 func (s *Server) withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := s.clock()
+		if s.Metrics != nil {
+			s.Metrics.InFlight(1)
+			defer s.Metrics.InFlight(-1)
+		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		s.Log.Info("http",
@@ -463,6 +503,53 @@ func (r *statusRecorder) Flush() {
 }
 
 type ctxKeyRequestID struct{}
+
+// requestIDFrom returns the request id attached by the middleware.
+func requestIDFrom(ctx context.Context) string {
+	if id, ok := ctx.Value(ctxKeyRequestID{}).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// filterByKey drops candidates the presented key may not use (FR-10.1).
+//
+// It returns the filtered list and whether anything is left; an empty result
+// for a key that had candidates is a permission problem, not a pool problem.
+func filterByKey(cands []router.Candidate, r *http.Request) ([]router.Candidate, bool) {
+	key, ok := auth.KeyFrom(r.Context())
+	if !ok || len(key.ModelAllowlist) == 0 {
+		return cands, len(cands) > 0
+	}
+	allowed := make([]router.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if key.Allows(c.Entry.ModelID) || key.Allows(c.Entry.Canonical) {
+			allowed = append(allowed, c)
+		}
+	}
+	return allowed, len(allowed) > 0
+}
+
+// keyScopeExcluded reports whether the pool had candidates that the presented
+// key's allowlist then removed, which is a permission problem rather than an
+// empty pool.
+func (s *Server) keyScopeExcluded(r *http.Request, requirements router.Requirements, requested string) bool {
+	key, ok := auth.KeyFrom(r.Context())
+	if !ok || len(key.ModelAllowlist) == 0 {
+		return false
+	}
+	return len(s.Router.Candidates(requirements, requested)) > 0
+}
+
+// writeKeyScopeError explains that the key's allowlist excluded every candidate.
+func writeKeyScopeError(w http.ResponseWriter, r *http.Request) {
+	message := "this api key is not allowed to use any model matching the request"
+	if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+		writeAnthropicError(w, http.StatusForbidden, "model_not_allowed", message)
+		return
+	}
+	writeError(w, http.StatusForbidden, "model_not_allowed", message)
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

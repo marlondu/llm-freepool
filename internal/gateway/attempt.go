@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"time"
 
+	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -19,6 +22,16 @@ import (
 type attemptSpec struct {
 	// clientProto is used for logging and for the header it advertises.
 	clientProto string
+
+	// requested is the model name the client asked for (for the route log).
+	requested string
+
+	// bodyBytes is the request size, used for token estimation on the key's
+	// daily budget when the response cannot be parsed.
+	bodyBytes int64
+
+	// stream mirrors the client's stream flag, for the route log.
+	stream bool
 
 	// prepare returns the upstream path and body for a candidate. Returning an
 	// error skips that candidate (failover continues).
@@ -47,25 +60,60 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 	started := s.clock()
 	limit := min(s.MaxAttempts, len(cands))
 
+	decision := routes.Decision{
+		ID:             requestIDFrom(r.Context()),
+		At:             started,
+		Protocol:       spec.clientProto,
+		RequestedModel: spec.requested,
+		Stream:         spec.stream,
+		Status:         http.StatusBadGateway,
+	}
+	if key, ok := auth.KeyFrom(r.Context()); ok {
+		decision.KeyID = key.ID
+	}
+	for _, c := range cands[:min(len(cands), 8)] {
+		candidate := routes.Candidate{
+			ModelID: c.Entry.ModelID, Source: c.Entry.Source.ID,
+			Score: round3(c.Score), Detail: c.Detail,
+		}
+		decision.Candidates = append(decision.Candidates, candidate)
+	}
+
 	var lastErr error
 	for attempt, cand := range cands[:limit] {
 		attempted := attempt + 1
 		s.Pool.AdmitRequest(cand.Entry.ID, s.clock())
 
+		attemptRecord := routes.Attempt{ModelID: cand.Entry.ModelID, Source: cand.Entry.Source.ID}
+
 		path, payload, err := spec.prepare(cand.Entry)
 		if err != nil {
 			s.Log.Warn("candidate cannot serve this request",
 				"model", cand.Entry.ModelID, "source", cand.Entry.Source.ID, "err", err)
+			attemptRecord.Outcome = "unsupported"
+			attemptRecord.Error = err.Error()
+			decision.Attempts = append(decision.Attempts, attemptRecord)
+			s.observeAttempt(spec.clientProto, "unsupported")
 			lastErr = err
 			continue
 		}
 
 		attemptStart := s.clock()
-		resp, err := s.Sources.Do(r.Context(), cand.Entry.Source.ID, path, payload, r.Header)
+		reg := s.sourceRegistry()
+		if reg == nil {
+			lastErr = fmt.Errorf("no upstream registry configured")
+			continue
+		}
+		resp, err := reg.Do(r.Context(), cand.Entry.Source.ID, path, payload, r.Header)
 		if err != nil {
 			// Gateway-side transport failure: retry, but never blame the model
 			// (FR-5.9).
 			lastErr = err
+			attemptRecord.Outcome = "network_error"
+			attemptRecord.Error = truncate(err.Error(), 200)
+			attemptRecord.LatencyMS = s.clock().Sub(attemptStart).Milliseconds()
+			decision.Attempts = append(decision.Attempts, attemptRecord)
+			s.observeAttempt(spec.clientProto, "network_error")
 			s.Log.Warn("upstream dial failed",
 				"model", cand.Entry.ModelID, "source", cand.Entry.Source.ID,
 				"path", path, "attempt", attempted, "err", err)
@@ -78,13 +126,33 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 			latencyMS := s.clock().Sub(attemptStart).Milliseconds()
 			lastErr = fmt.Errorf("upstream %d: %s", resp.StatusCode, msg)
 			s.recordUpstreamFailure(cand.Entry, resp.StatusCode, msg, latencyMS)
+			attemptRecord.Outcome = string(probe.ClassifyStatus(resp.StatusCode))
+			attemptRecord.Status = resp.StatusCode
+			attemptRecord.LatencyMS = latencyMS
+			attemptRecord.Error = truncate(msg, 200)
+			decision.Attempts = append(decision.Attempts, attemptRecord)
+			s.observeAttempt(spec.clientProto, attemptRecord.Outcome)
 			s.Log.Warn("upstream rejected attempt",
 				"model", cand.Entry.ModelID, "source", cand.Entry.Source.ID,
 				"path", path, "attempt", attempted, "status", resp.StatusCode)
 			continue
 		}
 
-		s.commit(w, resp, cand.Entry, attempted, started, spec)
+		chosen := s.commit(w, resp, cand.Entry, attempted, started, spec)
+		attemptRecord.Outcome = "success"
+		attemptRecord.Status = resp.StatusCode
+		attemptRecord.LatencyMS = chosen.latencyMS
+		decision.Attempts = append(decision.Attempts, attemptRecord)
+		s.observeAttempt(spec.clientProto, "success")
+
+		decision.Chosen = cand.Entry.ModelID
+		decision.Source = cand.Entry.Source.ID
+		decision.Score = round3(cand.Score)
+		decision.Status = resp.StatusCode
+		decision.Bytes = chosen.bytes
+		decision.LatencyMS = chosen.latencyMS
+		decision.TTFTMS = chosen.ttftMS
+		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, false)
 		return
 	}
 
@@ -99,11 +167,23 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 		renderError = writeError
 	}
 	renderError(w, status, "upstream_error", lastErr.Error())
+
+	decision.Status = status
+	decision.LatencyMS = s.clock().Sub(started).Milliseconds()
+	s.finishRequest(r, decision, spec.bodyBytes, true)
+}
+
+// commitResult carries what commit measured, for the route log and the key's
+// token accounting.
+type commitResult struct {
+	bytes     int64
+	latencyMS int64
+	ttftMS    int64
 }
 
 // commit writes the upstream response head and streams the body through the
 // spec's writer, flushing so SSE reaches the client as it is produced (NFR-1).
-func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.Entry, attempted int, started time.Time, spec attemptSpec) {
+func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.Entry, attempted int, started time.Time, spec attemptSpec) commitResult {
 	defer resp.Body.Close()
 
 	if v := resp.Header.Get("Cache-Control"); v != "" {
@@ -141,7 +221,7 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 		// The client hung up: neither success nor the model's fault.
 		s.Log.Info("client disconnected mid-stream",
 			"model", cand.ModelID, "protocol", spec.clientProto, "bytes", n)
-		return
+		return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS}
 	default:
 		outcome.Err = err.Error()
 	}
@@ -156,11 +236,47 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 		"latency_ms", latencyMS,
 		"ttft_ms", ttftMS,
 		"interrupted", err != nil)
+
+	return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS}
+}
+
+// finishRequest records the route decision, charges the client key and updates
+// metrics (FR-10.1, FR-11.2, FR-11.4).
+func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, failed bool) {
+	if s.RouteLog != nil {
+		s.RouteLog.Record(decision)
+	}
+	if s.Metrics != nil {
+		s.Metrics.ObserveRequest(decision.Protocol, decision.Status,
+			float64(decision.LatencyMS)/1000.0)
+	}
+	if s.Keys != nil {
+		if key, ok := auth.KeyFrom(r.Context()); ok {
+			// Exact usage is unavailable on the pass-through path, so the count
+			// is a byte-based estimate; the admin view flags it as such.
+			tokens := int64(estimateTokens(int(totalBytes)))
+			s.Keys.Charge(key.ID, tokens, true, s.clock())
+		}
+	}
+	if failed {
+		return
+	}
+}
+
+// observeAttempt records an upstream attempt outcome for metrics.
+func (s *Server) observeAttempt(protocol, outcome string) {
+	if s.Metrics != nil {
+		s.Metrics.ObserveAttempt(protocol, outcome)
+	}
 }
 
 // sourceProtocols reports which wire formats a candidate's source accepts.
 func (s *Server) sourceProtocols(cand pool.Entry) (openai, anthropic bool) {
-	src, ok := s.Sources.Get(cand.Source.ID)
+	reg := s.sourceRegistry()
+	if reg == nil {
+		return false, false
+	}
+	src, ok := reg.Get(cand.Source.ID)
 	if !ok {
 		return false, false
 	}

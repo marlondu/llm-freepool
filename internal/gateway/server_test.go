@@ -96,14 +96,15 @@ func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
 		Weights:           router.DefaultWeights(),
 		IncludeUnverified: !opts.strict,
 	})
-	return &Server{
+	srv := &Server{
 		Router:       rt,
-		Sources:      reg,
 		Pool:         p,
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MaxAttempts:  2,
 		MaxBodyBytes: 1 << 20,
-	}, p
+	}
+	srv.SetSources(reg)
+	return srv, p
 }
 
 func entry(modelID string, created int64, free bool, state pool.State) pool.Entry {

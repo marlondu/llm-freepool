@@ -54,10 +54,7 @@ serve: ## Run the HTTP gateway
 	$(GO) run $(ENTRY) serve -config $(CONFIG)
 
 sdk-smoke: ## Run the official OpenAI + Anthropic SDKs against a running gateway (AT-4/AT-5)
-	@test -d .venv-smoke || uv venv .venv-smoke
-	@uv pip install --python .venv-smoke/bin/python -q openai anthropic
-	.venv-smoke/bin/python scripts/sdk-smoke.py
-	.venv-smoke/bin/python scripts/sdk-smoke-anthropic.py
+	./scripts/sdk-smoke.sh
 
 mock: ## Run the mock relay alone
 	$(GO) run $(MOCK) -addr 127.0.0.1:9099

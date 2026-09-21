@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"log/slog"
 	"os"
 	"sort"
@@ -11,6 +12,15 @@ import (
 
 // logger is a short alias so helper signatures stay readable.
 type logger = *slog.Logger
+
+// newFlagSet builds a subcommand FlagSet that does not call os.Exit on parse
+// errors, so `serve` and friends stay testable.
+func newFlagSet(name string, args []string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	_ = args
+	return fs
+}
 
 func newLogger(format string) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: slog.LevelInfo}

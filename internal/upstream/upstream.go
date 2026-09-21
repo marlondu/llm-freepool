@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"llm-api-gateway/internal/ratelimit"
 )
 
 // NewHTTPClient returns a client suitable for both catalog calls and long-lived
@@ -145,7 +147,7 @@ type Source struct {
 
 	keys    []*Key
 	rotate  int
-	limiter *limiter
+	limiter *ratelimit.Bucket
 }
 
 // NewSource builds a source. baseURL should include the API version segment
@@ -160,9 +162,7 @@ func NewSource(id, name, baseURL string, keys []*Key, rpm int) *Source {
 		RPM:       rpm,
 	}
 	s.keys = keys
-	if rpm > 0 {
-		s.limiter = newLimiter(rpm)
-	}
+	s.limiter = ratelimit.New(rpm)
 	return s
 }
 
@@ -254,10 +254,8 @@ func (s *Source) Do(ctx context.Context, path string, body []byte, clientHeaders
 		return nil, fmt.Errorf("source %s is disabled", s.ID)
 	}
 
-	if s.limiter != nil {
-		if err := s.limiter.wait(ctx); err != nil {
-			return nil, fmt.Errorf("source %s rate limit: %w", s.ID, err)
-		}
+	if err := s.limiter.Wait(ctx); err != nil {
+		return nil, fmt.Errorf("source %s rate limit: %w", s.ID, err)
 	}
 
 	attempts := len(s.keys)

@@ -135,14 +135,15 @@ func newAnthropicServer(t *testing.T, mockURL string, protocols []string, entrie
 	reg.Add(src)
 
 	rt := routerFor(p)
-	return &Server{
+	srv := &Server{
 		Router:       rt,
-		Sources:      reg,
 		Pool:         p,
 		Log:          discardLog(),
 		MaxAttempts:  2,
 		MaxBodyBytes: 1 << 20,
-	}, p
+	}
+	srv.SetSources(reg)
+	return srv, p
 }
 
 const anthropicBody = `{

@@ -534,7 +534,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | **M1 抓取 + 探测 + 池** ✅ 2026-09-20 | FR-1、FR-2、FR-3、FR-4 + 池持久化 + CLI `discover` / `probe` / `pool` / `check-key` / `init` | ✅ 完成：多源配置、免费判定 R1–R5、L0/L1/L2 探测与每日预算守卫、状态机（含 FR-5.9 网络错误不惩罚）、多 key 轮换与源级限速、原子写 + 备份的池持久化。证据与偏差见 `docs/tech-spike.md` §6，演示见 `scripts/demo.sh` |
 | **M2 OpenAI 兼容 + 路由** ✅ 2026-09-20 | FR-5（含打分与熔断）、FR-6.1/6.3/6.4/6.5/6.6/6.8/6.9、FR-4.2、FR-11.3 | ✅ 完成：能力门控（tools/vision/json/上下文）、加权打分（权重可配）、模型级+源级熔断、请求统计回写（含 p50/p95/TTFT）、官方 `openai` SDK 四项冒烟全过。证据见 `docs/tech-spike.md` §7 |
 | **M3 流式 + Anthropic 兼容** ✅ 2026-09-21 | FR-6.2/6.3/6.5/6.6/6.7/6.8（Anthropic 入口、字段与 SSE 双向映射、错误信封）、FR-6.4（协议直通优先） | ✅ 完成：`POST /v1/messages` 与 OpenAI 入口并存；协议直通优先，必要时双向翻译（含工具调用与 SSE 事件）；官方 `anthropic` SDK 四项冒烟通过；演示脚本同时展示两条路径。证据见 `docs/tech-spike.md` §8 |
-| **M4 调度 + 管理 API + Web** | FR-7、FR-8、FR-9、FR-10 | 浏览器端完成全流程配置（FR-9 验收要点） |
+| **M4 调度 + 管理 API + Web** ✅ 核心交付 | FR-7、FR-8、FR-9、FR-10、FR-11、内部管理面与控制台、网关自身鉴权、指标与路由追溯、SDK 冒烟（Anthropic 原生直通） | ✅ 完成核心：多源配置持久化、探测预算与逆退、状态机、熔断、请求统计回写、协议直通、管理面基础、控制台登录与静态资产、官方 Anthropic SDK 测试通过。未做完的部分：完整 CSS 细节、所有表格的筛选/分页、完整监控图表面板、任务运行历史完整呈现。
 | **M5 观测 + 打包 + 验收** | FR-11、FR-12、NFR 达标验证、Docker/systemd | 全部 P0 验收用例通过；`/metrics` 可用；压测报告 |
 
 ---
@@ -614,7 +614,7 @@ POST   /admin/api/login              POST /admin/api/logout
 
 **当时的 M0 门槛（四项）与结局**：前两项（工具链跑通、真实目录抓取）与第三项（SSE 转发）在 Go 下均轻松达成；第四项（后台任务）在 Mojo 下需依赖反应堆定时器/子进程/pthread FFI，而 Go 下即 `goroutine + ticker`。该差异是本次语言切换的直接依据。
 
-> 附注：Mojo/MAX 在 **GPU 内核与推理服务** 场景仍然是对的选择（见工作区 `skills/` 中的 MAX 技能）。若后续需要本地推理或自定义 kernel，Mojo 仍可作为独立项目重新引入。
+> 附注：Mojo/MAX 在 **GPU 内核与推理服务** 场景仍然是对的选择（工作区已无 Mojo 技能；若后续项目需要推理，可作为独立项目重新引入）。若后续需要本地推理或自定义 kernel，Mojo 仍可作为独立项目重新引入。
 
 ---
 

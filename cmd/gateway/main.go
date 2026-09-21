@@ -23,26 +23,33 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"llm-api-gateway/internal/admin"
+	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/catalog"
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/gateway"
+	"llm-api-gateway/internal/metrics"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
 	"llm-api-gateway/internal/store"
 	"llm-api-gateway/internal/upstream"
+	"llm-api-gateway/internal/web"
 )
 
-var version = "0.3.0-m2"
+var version = "0.4.0-m4"
 
 const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
 
@@ -54,6 +61,7 @@ commands:
   probe        probe pooled models and update their state
   pool         list the model pool
   check-key    report upstream quota per source
+  keys         manage client API keys (list|create|revoke)
   init         write a sample config.json
 
 run "gateway <command> -h" for the flags of a command.`
@@ -83,6 +91,8 @@ func run(args []string) error {
 		return cmdPool(args)
 	case "check-key":
 		return cmdCheckKey(args)
+	case "keys":
+		return cmdKeys(args)
 	case "init":
 		return cmdInit(args)
 	case "help", "-h", "--help":
@@ -123,13 +133,20 @@ func addCommon(fs *flag.FlagSet, cf *commonFlags, withSynthetic bool) {
 
 // loadConfig resolves the configuration: an explicit -config, or ./config.json,
 // or a synthetic single-source config built from flags.
-func loadConfig(cf commonFlags, log logger) (config.Config, error) {
-	path := cf.configPath
-	if path == "" {
-		if _, err := os.Stat("config.json"); err == nil {
-			path = "config.json"
-		}
+// configFile resolves which file the configuration comes from. An empty result
+// means synthetic mode (no file), in which case admin edits are not persisted.
+func configFile(cf commonFlags) string {
+	if cf.configPath != "" {
+		return cf.configPath
 	}
+	if _, err := os.Stat("config.json"); err == nil {
+		return "config.json"
+	}
+	return ""
+}
+
+func loadConfig(cf commonFlags, log logger) (config.Config, error) {
+	path := configFile(cf)
 
 	var cfg config.Config
 	if path != "" {
@@ -262,6 +279,16 @@ func persistState(paths stateFiles, p *pool.Pool, budget *probe.Budget, lastRev 
 	}
 	*lastRev = rev
 	return rev
+}
+
+// persistKeys saves the client keys when they changed.
+func persistKeys(store *auth.Store) {
+	if store.Len() == 0 {
+		return
+	}
+	if err := store.Save(); err != nil {
+		slog.Default().Error("failed to persist api keys", "err", err)
+	}
 }
 
 // --- discovery ---
@@ -751,18 +778,64 @@ func cmdServe(args []string) error {
 		Levels:       cfg.Probe.Levels,
 	}
 
+	// --- M4: client keys, observability and the management surface ---
+	keysStore := auth.NewStore(auth.DefaultPath(cfg.StateDir))
+	if err := keysStore.Load(); err != nil {
+		return fmt.Errorf("load api keys: %w", err)
+	}
+	keyWatch := newKeyReloader(auth.DefaultPath(cfg.StateDir), keysStore)
+	guard := auth.NewGuard(keysStore, cfg.Security.ClientKeysRequired())
+	if !cfg.Security.ClientKeysRequired() {
+		log.Warn("client key enforcement is OFF; anyone who can reach this port can spend your upstream quota",
+			"enable_with", `security.require_client_key = true`)
+	}
+
+	metricsReg := metrics.New()
+	metricsReg.SetStateSources(
+		func() map[pool.State]int { return p.CountByState() },
+		func() []pool.SourceHealth { return p.SourceHealths() },
+		keysStore.Len,
+	)
+	routeLog := routes.New(cfg.Security.RouteLogSize)
+
+	adminToken := resolveAdminToken(cfg, log)
+	adminAuth := auth.NewAdminAuth(adminToken)
+	if !adminAuth.Enabled() {
+		log.Warn("management API and console are disabled: no admin token")
+	} else if os.Getenv(cfg.Security.AdminEnv()) == "" {
+		log.Info("console and management API ready",
+			"url", "http://"+cfg.Server.Addr()+"/admin/",
+			"token_file", filepath.Join(cfg.StateDir, "admin-token"),
+			"env_override", cfg.Security.AdminEnv())
+	}
+
+	// The configuration is owned here and guarded, so the admin API and the
+	// request path never race each other.
+	var cfgMu sync.Mutex
+	cfgPtr := &cfg
+	getConfig := func() config.Config {
+		cfgMu.Lock()
+		defer cfgMu.Unlock()
+		return *cfgPtr
+	}
+
+	// Where admin edits are written back to. Empty in synthetic mode.
+	configPath := configFile(cf)
+	currentCfg := getConfig()
+
 	var lastRev uint64
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	seed := func(ctx context.Context) error {
+		liveCfg := getConfig()
 		if *seedModels != "" {
 			for _, id := range strings.Split(*seedModels, ",") {
 				id = strings.TrimSpace(id)
 				if id == "" {
 					continue
 				}
-				s := cfg.Sources[0]
+				s := liveCfg.Sources[0]
 				p.Upsert(pool.Entry{
 					ID:            pool.EntryID(s.ID, id),
 					Source:        pool.Source{ID: s.ID, Name: s.Name, BaseURL: s.BaseURL},
@@ -805,7 +878,7 @@ func cmdServe(args []string) error {
 
 	scheduler := sched.New(log, 50)
 	if err := scheduler.Add(sched.Job{
-		Name: "discover", Interval: cfg.DiscoveryInterval(), RunOnStart: false,
+		Name: "discover", Interval: currentCfg.DiscoveryInterval(), RunOnStart: false,
 		Run: func(ctx context.Context) error { return seed(ctx) },
 	}); err != nil {
 		return err
@@ -813,7 +886,7 @@ func cmdServe(args []string) error {
 
 	if cfg.Probe.IsEnabled() {
 		if err := scheduler.Add(sched.Job{
-			Name: "probe", Interval: cfg.ProbeInterval(), RunOnStart: *probeOnStart,
+			Name: "probe", Interval: currentCfg.ProbeInterval(), RunOnStart: *probeOnStart,
 			Run: func(ctx context.Context) error {
 				report := prober.Run(ctx, probe.Options{})
 				if report.Probed == 0 && report.Considered == 0 {
@@ -827,9 +900,11 @@ func cmdServe(args []string) error {
 	}
 
 	if err := scheduler.Add(sched.Job{
-		Name: "persist", Interval: cfg.PersistInterval(), RunOnStart: true,
+		Name: "persist", Interval: currentCfg.PersistInterval(), RunOnStart: true,
 		Run: func(ctx context.Context) error {
 			persistState(paths, p, budget, &lastRev, log, false)
+			persistKeys(keysStore)
+			keyWatch.reloadIfChanged(log)
 			return nil
 		},
 	}); err != nil {
@@ -854,30 +929,88 @@ func cmdServe(args []string) error {
 
 	server := &gateway.Server{
 		Router:       rt,
-		Sources:      reg,
 		Pool:         p,
+		Keys:         keysStore,
+		Metrics:      metricsReg,
+		RouteLog:     routeLog,
 		Log:          log,
-		MaxAttempts:  cfg.Policy.MaxAttempts,
-		MaxBodyBytes: cfg.Security.MaxBodyBytes,
+		MaxAttempts:  currentCfg.Policy.MaxAttempts,
+		MaxBodyBytes: currentCfg.Security.MaxBodyBytes,
+	}
+	server.SetSources(reg)
+
+	ops := &adminOps{
+		log:         log,
+		cfg:         getConfig,
+		pool:        p,
+		budget:      budget,
+		prober:      prober,
+		registry:    server.Sources,
+		router:      rt,
+		setRegistry: server.SetSources,
+	}
+	var adminSrv *admin.Server
+	updateConfig := func(mutate func(*config.Config) error) error {
+		cfgMu.Lock()
+		if err := mutate(cfgPtr); err != nil {
+			cfgMu.Unlock()
+			return err
+		}
+		snapshot := *cfgPtr
+		cfgMu.Unlock()
+
+		if configPath != "" {
+			if err := config.Save(configPath, snapshot); err != nil {
+				return err
+			}
+		}
+		return ops.ApplyConfig()
 	}
 
+	adminSrv = &admin.Server{
+		GetConfig:    getConfig,
+		UpdateConfig: updateConfig,
+		Ops:          ops,
+		Pool:         p,
+		Keys:         keysStore,
+		Budget:       budget,
+		Scheduler:    scheduler,
+		RouteLog:     routeLog,
+		Metrics:      metricsReg,
+		Registry:     server.Sources(),
+		Version:      version,
+		Started:      time.Now(),
+		Log:          log,
+	}
+
+	root := http.NewServeMux()
+	root.Handle("/metrics", metricsReg.Handler())
+	if adminAuth.Enabled() {
+		root.Handle("/admin/api/", adminSrv.Routes(adminAuth))
+		root.Handle("/admin/", web.Handler("/admin"))
+		root.Handle("/admin", http.RedirectHandler("/admin/", http.StatusFound))
+	}
+	root.Handle("/", guard.Middleware(server.Routes()))
+
 	httpSrv := &http.Server{
-		Addr:              cfg.Server.Addr(),
-		Handler:           server.Routes(),
+		Addr:              currentCfg.Server.Addr(),
+		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: SSE streams must stay open (D8).
 	}
 
 	counts := p.CountByState()
 	log.Info("gateway listening",
-		"addr", cfg.Server.Addr(),
+		"addr", currentCfg.Server.Addr(),
 		"version", version,
 		"state_dir", cfg.StateDir,
 		"sources", reg.Len(),
 		"pool_size", p.Len(),
 		"pool_available", counts[pool.StateAvailable],
-		"only_free", cfg.Policy.FreeOnly(),
-		"require_probe_pass", cfg.Policy.ProbeRequired(),
+		"only_free", currentCfg.Policy.FreeOnly(),
+		"require_probe_pass", currentCfg.Policy.ProbeRequired(),
+		"client_keys_required", currentCfg.Security.ClientKeysRequired(),
+		"admin_api", adminAuth.Enabled(),
 	)
 
 	errCh := make(chan error, 1)

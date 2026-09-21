@@ -550,6 +550,72 @@ func truncate(s string, n int) string {
 	return s[:n] + "…"
 }
 
+// Delete removes one entry, returning whether it existed (FR-8.3).
+func (p *Pool) Delete(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.entries[id]; !ok {
+		return false
+	}
+	delete(p.entries, id)
+	p.rev++
+	return true
+}
+
+// RemoveSource deletes every entry of a source, used when a source is removed
+// (FR-4.4 cascade).
+func (p *Pool) RemoveSource(sourceID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	removed := 0
+	for id, e := range p.entries {
+		if e.Source.ID == sourceID {
+			delete(p.entries, id)
+			removed++
+		}
+	}
+	if removed > 0 {
+		p.rev++
+	}
+	return removed
+}
+
+// SetManual applies operator overrides to an entry (FR-4.3).
+func (p *Pool) SetManual(id string, mutate func(*Manual)) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.entries[id]
+	if !ok {
+		return false
+	}
+	mutate(&e.Manual)
+	e.UpdatedAt = time.Now()
+	p.rev++
+	return true
+}
+
+// SetSourceEnabled toggles routing for every entry of a source (FR-1.5).
+func (p *Pool) SetSourceEnabled(sourceID string, enabled bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changed := 0
+	for _, e := range p.entries {
+		if e.Source.ID != sourceID {
+			continue
+		}
+		if e.Source.Disabled == !enabled {
+			continue
+		}
+		e.Source.Disabled = !enabled
+		e.UpdatedAt = time.Now()
+		changed++
+	}
+	if changed > 0 {
+		p.rev++
+	}
+	return changed
+}
+
 // SelectOptions filters candidates (FR-5.2).
 type SelectOptions struct {
 	OnlyFree   bool

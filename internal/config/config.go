@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-api-gateway/internal/store"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -215,6 +216,29 @@ type Security struct {
 	// LogPayloads would write prompts and completions to the log. Off by
 	// default: the gateway stores metadata, not conversations.
 	LogPayloads bool `json:"log_payloads"`
+
+	// RequireClientKey makes /v1/* reject requests without a valid gateway key.
+	// Defaults to true: exposing an unauthenticated relay is never intended.
+	RequireClientKey *bool `json:"require_client_key"`
+	// AdminTokenEnv names the environment variable holding the admin token for
+	// the management API and console. When unset, a token is generated into
+	// <state_dir>/admin-token on first start.
+	AdminTokenEnv string `json:"admin_token_env"`
+	// RouteLogSize is how many routing decisions to retain for tracing.
+	RouteLogSize int `json:"route_log_size"`
+}
+
+// ClientKeysRequired reports the effective client-key policy (default true).
+func (s Security) ClientKeysRequired() bool {
+	return s.RequireClientKey == nil || *s.RequireClientKey
+}
+
+// AdminEnv returns the environment variable to read the admin token from.
+func (s Security) AdminEnv() string {
+	if s.AdminTokenEnv == "" {
+		return "GW_ADMIN_TOKEN"
+	}
+	return s.AdminTokenEnv
 }
 
 // Default returns a usable configuration with no sources.
@@ -239,7 +263,12 @@ func Default() Config {
 			ProbeSeconds:    600,
 			PersistSeconds:  30,
 		},
-		Security: Security{MaxBodyBytes: 8 << 20},
+		Security: Security{
+			MaxBodyBytes:     8 << 20,
+			RequireClientKey: &enabled,
+			AdminTokenEnv:    "GW_ADMIN_TOKEN",
+			RouteLogSize:     200,
+		},
 		Sources: []Source{{
 			ID:        "openrouter",
 			Name:      "OpenRouter",
@@ -336,6 +365,15 @@ func (c *Config) applyDefaults() {
 	if c.Security.MaxBodyBytes == 0 {
 		c.Security.MaxBodyBytes = def.Security.MaxBodyBytes
 	}
+	if c.Security.RequireClientKey == nil {
+		c.Security.RequireClientKey = def.Security.RequireClientKey
+	}
+	if c.Security.AdminTokenEnv == "" {
+		c.Security.AdminTokenEnv = def.Security.AdminTokenEnv
+	}
+	if c.Security.RouteLogSize == 0 {
+		c.Security.RouteLogSize = def.Security.RouteLogSize
+	}
 }
 
 // Validate reports configuration errors.
@@ -431,6 +469,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Policy.MaxAttempts < 0 {
 		problems = append(problems, "policy.max_attempts cannot be negative")
+	}
+	if c.Security.RouteLogSize < 0 {
+		problems = append(problems, "security.route_log_size cannot be negative")
 	}
 
 	if len(problems) > 0 {
@@ -532,4 +573,14 @@ func Sample() Config {
 	cfg := Default()
 	cfg.SchemaVersion = SchemaVersion
 	return cfg
+}
+
+// Save writes cfg to path atomically. The admin API uses it when it edits the
+// configuration at runtime, and an invalid configuration is refused rather than
+// persisted (FR-12.6).
+func Save(path string, cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config: refusing to save an invalid configuration: %w", err)
+	}
+	return store.Save(path, cfg, store.DefaultBackups)
 }

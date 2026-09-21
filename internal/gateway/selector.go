@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported by /readyz and the startup log.
-const Version = "0.3.0-m2"
+const Version = "0.4.0-m4"
 
 // X-Gateway-* diagnostic headers (FR-5.5).
 const (

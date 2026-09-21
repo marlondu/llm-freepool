@@ -1,0 +1,901 @@
+package admin
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/router"
+)
+
+// --- sources (FR-8.1) ---
+
+func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
+	sources := make([]config.Source, len(cfg.Sources))
+	copy(sources, cfg.Sources)
+
+	health := map[string]pool.SourceHealth{}
+	for _, h := range s.Pool.SourceHealths() {
+		health[h.SourceID] = h
+	}
+
+	out := make([]map[string]any, 0, len(sources))
+	for _, src := range sources {
+		view := map[string]any{
+			"id":             src.ID,
+			"name":           src.Name,
+			"type":           src.Type,
+			"base_url":       src.BaseURL,
+			"enabled":        src.IsEnabled(),
+			"protocols":      src.EffectiveProtocols(),
+			"rpm_limit":      src.RPM,
+			"weight":         src.Weight,
+			"extra_headers":  src.ExtraHeaders,
+			"api_key_env":    src.APIKeyEnv,
+			"extra_key_envs": src.ExtraAPIKeyEnvs,
+			"credentials":    len(src.Secrets()),
+			"key_envs":       src.KeyEnvs(),
+			"free_rules":     src.FreeRules,
+			"budget_today":   s.Budget.Used(src.ID, s.clock()),
+			"models":         countModels(s.Pool, src.ID),
+		}
+		if h, ok := health[src.ID]; ok {
+			view["health"] = h
+		}
+		out = append(out, view)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+}
+
+type sourceRequest struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Type            string            `json:"type"`
+	BaseURL         string            `json:"base_url"`
+	APIKeyEnv       string            `json:"api_key_env"`
+	ExtraAPIKeyEnvs []string          `json:"extra_api_key_envs"`
+	ExtraHeaders    map[string]string `json:"extra_headers"`
+	Enabled         *bool             `json:"enabled"`
+	RPM             int               `json:"rpm_limit"`
+	Weight          float64           `json:"weight"`
+	Protocols       []string          `json:"protocols"`
+	FreeRules       *config.FreeRules `json:"free_rules"`
+}
+
+func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
+	var req sourceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if req.BaseURL == "" {
+		writeError(w, http.StatusBadRequest, "invalid_source", "base_url is required")
+		return
+	}
+	if req.Type == "" {
+		req.Type = config.TypeOpenAICompat
+	}
+	if req.ID == "" {
+		req.ID = slugify(req.Name)
+	}
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_source", "either id or name is required")
+		return
+	}
+	if req.Name == "" {
+		req.Name = req.ID
+	}
+
+	err := s.withConfig(func(cfg *config.Config) error {
+		src := config.Source{
+			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
+			APIKeyEnv: req.APIKeyEnv, ExtraAPIKeyEnvs: req.ExtraAPIKeyEnvs,
+			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
+			Protocols: req.Protocols, Enabled: req.Enabled,
+		}
+		if req.FreeRules != nil {
+			src.FreeRules = *req.FreeRules
+		}
+		for i := range cfg.Sources {
+			if cfg.Sources[i].ID == req.ID {
+				src.Enabled = req.Enabled
+				if src.Enabled == nil {
+					src.Enabled = cfg.Sources[i].Enabled
+				}
+				cfg.Sources[i] = src
+				return nil
+			}
+		}
+		cfg.Sources = append(cfg.Sources, src)
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
+		return
+	}
+
+	s.Pool.SetSourceEnabled(req.ID, req.Enabled == nil || *req.Enabled)
+	s.logger().Info("source upserted via admin api", "source", req.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": req.ID})
+}
+
+func (s *Server) handleSourceDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	removed := 0
+	err := s.withConfig(func(cfg *config.Config) error {
+		for i, src := range cfg.Sources {
+			if src.ID == req.ID {
+				cfg.Sources = append(cfg.Sources[:i], cfg.Sources[i+1:]...)
+				removed = 1
+				return nil
+			}
+		}
+		return fmt.Errorf("unknown source %q", req.ID)
+	})
+	if err != nil {
+		writeError(w, http.StatusNotFound, "unknown_source", err.Error())
+		return
+	}
+	if removed == 1 {
+		removed = s.Pool.RemoveSource(req.ID)
+	}
+	s.logger().Info("source deleted via admin api", "source", req.ID, "models_removed", removed)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models_removed": removed})
+}
+
+func (s *Server) handleSourceTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if s.Ops == nil {
+		writeError(w, http.StatusServiceUnavailable, "ops_unavailable", "source testing is not wired")
+		return
+	}
+	result, err := s.Ops.TestSource(r.Context(), req.ID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "source_test_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) handleSourceDiscover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	_ = decodeJSON(w, r, &req)
+	if s.Ops == nil {
+		writeError(w, http.StatusServiceUnavailable, "ops_unavailable", "discovery is not wired")
+		return
+	}
+	result, err := s.Ops.Discover(r.Context(), req.ID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "discover_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// handleSourceKeyStates reports per-key health without exposing secrets
+// (FR-8.2).
+func (s *Server) handleSourceKeyStates(w http.ResponseWriter, r *http.Request) {
+	if s.Registry == nil {
+		writeError(w, http.StatusServiceUnavailable, "registry_unavailable", "no upstream registry")
+		return
+	}
+	out := []map[string]any{}
+	for _, src := range s.Registry.All() {
+		out = append(out, map[string]any{
+			"source_id": src.ID,
+			"rpm_limit": src.RPM,
+			"protocols": src.Protocols,
+			"keys":      src.KeyStates(),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+}
+
+// --- models (FR-8.3) ---
+
+func (s *Server) handleModelsList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	state := q.Get("state")
+	source := q.Get("source")
+	freeOnly := q.Get("free") == "true"
+	limit := atoiDefault(q.Get("limit"), 0)
+
+	entries := s.Pool.All()
+	kept := make([]pool.Entry, 0, len(entries))
+	for _, e := range entries {
+		if state != "" && string(e.State) != state {
+			continue
+		}
+		if source != "" && e.Source.ID != source {
+			continue
+		}
+		if freeOnly && !e.IsFree {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if limit > 0 && len(kept) > limit {
+		kept = kept[:limit]
+	}
+
+	views := make([]map[string]any, 0, len(kept))
+	for _, e := range kept {
+		views = append(views, modelView(e))
+	}
+	counts := s.Pool.CountByState()
+	byState := make(map[string]int, len(counts))
+	for st, n := range counts {
+		byState[string(st)] = n
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": views, "count": len(views), "pool_size": s.Pool.Len(), "by_state": byState,
+	})
+}
+
+func modelView(e pool.Entry) map[string]any {
+	view := map[string]any{
+		"id":             e.ID,
+		"model_id":       e.ModelID,
+		"display_name":   e.DisplayName,
+		"source":         e.Source.ID,
+		"state":          e.State,
+		"state_reason":   e.StateReason,
+		"is_free":        e.IsFree,
+		"free_evidence":  e.FreeEvidence,
+		"context_length": e.ContextLength,
+		"created":        e.Created,
+		"tools":          e.Tools,
+		"vision":         e.Vision,
+		"json":           e.JSON,
+		"manual":         e.Manual,
+		"calls":          e.Stats.Calls,
+		"success":        e.Stats.Success,
+		"rate_limited":   e.Stats.RateLimited,
+		"p50_ms":         e.Stats.LatencyPercentile(0.5),
+		"p95_ms":         e.Stats.LatencyPercentile(0.95),
+		"ttft_p50_ms":    e.Stats.TTFTPercentile(0.5),
+		"last_verdict":   e.Health.LastVerdict,
+		"last_error":     e.Health.LastError,
+		"next_probe_at":  e.Health.NextProbeAt,
+		"probes":         e.Health.Probes,
+		"breaker":        e.Breaker,
+		"first_seen":     e.FirstSeen,
+	}
+	if len(e.Health.History) > 0 {
+		view["last_probes"] = e.Health.History
+	}
+	return view
+}
+
+type modelCreateRequest struct {
+	SourceID      string `json:"source_id"`
+	ModelID       string `json:"model_id"`
+	DisplayName   string `json:"display_name"`
+	ContextLength int    `json:"context_length"`
+	Canonical     string `json:"canonical"`
+	Tools         bool   `json:"tools"`
+	Vision        bool   `json:"vision"`
+	JSON          bool   `json:"json"`
+	// A manual source can be created on the fly by providing base_url.
+	BaseURL     string   `json:"base_url"`
+	APIKeyEnv   string   `json:"api_key_env"`
+	Protocols   []string `json:"protocols"`
+	SourceName  string   `json:"source_name"`
+	AssumedFree bool     `json:"assumed_free"`
+	State       string   `json:"state"`
+}
+
+// handleModelCreate adds a model by hand (FR-8.3), optionally creating a
+// custom source for it.
+func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request) {
+	var req modelCreateRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if req.ModelID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_model", "model_id is required")
+		return
+	}
+
+	if req.BaseURL != "" {
+		// Create (or update) a manual source for this endpoint.
+		if req.SourceID == "" {
+			req.SourceID = slugify(req.SourceName)
+		}
+		if req.SourceID == "" {
+			req.SourceID = slugify(req.ModelID)
+		}
+		src := sourceRequest{
+			ID: req.SourceID, Name: firstNonEmpty(req.SourceName, req.SourceID),
+			Type: config.TypeManual, BaseURL: req.BaseURL,
+			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols,
+		}
+		if err := s.upsertSource(src); err != nil {
+			writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
+			return
+		}
+	} else if req.SourceID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_model", "source_id or base_url is required")
+		return
+	}
+
+	cfg := s.config()
+	var found *config.Source
+	for i := range cfg.Sources {
+		if cfg.Sources[i].ID == req.SourceID {
+			found = &cfg.Sources[i]
+			break
+		}
+	}
+	if found == nil {
+		writeError(w, http.StatusNotFound, "unknown_source", "unknown source "+req.SourceID)
+		return
+	}
+
+	state := pool.StateCandidate
+	switch req.State {
+	case string(pool.StateAvailable):
+		state = pool.StateAvailable
+	case "":
+		if !found.IsEnabled() {
+			state = pool.StateDisabled
+		}
+	}
+
+	entry := pool.Entry{
+		ID:            pool.EntryID(req.SourceID, req.ModelID),
+		Source:        pool.Source{ID: found.ID, Name: found.Name, BaseURL: found.BaseURL, Disabled: !found.IsEnabled()},
+		ModelID:       req.ModelID,
+		DisplayName:   firstNonEmpty(req.DisplayName, req.ModelID),
+		Canonical:     firstNonEmpty(req.Canonical, req.ModelID),
+		IsFree:        req.AssumedFree,
+		FreeEvidence:  "manual",
+		ContextLength: req.ContextLength,
+		Tools:         req.Tools,
+		Vision:        req.Vision,
+		JSON:          req.JSON,
+		State:         state,
+	}
+	inserted := s.Pool.Upsert(entry)
+	s.logger().Info("model added via admin api",
+		"model", req.ModelID, "source", req.SourceID, "inserted", inserted)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": entry.ID, "inserted": inserted})
+}
+
+func (s *Server) handleModelUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID           string   `json:"id"`
+		State        string   `json:"state"`
+		Pinned       *bool    `json:"pinned"`
+		Locked       *bool    `json:"locked"`
+		Disabled     *bool    `json:"disabled"`
+		Weight       *float64 `json:"weight"`
+		Note         *string  `json:"note"`
+		ResetBreaker bool     `json:"reset_breaker"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if _, ok := s.Pool.Get(req.ID); !ok {
+		writeError(w, http.StatusNotFound, "unknown_model", "unknown model entry "+req.ID)
+		return
+	}
+
+	s.Pool.SetManual(req.ID, func(m *pool.Manual) {
+		if req.Pinned != nil {
+			m.Pinned = *req.Pinned
+		}
+		if req.Locked != nil {
+			m.Locked = *req.Locked
+		}
+		if req.Disabled != nil {
+			m.Disabled = *req.Disabled
+		}
+		if req.Weight != nil {
+			m.Weight = *req.Weight
+		}
+		if req.Note != nil {
+			m.Note = *req.Note
+		}
+	})
+	if req.State != "" {
+		s.Pool.SetState(req.ID, pool.State(req.State), "set by operator")
+	}
+	if req.ResetBreaker {
+		s.Pool.CloseBreaker(req.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleModelDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if !s.Pool.Delete(req.ID) {
+		writeError(w, http.StatusNotFound, "unknown_model", "unknown model entry "+req.ID)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleModelProbe(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID    string `json:"id"`
+		All   bool   `json:"all"`
+		Force bool   `json:"force"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if s.Ops == nil {
+		writeError(w, http.StatusServiceUnavailable, "ops_unavailable", "probing is not wired")
+		return
+	}
+	modelID := req.ID
+	if req.All {
+		modelID = ""
+		req.Force = true
+	}
+	report, err := s.Ops.Probe(r.Context(), modelID, req.Force)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "probe_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleModelsExport(w http.ResponseWriter, r *http.Request) {
+	snapshot := s.Pool.Snapshot()
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (s *Server) handleModelsImport(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode    string          `json:"mode"` // merge (default) or replace
+		Entries json.RawMessage `json:"entries"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	var entries []pool.Entry
+	if len(req.Entries) > 0 {
+		if err := json.Unmarshal(req.Entries, &entries); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_entries", err.Error())
+			return
+		}
+	} else {
+		// Accept a full StateData payload as produced by the export endpoint.
+		var data pool.StateData
+		if err := json.Unmarshal(mustJSONBytes(req), &data); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_entries", err.Error())
+			return
+		}
+		entries = data.Entries
+	}
+	if req.Mode == "replace" {
+		for _, id := range idsOf(s.Pool) {
+			s.Pool.Delete(id)
+		}
+	}
+	if len(entries) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_entries", "no entries to import")
+		return
+	}
+	s.Pool.Restore(entries)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "imported": len(entries), "mode": firstNonEmpty(req.Mode, "merge")})
+}
+
+// --- client keys (FR-8.2 / FR-10.1) ---
+
+func (s *Server) handleKeysList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"keys": s.Keys.List()})
+}
+
+func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Label          string   `json:"label"`
+		ModelAllowlist []string `json:"model_allowlist"`
+		RPM            int      `json:"rpm_limit"`
+		DailyTokenCap  int      `json:"daily_token_cap"`
+		TTLSeconds     int      `json:"ttl_seconds"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	secret, view, err := s.Keys.Create(auth.CreateOptions{
+		Label:          req.Label,
+		ModelAllowlist: req.ModelAllowlist,
+		RPM:            req.RPM,
+		DailyTokenCap:  req.DailyTokenCap,
+		TTL:            ttl,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "key_create_failed", err.Error())
+		return
+	}
+	if err := s.Keys.Save(); err != nil {
+		s.logger().Error("failed to persist keys", "err", err)
+	}
+	s.logger().Info("client key created", "id", view.ID, "label", view.Label)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"key": view,
+		// The secret is returned exactly once (FR-10.1).
+		"secret": secret,
+	})
+}
+
+func (s *Server) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Label          *string  `json:"label"`
+		Enabled        *bool    `json:"enabled"`
+		ModelAllowlist []string `json:"model_allowlist"`
+		RPM            *int     `json:"rpm_limit"`
+		DailyTokenCap  *int     `json:"daily_token_cap"`
+		TTLSeconds     *int     `json:"ttl_seconds"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	view, err := s.Keys.Update(id, func(k *auth.Key) error {
+		if req.Label != nil {
+			k.Label = *req.Label
+		}
+		if req.Enabled != nil {
+			k.Enabled = *req.Enabled
+		}
+		if req.ModelAllowlist != nil {
+			k.ModelAllowlist = req.ModelAllowlist
+		}
+		if req.RPM != nil {
+			k.RPM = *req.RPM
+		}
+		if req.DailyTokenCap != nil {
+			k.DailyTokenCap = *req.DailyTokenCap
+		}
+		if req.TTLSeconds != nil {
+			if *req.TTLSeconds <= 0 {
+				k.ExpiresAt = nil
+			} else {
+				expires := time.Now().UTC().Add(time.Duration(*req.TTLSeconds) * time.Second)
+				k.ExpiresAt = &expires
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusNotFound, "unknown_key", err.Error())
+		return
+	}
+	if err := s.Keys.Save(); err != nil {
+		s.logger().Error("failed to persist keys", "err", err)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"key": view})
+}
+
+func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.Keys.Revoke(id); err != nil {
+		writeError(w, http.StatusNotFound, "unknown_key", err.Error())
+		return
+	}
+	if err := s.Keys.Save(); err != nil {
+		s.logger().Error("failed to persist keys", "err", err)
+	}
+	s.logger().Info("client key revoked", "id", id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- policy (FR-8.5) ---
+
+func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
+	policy := cfg.Policy
+	probeCfg := cfg.Probe
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"only_free":          boolOr(policy.OnlyFree, true),
+		"require_probe_pass": boolOr(policy.RequireProbePass, true),
+		"max_attempts":       policy.MaxAttempts,
+		"weights":            effectiveWeights(policy.Weights),
+		"penalties":          effectivePenalties(policy.Penalties),
+		"breaker":            effectiveBreaker(policy.Breaker),
+		"probe": map[string]any{
+			"enabled":                   probeCfg.IsEnabled(),
+			"daily_l2_limit_per_source": probeCfg.Limit(),
+			"trust_l1":                  probeCfg.TrustL1Enabled(),
+			"levels":                    probeCfg.Levels,
+			"concurrency":               probeCfg.Concurrency,
+		},
+	})
+}
+
+func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OnlyFree         *bool                   `json:"only_free"`
+		RequireProbePass *bool                   `json:"require_probe_pass"`
+		MaxAttempts      *int                    `json:"max_attempts"`
+		Weights          *config.WeightsConfig   `json:"weights"`
+		Penalties        *config.PenaltiesConfig `json:"penalties"`
+		Breaker          *config.BreakerConfig   `json:"breaker"`
+		Probe            *struct {
+			Enabled      *bool `json:"enabled"`
+			DailyL2Limit *int  `json:"daily_l2_limit_per_source"`
+			TrustL1      *bool `json:"trust_l1"`
+			Concurrency  *int  `json:"concurrency"`
+		} `json:"probe"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+
+	err := s.withConfig(func(cfg *config.Config) error {
+		if req.OnlyFree != nil {
+			cfg.Policy.OnlyFree = req.OnlyFree
+		}
+		if req.RequireProbePass != nil {
+			cfg.Policy.RequireProbePass = req.RequireProbePass
+		}
+		if req.MaxAttempts != nil {
+			if *req.MaxAttempts < 1 {
+				return fmt.Errorf("max_attempts must be at least 1")
+			}
+			cfg.Policy.MaxAttempts = *req.MaxAttempts
+		}
+		if req.Weights != nil {
+			cfg.Policy.Weights = req.Weights
+		}
+		if req.Penalties != nil {
+			cfg.Policy.Penalties = req.Penalties
+		}
+		if req.Breaker != nil {
+			cfg.Policy.Breaker = req.Breaker
+		}
+		if req.Probe != nil {
+			if req.Probe.Enabled != nil {
+				cfg.Probe.Enabled = req.Probe.Enabled
+			}
+			if req.Probe.DailyL2Limit != nil {
+				cfg.Probe.DailyL2Limit = req.Probe.DailyL2Limit
+			}
+			if req.Probe.TrustL1 != nil {
+				cfg.Probe.TrustL1 = req.Probe.TrustL1
+			}
+			if req.Probe.Concurrency != nil {
+				cfg.Probe.Concurrency = *req.Probe.Concurrency
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
+		return
+	}
+	s.logger().Info("policy updated via admin api")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- tasks (FR-8.6) ---
+
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	if s.Scheduler == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []any{}, "history": []any{}})
+		return
+	}
+	jobs := []map[string]any{}
+	for _, job := range s.Scheduler.Jobs() {
+		jobs = append(jobs, map[string]any{
+			"name":     job.Name,
+			"interval": job.Interval.String(),
+		})
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i]["name"].(string) < jobs[j]["name"].(string) })
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs, "history": s.Scheduler.History()})
+}
+
+func (s *Server) handleTaskRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if s.Scheduler == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable", "no scheduler")
+		return
+	}
+	run, err := s.Scheduler.Trigger(req.Name)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "unknown_task", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+// --- request tracing (FR-11.4) ---
+
+func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
+	if s.RouteLog == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"requests": []any{}})
+		return
+	}
+	limit := atoiDefault(r.URL.Query().Get("limit"), 50)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"requests": s.RouteLog.Recent(limit),
+		"retained": s.RouteLog.Len(),
+	})
+}
+
+func (s *Server) handleRequestGet(w http.ResponseWriter, r *http.Request) {
+	if s.RouteLog == nil {
+		writeError(w, http.StatusServiceUnavailable, "routes_unavailable", "no route log")
+		return
+	}
+	decision, ok := s.RouteLog.Get(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown_request", "no decision recorded for that id")
+		return
+	}
+	writeJSON(w, http.StatusOK, decision)
+}
+
+// --- effective policy values ---
+
+// The defaults live in the router and the pool; the admin API reports them so
+// an operator sees what is actually in force rather than a null.
+
+func effectiveWeights(w *config.WeightsConfig) config.WeightsConfig {
+	if w != nil {
+		return *w
+	}
+	d := router.DefaultWeights()
+	return config.WeightsConfig{
+		Newest: d.Newest, Success: d.Success, Latency: d.Latency,
+		ContextFit: d.ContextFit, Manual: d.Manual,
+		TargetLatencyMS:         d.TargetLatencyMS,
+		RecentFailWindowSeconds: int(d.RecentFailWindow / time.Second),
+	}
+}
+
+func effectivePenalties(p *config.PenaltiesConfig) config.PenaltiesConfig {
+	if p != nil {
+		return *p
+	}
+	d := router.DefaultWeights()
+	return config.PenaltiesConfig{RateLimit: d.PenaltyRateLimit, RecentFail: d.PenaltyRecentFail}
+}
+
+func effectiveBreaker(b *config.BreakerConfig) config.BreakerConfig {
+	if b != nil {
+		return *b
+	}
+	d := pool.DefaultBreakerPolicy()
+	return config.BreakerConfig{
+		MinSamples:         d.MinSamples,
+		ErrorRate:          d.ErrorRate,
+		CooldownSeconds:    int(d.BaseCooldown / time.Second),
+		MaxCooldownSeconds: int(d.MaxCooldown / time.Second),
+		ProbeWindowSeconds: int(d.ProbeWindow / time.Second),
+	}
+}
+
+// --- helpers ---
+
+func (s *Server) upsertSource(req sourceRequest) error {
+	if req.BaseURL == "" {
+		return fmt.Errorf("base_url is required")
+	}
+	return s.withConfig(func(cfg *config.Config) error {
+		src := config.Source{
+			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
+			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols, RPM: req.RPM,
+		}
+		for i := range cfg.Sources {
+			if cfg.Sources[i].ID == req.ID {
+				src.Enabled = cfg.Sources[i].Enabled
+				cfg.Sources[i] = src
+				return nil
+			}
+		}
+		cfg.Sources = append(cfg.Sources, src)
+		return nil
+	})
+}
+
+func countModels(p *pool.Pool, sourceID string) int {
+	n := 0
+	for _, e := range p.All() {
+		if e.Source.ID == sourceID {
+			n++
+		}
+	}
+	return n
+}
+
+func idsOf(p *pool.Pool) []string {
+	entries := p.All()
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.ID)
+	}
+	return out
+}
+
+var slugRE = regexp.MustCompile(`[^a-z0-9]+`)
+
+func slugify(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = slugRE.ReplaceAllString(s, "-")
+	return strings.Trim(s, "-")
+}
+
+func atoiDefault(s string, def int) int {
+	if s == "" {
+		return def
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func boolOr(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func mustJSONBytes(v any) []byte {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return data
+}
