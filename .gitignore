@@ -7,9 +7,13 @@
 *.local.json
 .env
 
+# Sandboxed Python venv used by the SDK smoke tests (make sdk-smoke)
+/.venv-smoke/
+
 # Editor / OS noise
 *.swp
-.DS_Store.venv-smoke/
+.DS_Store
+.idea/
 
 # Local container/compose artifacts
 /container-state/

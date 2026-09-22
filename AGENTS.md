@@ -1,6 +1,6 @@
 # AGENTS.md — llm-api-gateway (Go)
 
-本工作区（`/home/adu/install/mojo`）是 **llm-api-gateway** 项目：从各 LLM 中转站
+本工作区（`/home/adu/install/llm-api-gateway`）是 **llm-api-gateway** 项目：从各 LLM 中转站
 自动发现免费模型、实测可用性、放入模型池，并对外提供 OpenAI/Anthropic 兼容入口，
 默认路由到最新的可用免费模型。
 
@@ -119,9 +119,10 @@ make serve      # 起服务
 
 ## 历史（决策留痕）
 
-本工作区原本是 **Mojo 开发工作区**；2026-09-20 定案改用 Go，Mojo 项目（uv +
-`max[all]` 骨架）及全部 Mojo 工具残留物（`.pi/skills/`、`skills/`、mojo-docs 的
-`.mcp.json`）已彻底删除。本仓现为纯 Go 项目。
+本工作区原本是 **Mojo 开发工作区**（目录名 `mojo`）；2026-09-20 定案改用 Go，
+Mojo 项目（uv + `max[all]` 骨架）及全部 Mojo 工具残留物（`.pi/skills/`、`skills/`、
+mojo-docs 的 `.mcp.json`）已彻底删除，目录也在 2026-09-22 更名为
+`llm-api-gateway`。本仓现为纯 Go 项目。
 
 Mojo 调研结论仍保留在文档中作为决策留痕：`docs/requirements.md` §8.1 与 §13 附录 A、
 `docs/tech-spike.md` §4。若后续需要本地推理或自定义 GPU kernel，Mojo + MAX 仍是正确
