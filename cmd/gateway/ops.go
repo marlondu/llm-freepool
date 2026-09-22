@@ -145,23 +145,31 @@ func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.Sourc
 		if sourceID != "" && src.ID != sourceID {
 			continue
 		}
-		client := &catalog.Client{
-			BaseURL: src.BaseURL, APIKey: sourceKey(src), HTTP: upstream.NewHTTPClient(),
-		}
+		provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalogOptions(src, upstream.NewHTTPClient()))
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		info, err := client.GetKey(ctx)
+		res, err := sourceSelfCheck(ctx, provider)
 		cancel()
 
-		result := admin.SourceTest{SourceID: src.ID}
+		result := admin.SourceTest{SourceID: src.ID, Type: src.Type}
 		if err != nil {
 			result.Error = err.Error()
 			return result, nil
 		}
 		result.OK = true
-		result.Label = info.Label
-		result.FreeTier = &info.IsFreeTier
-		result.LimitRemaining = info.LimitRemaining
-		result.Limit = info.Limit
+		if res.hasKey {
+			// Relays with a quota endpoint (OpenRouter) report the allowance too.
+			result.Label = res.key.Label
+			result.FreeTier = &res.key.IsFreeTier
+			result.LimitRemaining = res.key.LimitRemaining
+			result.Limit = res.key.Limit
+			result.CredentialVerified = true
+			result.Detail = "quota endpoint answered"
+			return result, nil
+		}
+		result.CatalogModels = res.check.CatalogModels
+		result.UsableModels = res.check.UsableModels
+		result.CredentialVerified = res.check.CredentialVerified
+		result.Detail = res.check.Detail
 		return result, nil
 	}
 	return admin.SourceTest{}, fmt.Errorf("unknown source %q", sourceID)
@@ -177,6 +185,12 @@ type keyReloader struct {
 	mtime time.Time
 	size  int64
 }
+
+// keyReloadInterval is how often the keys file is re-checked. It is much
+// shorter than the state flush interval because a freshly minted key is
+// useless until it is seen, and a missed key looks like a credential bug to the
+// caller.
+const keyReloadInterval = time.Second
 
 func newKeyReloader(path string, store *auth.Store) *keyReloader {
 	return &keyReloader{path: path, store: store}

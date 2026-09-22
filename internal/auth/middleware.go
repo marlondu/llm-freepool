@@ -34,6 +34,17 @@ type Guard struct {
 	// /metrics). They must not expose spendable capability.
 	PublicPaths map[string]bool
 
+	// Refresh, when set, is called once before rejecting an unrecognized
+	// credential, and the credential is then retried.
+	//
+	// It exists so a key created by a separate process (the CLI writing
+	// state/keys.json) works on the next request instead of whenever the
+	// polling reload happens to fire: "create a key, call the gateway" is the
+	// documented first-run flow, and a spurious 401 there looks like a broken
+	// credential. It must be cheap and idempotent; the gateway passes its
+	// mtime-checked key reloader.
+	Refresh func()
+
 	Now func() time.Time
 }
 
@@ -79,6 +90,11 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		}
 
 		key, err := g.Store.Authenticate(secret)
+		if err != nil && g.Refresh != nil {
+			// The keys file may have changed since the last poll.
+			g.Refresh()
+			key, err = g.Store.Authenticate(secret)
+		}
 		if err != nil {
 			status := http.StatusUnauthorized
 			code := "invalid_api_key"

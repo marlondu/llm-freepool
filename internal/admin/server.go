@@ -48,13 +48,24 @@ type DiscoverResult struct {
 
 // SourceTest reports a source's health.
 type SourceTest struct {
-	SourceID       string  `json:"source_id"`
+	SourceID string `json:"source_id"`
+	// Type is the configured relay type, so the console can explain which
+	// capabilities (quota endpoint, endpoint statistics) are available.
+	Type           string  `json:"type,omitempty"`
 	OK             bool    `json:"ok"`
 	Label          string  `json:"label,omitempty"`
 	FreeTier       *bool   `json:"free_tier,omitempty"`
 	LimitRemaining float64 `json:"limit_remaining,omitempty"`
 	Limit          float64 `json:"limit,omitempty"`
-	Error          string  `json:"error,omitempty"`
+	// CatalogModels and UsableModels are filled for relays checked through their
+	// catalog instead of a quota endpoint.
+	CatalogModels int `json:"catalog_models,omitempty"`
+	UsableModels  int `json:"usable_models,omitempty"`
+	// CredentialVerified is false when the check only proved reachability; a
+	// public catalog cannot confirm the key without spending inference quota.
+	CredentialVerified bool   `json:"credential_verified"`
+	Detail             string `json:"detail,omitempty"`
+	Error              string `json:"error,omitempty"`
 }
 
 // Server is the admin API handler set.

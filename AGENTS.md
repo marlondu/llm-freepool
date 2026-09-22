@@ -45,6 +45,7 @@ internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
 docs/tech-spike.md    M0 技术验证报告与关键发现
+docs/SOURCES.md       接入新中转站指南（含 ModelScope 实测记录与适配器改动清单）
 docs/M5.md            打包、预检、压测与验收报告
 docs/REAL_ENV.md      接入真实客户端（Claude Code / Cline / SDK）指南
 deploy/               systemd 单元与安装脚本
@@ -93,16 +94,21 @@ make serve      # 起服务
 6. **路由策略不可硬编码**：打分权重、惩罚、熔断阈值都从 `config.Policy` 流到
    `router.Weights` / `pool.BreakerPolicy`（见 `routingConfig`），改行为要改配置或默认值，
    不要在路由路径里写魔法数。
-6. **协议选择先看 `sources[].protocols`**：同协议一律直通（只改模型名），只有必要时才翻译；
+7. **加新源先读 `docs/SOURCES.md`**：`type` 通过 `catalog.KindForType` 只决定选哪个
+   `catalog.Provider`；OpenAI 形状的源零代码可接。需要适配器时按能力实现 `Endpointer`
+   （有 `/models/{id}/endpoints` 才实现）、`KeyInspector`（有配额端点才实现）、`SelfChecker`，
+   **不要**做一个大接口。类型常量在 `catalog` 定义、`config` 别名引用，防止两套词表漂移。
+   目录里混入的非 chat 条目必须在适配器里过滤掉。
+8. **协议选择先看 `sources[].protocols`**：同协议一律直通（只改模型名），只有必要时才翻译；
    新增字段映射时同步补 `internal/translate` 的用例，并把无对应字段记入 dropped 日志。
-7. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
+9. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
    不得在已向客户端写字节后重试（`commit()` 之后一律只记录并终止）。
-8. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
+10. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
    （`upstream.Mask` 用于展示）；状态文件权限 0600。
-9. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-10. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+11. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
+12. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-11. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+13. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

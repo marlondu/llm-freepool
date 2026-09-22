@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"llm-api-gateway/internal/catalog"
+	"llm-api-gateway/internal/upstream"
 )
 
 func write(t *testing.T, body string) string {
@@ -258,5 +261,54 @@ func TestIntervalsFallBackToDefaults(t *testing.T) {
 	}
 	if cfg.PersistInterval() != time.Second || cfg.ProbeTimeout() != 1500*time.Millisecond {
 		t.Errorf("explicit durations ignored")
+	}
+}
+
+// TestModelScopeSourceIsAccepted pins the config side of adding a relay type:
+// the type must validate, resolve to OpenAI-only protocols (ModelScope serves
+// no Anthropic /messages endpoint), and carry the free rules that make its
+// price-less catalog usable.
+func TestModelScopeSourceIsAccepted(t *testing.T) {
+	path := write(t, `{"sources":[{
+		"id":"modelscope",
+		"name":"ModelScope",
+		"type":"modelscope",
+		"base_url":"https://api-inference.modelscope.cn/v1",
+		"api_key_env":"MODELSCOPE_API_KEY",
+		"free_rules":{"assume_all_free":true,"exclude_id_patterns":["-Image"]}
+	}]}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Sources) != 1 {
+		t.Fatalf("sources = %d, want 1", len(cfg.Sources))
+	}
+	src := cfg.Sources[0]
+	if !src.FreeRules.AssumeAllFree {
+		t.Fatal("assume_all_free was dropped during load")
+	}
+	if len(src.FreeRules.ExcludeIDPatterns) != 1 || src.FreeRules.ExcludeIDPatterns[0] != "-Image" {
+		t.Fatalf("exclude_id_patterns = %v", src.FreeRules.ExcludeIDPatterns)
+	}
+	protocols := src.EffectiveProtocols()
+	if len(protocols) != 1 || protocols[0] != upstream.ProtocolOpenAI {
+		t.Fatalf("EffectiveProtocols() = %v, want [openai]", protocols)
+	}
+}
+
+// TestSourceTypeVocabularyMatchesCatalog prevents the two type vocabularies
+// from drifting: internal/config aliases the catalog constants, and this test
+// fails loudly if that aliasing is ever replaced by duplicated literals.
+func TestSourceTypeVocabularyMatchesCatalog(t *testing.T) {
+	if TypeModelScope != catalog.TypeModelScope {
+		t.Fatalf("config type %q != catalog type %q", TypeModelScope, catalog.TypeModelScope)
+	}
+	if TypeOpenRouter != catalog.TypeOpenRouter {
+		t.Fatalf("config type %q != catalog type %q", TypeOpenRouter, catalog.TypeOpenRouter)
+	}
+	if catalog.KindForType(TypeModelScope) != catalog.KindModelScope {
+		t.Fatal("modelscope type does not resolve to the modelscope adapter")
 	}
 }

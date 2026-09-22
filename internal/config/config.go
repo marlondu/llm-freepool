@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-api-gateway/internal/catalog"
 	"llm-api-gateway/internal/store"
 	"llm-api-gateway/internal/upstream"
 )
@@ -52,12 +53,15 @@ func (s Server) Addr() string {
 	return fmt.Sprintf("%s:%d", bind, port)
 }
 
-// Source types understood by the gateway.
+// Source types understood by the gateway. The values are aliases of the
+// catalog vocabulary, so a type string always maps to exactly one adapter
+// (FR-2.1).
 const (
-	TypeOpenRouter    = "openrouter"
-	TypeOpenAICompat  = "openai_compatible"
-	TypeAnthropicOnly = "anthropic_compatible"
-	TypeManual        = "manual"
+	TypeOpenRouter    = catalog.TypeOpenRouter
+	TypeOpenAICompat  = catalog.TypeOpenAICompatible
+	TypeAnthropicOnly = catalog.TypeAnthropicCompatible
+	TypeModelScope    = catalog.TypeModelScope
+	TypeManual        = catalog.TypeManual
 )
 
 // Source is one relay endpoint (FR-1.2).
@@ -118,6 +122,18 @@ type FreeRules struct {
 	Denylist        []string `json:"denylist"`
 	EnableNameRule  bool     `json:"enable_name_rule"`
 	DenyPaidRequest bool     `json:"deny_nonzero_request_price"`
+
+	// AssumeAllFree declares the whole source free-tier (rule R6). Use it for
+	// relays whose catalog carries no prices at all (type: modelscope), where
+	// the price rules cannot evaluate. Denylist still wins; probing still
+	// decides usability.
+	AssumeAllFree bool `json:"assume_all_free"`
+
+	// ExcludeIDPatterns drops catalog entries whose id contains any of these
+	// substrings (case-insensitive), in addition to the adapter's own defaults.
+	// Non-chat entries (embeddings, image editors) must never enter the pool:
+	// they would occupy probe budget and fail every probe.
+	ExcludeIDPatterns []string `json:"exclude_id_patterns"`
 }
 
 // Probe configures availability probing (FR-3).
@@ -482,7 +498,7 @@ func (c *Config) Validate() error {
 
 func validSourceType(t string) bool {
 	switch t {
-	case TypeOpenRouter, TypeOpenAICompat, TypeAnthropicOnly, TypeManual:
+	case TypeOpenRouter, TypeOpenAICompat, TypeAnthropicOnly, TypeModelScope, TypeManual:
 		return true
 	default:
 		return false

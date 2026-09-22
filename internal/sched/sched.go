@@ -18,6 +18,12 @@ type Job struct {
 
 	// RunOnStart triggers the job immediately when the scheduler starts.
 	RunOnStart bool
+
+	// Quiet suppresses the success log line. High-frequency housekeeping jobs
+	// (the client-key file check runs every second) would otherwise write tens
+	// of thousands of uninformative lines a day and bury real events. Failures
+	// are always logged.
+	Quiet bool
 }
 
 // Run records the outcome of one execution (FR-7.4).
@@ -180,7 +186,7 @@ func (s *Scheduler) execute(ctx context.Context, j Job) Run {
 	if err != nil {
 		run.Err = err.Error()
 		s.log.Error("job failed", "job", j.Name, "duration", run.Duration, "err", err)
-	} else {
+	} else if !j.Quiet {
 		s.log.Info("job finished", "job", j.Name, "duration", run.Duration)
 	}
 

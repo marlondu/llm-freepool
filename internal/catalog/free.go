@@ -16,6 +16,7 @@ const (
 	RuleNameFree    Rule = "R4:name_contains_free"
 	RuleAllowlist   Rule = "R5:allowlist"
 	RuleDenylist    Rule = "R5:denylist"
+	RuleSourceFree  Rule = "R6:source_free_tier"
 	RuleNone        Rule = ""
 )
 
@@ -31,6 +32,19 @@ type FreePolicy struct {
 	// DenyNonZeroRequest rejects models that are free per-token but charge a
 	// per-request fee.
 	DenyNonZeroRequest bool
+
+	// AssumeAllFree marks every model of the source as free (R6).
+	//
+	// It exists for relays whose catalog carries no price information at all
+	// (ModelScope API-Inference), so the price rules R2/R3 cannot evaluate and
+	// every model would be rejected as unknown. It is an operator statement
+	// about the source ("this relay is a free-tier service"), not an
+	// inference: the denylist still wins, and probing still decides usability.
+	//
+	// Because such a source usually charges from a renewing daily grant, the
+	// pool entries are free in the sense of "inside the free allowance", so
+	// the probe budget (FR-3.2) is what keeps this honest.
+	AssumeAllFree bool
 }
 
 // Classify decides whether m is a free model and records why.
@@ -38,6 +52,7 @@ type FreePolicy struct {
 // Rules are evaluated in order (FR-2.2):
 //
 //	R5 denylist / allowlist  (highest priority)
+//	R6 the whole source is declared free-tier (opt-in)
 //	R1 id ends with ":free"  (OpenRouter free catalog variant)
 //	R2 prompt and completion are both zero
 //	R3 request price is zero
@@ -48,6 +63,9 @@ func Classify(m Model, p FreePolicy) (free bool, evidence Rule) {
 	}
 	if matchAny(p.Allowlist, m) {
 		return true, RuleAllowlist
+	}
+	if p.AssumeAllFree {
+		return true, RuleSourceFree
 	}
 	if strings.HasSuffix(m.ID, ":free") {
 		return true, RuleFreeSuffix

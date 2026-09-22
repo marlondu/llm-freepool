@@ -137,7 +137,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | 编号 | 需求 | 优先级 |
 |---|---|---|
 | FR-2.1 | 目录拉取：`openrouter` 用 `GET {base_url}/api/v1/models`（公开无需鉴权，但仍带 key 以便个性化结果）；通用源用 `GET {base_url}/v1/models` | P0 |
-| FR-2.2 | **免费判定规则**（按序求值，全部可配置，白/黑名单优先级最高）：<br>R1 `id` 以 `:free` 结尾（OpenRouter 的免费 catalog 变体）<br>R2 `pricing.prompt == 0` 且 `pricing.completion == 0`（字符串形式，需容错 `"0"` / `"0.0"` / `0`）<br>R3 `pricing.request == 0`（若字段存在且为 0 亦视为免费）<br>R4 源级 `free_rules` 自定义（如模型名包含 `free`/`-free`、或由源返回的标签判定）<br>R5 显式白名单（强制纳入）/ 黑名单（强制排除） | P0 |
+| FR-2.2 | **免费判定规则**（按序求值，全部可配置，白/黑名单优先级最高）：<br>R1 `id` 以 `:free` 结尾（OpenRouter 的免费 catalog 变体）<br>R2 `pricing.prompt == 0` 且 `pricing.completion == 0`（字符串形式，需容错 `"0"` / `"0.0"` / `0`）<br>R3 `pricing.request == 0`（若字段存在且为 0 亦视为免费）<br>R4 源级 `free_rules` 自定义（如模型名包含 `free`/`-free`、或由源返回的标签判定）<br>R5 显式白名单（强制纳入）/ 黑名单（强制排除）<br>R6 `free_rules.assume_all_free`：整源声明为「免费额度型」（用于目录不含任何价格字段的中转站，如 ModelScope）。R6 是**运维声明**而非推断：denylist 仍然优先，且不改变「探测决定可用性」<br>R7 `free_rules.exclude_id_patterns` + 适配器内置默认：过滤目录中混入的非 chat 条目（embedding/图像/rerank），这类条目入池只会白烧探测预算 | P0 |
 | FR-2.3 | 归一化字段：`model_id`、`display_name`、`context_length`、`input_modalities`/`output_modalities`、`supports_tools`、`supports_json_mode`、`supports_reasoning`、`created_at`（上游时间戳）、`free_evidence`（命中哪条规则）、`raw_metadata`（原始片段留档） | P0 |
 | FR-2.4 | 去重与合并：跨源的同一模型**独立成池条目**（配额与稳定性不同）；同时提供"逻辑模型分组"（同一 `canonical` 模型在不同源的条目聚合展示，并作为故障转移的候选合并来源） | P1 |
 | FR-2.5 | 增量与变更检测：识别"新增模型 / 消失模型 / 元数据变更 / 由免费转为收费"；变更写入事件日志；由免费转收费的条目立即退出池并标记原因 | P0 |
@@ -515,7 +515,8 @@ POST   /admin/api/login              POST /admin/api/logout
 | 编号 | 决策 | 结论 | 理由 |
 |---|---|---|---|
 | D2 | 协议翻译策略 | **原生直通优先，翻译兜底** | OpenRouter 同时提供 OpenAI 与 Anthropic 两种协议入口，直通可零损耗 |
-| D3 | 免费判定实现 | **规则引擎（R1–R5）**，不用 LLM 推测 | 可解释、可测试、可配置；实测仅 R1/R2 命中，R4 默认关闭 |
+| D3 | 免费判定实现 | **规则引擎（R1–R7）**，不用 LLM 推测 | 可解释、可测试、可配置；OpenRouter 上实测命中 R1/R2，R4 默认关闭。R6 用于目录无价格的源（ModelScope：35 条目录 → 33 条 chat → 全部 R6），R7 用于剔除混入的非 chat 条目 |
+| D7 | 多源目录形状差异 | **按源类型选可插拔 `catalog.Provider`**（`catalog.KindForType`），能力按需实现 | 抓取路径仍然是单一入口（`discoverSource`），新源接入只加适配器与配置，不动探测与路由；L1 端点统计与配额自检是可选能力，缺失时自动降级（不把 404 记成探测失败）。见 `docs/SOURCES.md` |
 | D4 | 存储 | **JSON 文件 + JSONL 日志**（原子写 + 备份轮转），SQLite 延后 | 单进程规模够用，免 CGO/依赖 |
 | D5 | "最新优先"落点 | 作为**默认策略**而非唯一规则；新模型必须通过探测才可路由 | 避免最新但不可用的模型拖垮服务质量 |
 | D6 | Web 前端 | **无构建静态页面（原生 JS）+ `embed` 内嵌** | 不引入 Node 工具链，单二进制自带控制台 |

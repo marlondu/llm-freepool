@@ -367,20 +367,24 @@ func (p *Prober) probeL1(ctx context.Context, entry pool.Entry) (pool.Outcome, b
 		return pool.Outcome{}, true
 	}
 
-	client := &catalog.Client{
+	// Only relays that publish endpoint statistics have a free L1 probe
+	// (FR-3.1). For the rest this returns inconclusive immediately, so the entry
+	// falls through to the paid L2 probe instead of failing on a 404.
+	provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalog.Options{
 		BaseURL: src.BaseURL,
 		APIKey:  src.PrimaryKey(),
 		HTTP:    p.HTTPClient,
-	}
-	if client.HTTP == nil {
-		client.HTTP = http.DefaultClient
+	})
+	endpointer, ok := provider.(catalog.Endpointer)
+	if !ok {
+		return pool.Outcome{}, true
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, p.timeout())
 	defer cancel()
 
 	start := p.clock()
-	stats, err := client.ListEndpoints(ctx, entry.ModelID)
+	stats, err := endpointer.ListEndpoints(ctx, entry.ModelID)
 	outcome := pool.Outcome{
 		At:        p.clock(),
 		Level:     LevelL1,

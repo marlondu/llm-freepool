@@ -132,9 +132,14 @@ const (
 
 // Source is one relay endpoint plus its credentials.
 type Source struct {
-	ID       string
-	Name     string
-	BaseURL  string
+	ID      string
+	Name    string
+	BaseURL string
+	// Type is the configured relay type (FR-1.2), e.g. "openrouter" or
+	// "modelscope". It is carried here because catalog capabilities differ per
+	// type: the probe needs it to know whether a free L1 endpoint report exists
+	// (FR-3.1), and the wiring layer needs it to pick a catalog adapter (FR-2.1).
+	Type     string
 	Headers  http.Header
 	Disabled bool
 

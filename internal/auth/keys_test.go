@@ -349,3 +349,103 @@ func TestAdminAuth(t *testing.T) {
 		t.Fatalf("session write: %v", err)
 	}
 }
+
+// TestGuardRefreshDoesNotBypassAuthentication keeps the rescue path safe: a
+// credential that exists nowhere still gets one refresh attempt and is then
+// rejected, so the hook cannot be used to skip authentication.
+func TestGuardRefreshDoesNotBypassAuthentication(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+
+	// The running server holds a store with no keys yet.
+	live := NewStore(path)
+	if err := live.Load(); err != nil {
+		t.Fatalf("load live store: %v", err)
+	}
+	guard := NewGuard(live, true)
+	guard.PublicPaths = map[string]bool{}
+
+	var calls int
+	guard.Refresh = func() {
+		calls++
+		// Stand in for the CLI writing the file: a key the requester never
+		// presented must not grant access.
+		cli := NewStore(path)
+		if err := cli.Load(); err != nil {
+			t.Fatalf("load cli store: %v", err)
+		}
+		if _, _, err := cli.Create(CreateOptions{Label: "someone-else"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if err := cli.Save(); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+		live.ReplaceFrom(cli)
+	}
+
+	handler := guard.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer gw-presented-but-nonexistent")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if calls != 1 {
+		t.Fatalf("refresh called %d times, want exactly 1", calls)
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401: an unknown secret must still be rejected", rec.Code)
+	}
+}
+
+// TestGuardRefreshAllowsTheKeyItFinds proves the retry actually authenticates:
+// the refresh hook installs a known secret and the request that presented it
+// succeeds on the same call.
+func TestGuardRefreshAllowsTheKeyItFinds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+
+	live := NewStore(path)
+	if err := live.Load(); err != nil {
+		t.Fatalf("load live store: %v", err)
+	}
+	guard := NewGuard(live, true)
+
+	// A key exists on disk but not in the live store yet.
+	cli := NewStore(path)
+	if err := cli.Load(); err != nil {
+		t.Fatalf("load cli store: %v", err)
+	}
+	secret, _, err := cli.Create(CreateOptions{Label: "cli"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := cli.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	guard.Refresh = func() { live.ReplaceFrom(cli) }
+
+	handler := guard.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, ok := KeyFrom(r.Context())
+		if !ok {
+			t.Error("handler ran without an authenticated key")
+		}
+		w.Header().Set("X-Key-Id", key.ID)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Key-Id") == "" {
+		t.Fatal("handler did not receive the refreshed key")
+	}
+}

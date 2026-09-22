@@ -126,6 +126,16 @@ func (c *Client) DiscoverFree(ctx context.Context, policy FreePolicy) ([]Model, 
 	if err != nil {
 		return nil, nil, err
 	}
+	free, evidence := FilterFree(models, policy)
+	return free, evidence, nil
+}
+
+// FilterFree classifies a model list and returns the free ones with the rule
+// that matched each (FR-2.2/FR-2.3).
+//
+// It is the single classification path: every catalog adapter funnels through
+// here, so a new source type cannot accidentally acquire different free rules.
+func FilterFree(models []Model, policy FreePolicy) ([]Model, map[string]Rule) {
 	free := make([]Model, 0, len(models))
 	evidence := make(map[string]Rule)
 	for _, m := range models {
@@ -134,5 +144,5 @@ func (c *Client) DiscoverFree(ctx context.Context, policy FreePolicy) ([]Model, 
 			evidence[m.ID] = rule
 		}
 	}
-	return free, evidence, nil
+	return free, evidence
 }

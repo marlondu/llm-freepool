@@ -259,6 +259,19 @@ curl -N http://127.0.0.1:8787/v1/messages \
 > 客户端鉴权尚未实现（FR-10 排在 M4）：目前两个入口都不校验客户端 key，请勿把网关
 > 暴露到不受信任的网络。
 
+## 支持的中转站
+
+| 源类型 | 抓取形状 | L1（免费端点统计） | 配额自检 | 说明 |
+|---|---|---|---|---|
+| `openrouter` | OpenRouter 形状（含 `pricing`/`context_length`/`architecture`） | ✅ `/models/{id}/endpoints` | ✅ `GET /key` | 免费判定主要靠 R1（`:free`）与 R2（价格全零） |
+| `openai_compatible` | OpenAI 形状 `GET /models` | ❌ | ❌ | 任何 OpenAI 兼容中转站，零代码接入 |
+| `anthropic_compatible` | 同上 | ❌ | ❌ | 只声明 Anthropic 协议 |
+| `modelscope` | OpenAI 形状但**无价格字段**，且混入非 chat 条目 | ❌ | ❌（目录公开） | 需要 `assume_all_free`（R6）；非 chat 条目自动过滤 |
+| `manual` | 手工登记 | ❌ | ❌ | 管理面手动加模型 |
+
+接入新源（含完整的 ModelScope 实测记录与代码改动清单）见
+[`docs/SOURCES.md`](docs/SOURCES.md)。
+
 ## 部署
 
 ### Docker / Compose

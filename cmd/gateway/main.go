@@ -202,6 +202,7 @@ func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string)
 		}
 
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
+		src.Type = s.Type
 		src.SetProtocols(s.EffectiveProtocols())
 		for name, value := range s.ExtraHeaders {
 			if src.Headers == nil {
@@ -296,26 +297,71 @@ func persistKeys(store *auth.Store) {
 
 // --- discovery ---
 
+// catalogOptions builds adapter options for a source.
+func catalogOptions(s config.Source, httpClient *http.Client) catalog.Options {
+	if httpClient == nil {
+		httpClient = upstream.NewHTTPClient()
+	}
+	return catalog.Options{
+		BaseURL:           s.BaseURL,
+		APIKey:            sourceKey(s),
+		HTTP:              httpClient,
+		ExcludeIDPatterns: s.FreeRules.ExcludeIDPatterns,
+	}
+}
+
+// sourceCheckResult carries whichever self-check detail the relay supports.
+type sourceCheckResult struct {
+	check  catalog.SourceCheck
+	key    catalog.KeyInfo
+	hasKey bool
+}
+
+// sourceSelfCheck asks a relay whether it is usable (FR-1.4).
+//
+// It prefers the quota endpoint (OpenRouter GET /key), which proves the
+// credential and reports the remaining allowance for free, and falls back to a
+// catalog self-check for relays that have none (ModelScope). Neither path
+// spends inference quota (FR-3.2).
+func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceCheckResult, error) {
+	var res sourceCheckResult
+	if ki, ok := provider.(catalog.KeyInspector); ok {
+		if info, err := ki.GetKey(ctx); err == nil {
+			res.key = info
+			res.hasKey = true
+			return res, nil
+		}
+		// Fall through: a relay may lack /key yet still serve a catalog.
+	}
+	sc, ok := provider.(catalog.SelfChecker)
+	if !ok {
+		return res, errors.New("relay exposes no self-check endpoint")
+	}
+	check, err := sc.SelfCheck(ctx)
+	if err != nil {
+		return res, err
+	}
+	res.check = check
+	return res, nil
+}
+
 // discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
 func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
-	client := &catalog.Client{
-		BaseURL: s.BaseURL,
-		APIKey:  sourceKey(s),
-		HTTP:    upstream.NewHTTPClient(),
-	}
+	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
 	policy := catalog.FreePolicy{
 		Allowlist:          s.FreeRules.Allowlist,
 		Denylist:           s.FreeRules.Denylist,
 		EnableNameRule:     s.FreeRules.EnableNameRule,
 		DenyNonZeroRequest: s.FreeRules.DenyPaidRequest,
+		AssumeAllFree:      s.FreeRules.AssumeAllFree,
 	}
 
-	models, evidence, err := client.DiscoverFree(ctx, policy)
+	models, err := provider.ListModels(ctx)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, fmt.Errorf("source %s: %w", s.ID, err)
 	}
-
-	for _, m := range models {
+	freeModels, evidence := catalog.FilterFree(models, policy)
+	for _, m := range freeModels {
 		e := pool.Entry{
 			ID:            pool.EntryID(s.ID, m.ID),
 			Source:        pool.Source{ID: s.ID, Name: s.Name, BaseURL: s.BaseURL, Disabled: !s.IsEnabled()},
@@ -337,7 +383,7 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 			updated++
 		}
 	}
-	return inserted, updated, len(models), nil
+	return inserted, updated, len(freeModels), nil
 }
 
 // sourceKey returns the first configured credential for a source.
@@ -661,16 +707,23 @@ func cmdCheckKey(args []string) error {
 			continue
 		}
 
-		client := &catalog.Client{BaseURL: s.BaseURL, APIKey: sourceKey(s), HTTP: upstream.NewHTTPClient()}
-		info, err := client.GetKey(ctx)
+		provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
+		res, err := sourceSelfCheck(ctx, provider)
 		if err != nil {
-			// Not every relay exposes /key; that is not fatal.
-			fmt.Printf("%-16s key check unavailable: %v\n", s.ID, err)
+			// Not every relay exposes a quota endpoint; that is not fatal, but a
+			// source that cannot even list models is worth flagging.
+			fmt.Printf("%-16s type=%-18s check unavailable: %v\n", s.ID, s.Type, err)
 			failed++
 			continue
 		}
-		fmt.Printf("%-16s label=%s free_tier=%v remaining=%.4f limit=%.4f\n",
-			s.ID, info.Label, info.IsFreeTier, info.LimitRemaining, info.Limit)
+		if res.hasKey {
+			fmt.Printf("%-16s label=%s free_tier=%v remaining=%.4f limit=%.4f\n",
+				s.ID, res.key.Label, res.key.IsFreeTier, res.key.LimitRemaining, res.key.Limit)
+			continue
+		}
+		fmt.Printf("%-16s type=%-18s catalog=%d usable=%d credential_verified=%v (%s)\n",
+			s.ID, s.Type, res.check.CatalogModels, res.check.UsableModels,
+			res.check.CredentialVerified, res.check.Detail)
 	}
 	if failed > 0 && failed == len(cfg.Sources) {
 		return errors.New("no source responded to the key check")
@@ -802,6 +855,10 @@ func cmdServe(args []string) error {
 
 	keyWatch := newKeyReloader(auth.DefaultPath(cfg.StateDir), keysStore)
 	guard := auth.NewGuard(keysStore, cfg.Security.ClientKeysRequired())
+	// A key created by the CLI lands on disk while this process is running; a
+	// failed credential re-reads the file before it is rejected, so
+	// "create a key, then call the gateway" works on the first attempt.
+	guard.Refresh = func() { keyWatch.reloadIfChanged(log) }
 	if !cfg.Security.ClientKeysRequired() {
 		log.Warn("client key enforcement is OFF; anyone who can reach this port can spend your upstream quota",
 			"enable_with", `security.require_client_key = true`)
@@ -916,12 +973,28 @@ func cmdServe(args []string) error {
 		}
 	}
 
+	// Client keys are re-read on a short interval of their own. A key minted by
+	// the CLI while the server is running must become usable in about a second,
+	// not whenever the 30s state flush happens to fire: an operator who creates
+	// a key and immediately calls the gateway would otherwise see an
+	// unexplained 401.
+	if keysStore != nil {
+		if err := scheduler.Add(sched.Job{
+			Name: "keys", Interval: keyReloadInterval, RunOnStart: true, Quiet: true,
+			Run: func(ctx context.Context) error {
+				keyWatch.reloadIfChanged(log)
+				return nil
+			},
+		}); err != nil {
+			return err
+		}
+	}
+
 	if err := scheduler.Add(sched.Job{
 		Name: "persist", Interval: currentCfg.PersistInterval(), RunOnStart: true,
 		Run: func(ctx context.Context) error {
 			persistState(paths, p, budget, &lastRev, log, false)
 			persistKeys(keysStore)
-			keyWatch.reloadIfChanged(log)
 			return nil
 		},
 	}); err != nil {
