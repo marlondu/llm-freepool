@@ -1,0 +1,56 @@
+[Unit]
+Description=llm-api-gateway: free-model pool with OpenAI/Anthropic compatible entry
+Documentation=file:///opt/llm-api-gateway/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llm-gateway
+Group=llm-gateway
+WorkingDirectory=/opt/llm-api-gateway
+
+# Secrets live in this file (mode 0600, owned by the service user):
+#   OPENROUTER_API_KEY=sk-or-v1-...
+#   GW_ADMIN_TOKEN=<long random value>
+EnvironmentFile=-/etc/llm-api-gateway/env
+
+# -probe-on-start spends a few upstream requests once so a fresh deployment has
+# a routable pool immediately (FR-5.1 rule 5). Remove it to rely on the
+# scheduled probe cycle instead.
+ExecStart=/opt/llm-api-gateway/bin/gateway serve \
+  -config /etc/llm-api-gateway/config.json \
+  -state-dir /var/lib/llm-api-gateway \
+  -bind 127.0.0.1 -port 8787 \
+  -discover-on-start -probe-on-start
+
+Restart=on-failure
+RestartSec=3
+# State flushes happen on shutdown, so allow a clean SIGTERM to finish.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# State directory: pool, probe budget, client keys, backups.
+StateDirectory=llm-api-gateway
+StateDirectoryMode=0700
+
+# Hardening: the process needs no privileges beyond outbound TCP.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

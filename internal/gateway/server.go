@@ -142,8 +142,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logNoCandidate("openai", req.Model, requirements)
-		writeError(w, http.StatusServiceUnavailable, "no_model",
-			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
+		writeError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
 		return
 	}
 	s.logRoute("openai", req.Model, cands)
@@ -244,8 +243,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logNoCandidate("anthropic", req.Model, requirements)
-		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model",
-			"no available model in pool matching this request (run discovery/probing, or add a model manually)")
+		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
 		return
 	}
 	s.logRoute("anthropic", req.Model, cands)
@@ -327,6 +325,25 @@ func (s *Server) logRoute(protocol, requested string, cands []router.Candidate) 
 	for _, c := range cands[:min(3, len(cands))] {
 		s.Log.Debug("candidate detail",
 			"model", c.Entry.ModelID, "score", round3(c.Score), "detail", c.Detail)
+	}
+}
+
+// noModelMessage explains *why* nothing could be routed, so a fresh deployment
+// is not left guessing (a pool of unprobed candidates is not an empty pool).
+func (s *Server) noModelMessage() string {
+	counts := s.Pool.CountByState()
+	waiting := counts[pool.StateCandidate] + counts[pool.StateQuarantined]
+	switch {
+	case s.Pool.Len() == 0:
+		return "no available model in pool: discovery has not produced any model yet " +
+			"(run 'gateway discover', or the console's Discover action)"
+	case waiting > 0:
+		return fmt.Sprintf("no available model: %d model(s) are waiting to be probed and %d are usable. "+
+			"Run 'gateway probe' (or the console's probe action); a fresh deployment can also start with -probe-on-start",
+			waiting, counts[pool.StateAvailable]+counts[pool.StateDegraded])
+	default:
+		return "no available model in pool matching this request " +
+			"(capabilities or context window may exclude every model; see /admin/api/models)"
 	}
 }
 

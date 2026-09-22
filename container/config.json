@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "state_dir": "/home/gw/state",
+  "server": { "bind": "0.0.0.0", "port": 8787 },
+  "sources": [
+    {
+      "id": "mock",
+      "name": "Compose mock relay",
+      "type": "openai_compatible",
+      "base_url": "http://mockupstream:9099",
+      "protocols": ["openai", "anthropic"],
+      "rpm_limit": 120
+    }
+  ],
+  "probe": { "enabled": true, "daily_l2_limit_per_source": 20, "concurrency": 3 },
+  "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 },
+  "security": { "require_client_key": true, "admin_token_env": "GW_ADMIN_TOKEN" }
+}

@@ -30,6 +30,12 @@ func main() {
 	flag.Parse()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /key", func(w http.ResponseWriter, r *http.Request) {
+		// Lets the admin "test source" action be exercised end to end without a
+		// real relay (FR-1.4).
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"label":"mock-key","usage":1.5,"limit":10,"limit_remaining":8.5,"is_free_tier":true,"rate_limit":{"requests":20,"interval":"1m"}}}`))
+	})
 	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) {
 		// A catalog shaped like OpenRouter's, so the gateway exercises its real
 		// discovery + free-classification path against the mock.

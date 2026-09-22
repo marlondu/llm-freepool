@@ -10,3 +10,7 @@
 # Editor / OS noise
 *.swp
 .DS_Store.venv-smoke/
+
+# Local container/compose artifacts
+/container-state/
+/logs/

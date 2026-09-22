@@ -60,6 +60,7 @@ commands:
   discover     fetch catalogs and refresh the pool
   probe        probe pooled models and update their state
   pool         list the model pool
+  check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|revoke)
   init         write a sample config.json
@@ -91,6 +92,8 @@ func run(args []string) error {
 		return cmdPool(args)
 	case "check-key":
 		return cmdCheckKey(args)
+	case "check-config":
+		return cmdCheckConfig(args)
 	case "keys":
 		return cmdKeys(args)
 	case "init":
@@ -358,6 +361,7 @@ func cmdDiscover(args []string) error {
 	if err != nil {
 		return err
 	}
+	warnIfStateBusy(cfg.StateDir, log, "discover")
 	paths := statePaths(cfg.StateDir)
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
@@ -485,6 +489,7 @@ func cmdProbe(args []string) error {
 	if err != nil {
 		return err
 	}
+	warnIfStateBusy(cfg.StateDir, log, "probe")
 	paths := statePaths(cfg.StateDir)
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
@@ -783,6 +788,18 @@ func cmdServe(args []string) error {
 	if err := keysStore.Load(); err != nil {
 		return fmt.Errorf("load api keys: %w", err)
 	}
+	// Record this process as the state owner, so CLI commands can tell that a
+	// live server holds the pool.
+	if pid, busy := liveOwner(cfg.StateDir); busy {
+		log.Warn("another gateway is already running with this state directory; "+
+			"two live writers share one state file and are unsupported",
+			"owner_pid", pid, "state_dir", cfg.StateDir)
+	}
+	if err := writeLock(cfg.StateDir); err != nil {
+		log.Warn("could not write the state lock file", "state_dir", cfg.StateDir, "err", err)
+	}
+	defer removeLock(cfg.StateDir)
+
 	keyWatch := newKeyReloader(auth.DefaultPath(cfg.StateDir), keysStore)
 	guard := auth.NewGuard(keysStore, cfg.Security.ClientKeysRequired())
 	if !cfg.Security.ClientKeysRequired() {

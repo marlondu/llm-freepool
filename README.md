@@ -28,7 +28,7 @@
 | **Anthropic 兼容** `POST /v1/messages`（含 SSE 事件映射、工具调用） | ✅ |
 | **协议原生直通优先**：源支持该协议就不翻译，否则自动双向翻译 | ✅ |
 | 官方 `anthropic` SDK 兼容性冒烟 | ✅ |
-| 网关自身鉴权（`gw-` key）、Web 控制台 | ⏳ M4 |
+| 网关自身鉴权（`gw-` key）、Web 控制台、容器与 systemd 部署 | ✅ |
 
 ## 快速开始
 
@@ -258,6 +258,62 @@ curl -N http://127.0.0.1:8787/v1/messages \
 
 > 客户端鉴权尚未实现（FR-10 排在 M4）：目前两个入口都不校验客户端 key，请勿把网关
 > 暴露到不受信任的网络。
+
+## 部署
+
+### Docker / Compose
+
+```bash
+docker build -t llm-api-gateway:dev .
+GW_HOST_PORT=8788 GW_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') \
+  docker compose up -d
+```
+
+镜像 37.3MB（alpine + 静态二进制），非 root 运行，`HEALTHCHECK` 打 `/healthz`，
+状态落在卷里（`pool.json` / `budget.json` / `keys.json` / `backups/`，权限 0600）。
+`docker-compose.yml` 默认连本地 mock 中转站，可零配额演练；接真实上游时删掉
+`mockupstream` 服务、把 `container/config.json` 换成你的源即可。
+
+### systemd
+
+```bash
+sudo ./deploy/install.sh          # 建用户、装二进制、生成配置与随机管理令牌、启用服务
+sudo systemctl status llm-api-gateway
+```
+
+安装后：把上游密钥写进 `/etc/llm-api-gateway/env`，按需改
+`/etc/llm-api-gateway/config.json`，再 `systemctl restart llm-api-gateway`。
+单元带沙箱（`ProtectSystem=strict`、`SystemCallFilter=@system-service`、
+`StateDirectory=llm-api-gateway`），`SIGTERM` 时留 30s 落盘。
+
+### 启动前预检
+
+```bash
+make check-config     # 校验配置、状态目录可写、源凭据、策略、探测预算、管理令牌
+```
+
+有 `FAIL` 就非零退出，可直接当启动门禁；只输出**环境变量名**，不打印密钥。
+
+## 验证
+
+```bash
+make test         # 单元测试
+make race         # 单元测试（-race）
+make demo         # 端到端演示（13 步，本地 mock，零上游配额）
+make acceptance   # AT-1~AT-14 验收套件（本地 mock，退出码=失败数）
+make loadtest     # NFR-1 压测：直连基线 vs 经网关，输出 p50/p95/p99/TTFT
+make sdk-smoke    # 官方 openai + anthropic SDK 冒烟（先 make serve）
+```
+
+实测结果（详见 [`docs/M5.md`](docs/M5.md)）：
+
+| 检查 | 结果 |
+|---|---|
+| 验收用例 | AT-1~AT-14 **14/14 通过** |
+| 非流式附加开销 p50 | **+0.5 ms**（目标 < 15 ms） |
+| 流式首字节附加延迟 | **+0.4 ms**（目标 < 50 ms） |
+| 100 并发流 | 4 316 req/s、**0 错误**（目标 ≥ 100 并发） |
+| 容器 | `healthy`，OpenAI/Anthropic 两条协议均 200，状态跨重启保留 |
 
 ## 环境要求
 

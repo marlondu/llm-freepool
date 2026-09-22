@@ -2,9 +2,9 @@
 
 | 项 | 值 |
 |---|---|
-| 版本 | v0.5（草案） |
-| 日期 | 2026-09-21 |
-| 状态 | M0（语言选型）、M1（抓取/探测/池/持久化）、M2（打分路由/熔断/统计）、M3（Anthropic 兼容与协议直通）已完成，进入 M4 |
+| 版本 | v0.6（草案） |
+| 日期 | 2026-09-22 |
+| 状态 | M0–M5 全部完成：语言选型、抓取/探测/池、打分路由/熔断、Anthropic 兼容与协议直通、鉴权/管理面/控制台/指标、打包/预检/压测/验收。剩余项见 §9 M5 与 `docs/M5.md` §7（控制台细节与 P2 协议特性为可选增强） |
 | 目标读者 | 项目作者、实现者、验收者 |
 | 关联文档 | `README.md`（工程结构与命令）、`docs/tech-spike.md`（M0 验证报告） |
 
@@ -536,7 +536,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | **M3 流式 + Anthropic 兼容** ✅ 2026-09-21 | FR-6.2/6.3/6.5/6.6/6.7/6.8（Anthropic 入口、字段与 SSE 双向映射、错误信封）、FR-6.4（协议直通优先） | ✅ 完成：`POST /v1/messages` 与 OpenAI 入口并存；协议直通优先，必要时双向翻译（含工具调用与 SSE 事件）；官方 `anthropic` SDK 四项冒烟通过；演示脚本同时展示两条路径。证据见 `docs/tech-spike.md` §8 |
 | **M4 调度 + 管理 API + Web** ✅ 核心交付 | FR-7、FR-8、FR-9、FR-10、FR-11、内部管理面与控制台、网关自身鉴权、指标与路由追溯、SDK 冒烟（Anthropic 原生直通） | ✅ 完成核心：多源配置持久化、探测预算与逆退、状态机、熔断、请求统计回写、协议直通、管理面基础、控制台登录与静态资产、官方 Anthropic SDK 测试通过。未做完的部分：完整 CSS 细节、所有表格的筛选/分页、完整监控图表面板、任务运行历史完整呈现。
 | 证据参考 | `docs/tech-spike.md` §8（协议直通与映射证据）、`scripts/demo.sh`（第 13/14 步）、`scripts/sdk-smoke-anthropic.py`（Anthropic SDK 冒烟 4/4 PASS）、`internal/auth/keys_test.go`（鉴权 7 用例）、`internal/router/router_test.go`（打分与熔断 12 用例）、`internal/admin/admin_test.go`（管理面基础 3 用例） |
-| **M5 观测 + 打包 + 验收** | FR-11、FR-12、NFR 达标验证、Docker/systemd | 全部 P0 验收用例通过；`/metrics` 可用；压测报告 |
+| **M5 观测 + 打包 + 验收** ✅ 2026-09-22 | FR-11、FR-12、NFR 达标验证、Docker/systemd、配置预检、验收自动化 | ✅ 完成：容器镜像（37.3MB，非 root + 健康检查 + 卷持久化）、compose 编排、systemd 单元与安装脚本、`gateway check-config` 预检、`cmd/loadgen` 压测（非流式附加开销 p50 **+0.5ms**、流式 TTFT 附加 **+0.4ms**、100 并发流 4316 req/s 零错误）、AT-1~AT-14 **14/14 通过**。详见 `docs/M5.md` |
 
 ---
 
@@ -584,7 +584,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | Q1 | 是否允许"免费优先、付费兜底"？（若允许，需要用户自备付费 key 与预算上限） | 影响路由策略与池分类 |
 | Q2 | 是否需要 embeddings / 图像 / 语音端点？ | 影响协议层范围 |
 | Q3 | 是否需要多用户（各自独立的网关 key 与配额）？ | 影响鉴权与限额设计（FR-10） |
-| Q4 | 部署形态：本地单机 / Docker / systemd？需要开机自启吗？ | 影响 M5 打包方式 |
+| Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-api-gateway.service`+`deploy/install.sh`（systemd 支持开机自启） |
 | Q5 | ~~D1 是否接受从 uv 切换到 pixi（方案 A）~~ | ✅ **已解决**：改用 **Go 1.27**（§8.1），Mojo 项目已移除 |
 | Q6 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
 | Q7 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |

@@ -12,7 +12,7 @@
 | 依赖 | **零第三方依赖**（仅标准库）——引入依赖需有明确理由 |
 | 部署形态 | 单进程、单二进制（`bin/gateway`） |
 | 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
-| 状态 | **M3 已完成**（Anthropic 兼容、协议直通与双向翻译），下一个里程碑 M4（鉴权 / 管理 API / Web 控制台） |
+| 状态 | **M0–M5 全部完成**（见 `docs/M5.md`）；剩余为可选增强：控制台细节、P2 协议特性 |
 
 ## 环境
 
@@ -45,6 +45,9 @@ internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
 docs/tech-spike.md    M0 技术验证报告与关键发现
+docs/M5.md            打包、预检、压测与验收报告
+docs/REAL_ENV.md      接入真实客户端（Claude Code / Cline / SDK）指南
+deploy/               systemd 单元与安装脚本
 config.example.json   参考配置（`gateway init` 会生成同样内容）
 scripts/demo.sh       M1 端到端演示（本地 mock，零上游消耗）
 ```
@@ -59,6 +62,10 @@ make race       # go test -race ./...
 make vet        # go vet ./...
 make fmt        # gofmt -l -w .
 make demo       # 端到端演示（本地 mock，零上游消耗）
+make acceptance # AT-1~AT-14 验收套件（本地 mock，退出码=失败数）
+make loadtest   # NFR-1 压测（网关附加开销 + 并发流），本地 mock
+make check-config # 启动前配置/环境预检（错误则非零退出）
+make docker     # 构建镜像并起 compose 编排
 make init       # 生成 config.json
 make discover   # 真实目录抓取（公开端点，不耗推理额度）
 make probe      # 探测（受每日预算限制，消耗少量额度）
@@ -93,7 +100,10 @@ make serve      # 起服务
 8. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
    （`upstream.Mask` 用于展示）；状态文件权限 0600。
 9. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-10. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`。
+10. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+    改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
+11. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+    在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）
 

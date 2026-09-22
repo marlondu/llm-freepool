@@ -1,0 +1,22 @@
+# Keep the build context small: only what the image needs.
+.git
+.gitignore
+.gitattributes
+bin/
+tmp/
+state/
+logs/
+docs/
+scripts/
+.venv-smoke/
+*.md
+!README.md
+AGENTS.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+config.json
+config.example.json
+Makefile
+skills/
+.pi/
