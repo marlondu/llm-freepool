@@ -1,9 +1,14 @@
 # Build artifacts
 /bin/
 /tmp/
+# `go build ./cmd/gateway` without -o drops the binary in the repo root
+/gateway
+/mockupstream
+/loadgen
 
 # Local state and secrets
 /state/
+/config.json
 *.local.json
 .env
 
