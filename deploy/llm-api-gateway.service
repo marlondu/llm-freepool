@@ -4,6 +4,12 @@ Documentation=file:///opt/llm-api-gateway/README.md
 After=network-online.target
 Wants=network-online.target
 
+# A configuration or credential problem does not fix itself, so bound the
+# retries: after 5 failures in a minute the unit stops and shows up as failed
+# instead of looping forever and hiding the real error in a wall of restarts.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
 [Service]
 Type=simple
 User=llm-gateway

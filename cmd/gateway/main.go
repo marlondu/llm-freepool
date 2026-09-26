@@ -74,6 +74,43 @@ commands:
 
 run "gateway <command> -h" for the flags of a command.`
 
+// keysLoadError explains a fatal client-key load failure.
+//
+// Unlike the pool state, an unreadable keys file is deliberately fatal here, and
+// the asymmetry is worth stating: the pool can be rebuilt by discovery and
+// probing, whereas the key file is the credential store. Falling back to a
+// backup would silently run with a rolled-back key set, so a key revoked after
+// that backup was taken could authenticate again. Refusing to start is the safe
+// choice.
+//
+// The trade-off is availability: a permissions problem (for example a CLI run as
+// root leaving a root-owned keys.json) crash-loops the unit until an operator
+// fixes it. So the message must say what happened and what to do, rather than
+// the bare "recovered from ..." that store.Load produces — which reads like
+// success right before the process exits non-zero.
+func keysLoadError(err error, stateDir string) error {
+	// Name the owner the file should have — the state directory's — because
+	// that is the account the service runs as, not whoever ran the command that
+	// broke it.
+	owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if info, statErr := os.Stat(stateDir); statErr == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			owner = fmt.Sprintf("%d:%d", st.Uid, st.Gid)
+		}
+	}
+	return fmt.Errorf("load api keys: %w\n"+
+		"  refusing to start: the key file is unreadable and starting anyway would run with a "+
+		"rolled-back key set, so a revoked key could authenticate again\n"+
+		"  fix the file (owner must be the service user, mode 0600) or delete it to start with no client keys:\n"+
+		"    chown %s %s/keys.json\n"+
+		"  then: systemctl restart %s",
+		err, owner, stateDir, serviceUnitName)
+}
+
+// serviceUnitName is the systemd unit the install script manages. It appears in
+// operator-facing error text; the process does not talk to systemd itself.
+const serviceUnitName = "llm-api-gateway"
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -896,7 +933,7 @@ func cmdServe(args []string) error {
 	// --- M4: client keys, observability and the management surface ---
 	keysStore := auth.NewStore(auth.DefaultPath(cfg.StateDir))
 	if err := keysStore.Load(); err != nil {
-		return fmt.Errorf("load api keys: %w", err)
+		return keysLoadError(err, cfg.StateDir)
 	}
 	// Record this process as the state owner, so CLI commands can tell that a
 	// live server holds the pool.
