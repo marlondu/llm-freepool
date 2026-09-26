@@ -302,6 +302,55 @@ func persistKeys(store *auth.Store) {
 	}
 }
 
+// redactLabel strips anything credential-shaped out of a relay's self-reported
+// label.
+//
+// Why: the label is untrusted input from a third party, and it reaches both the
+// CLI output and the admin API response body. OpenRouter happens to return its
+// /key "label" already truncated (key[:12] + "..." + key[-3:]), but a relay is
+// free to echo the key verbatim, and FR-10.2 requires that a secret never
+// appears in a response. So anything that looks like a key is masked here
+// rather than relying on the relay's discretion.
+//
+// A readable human label ("prod laptop", "ci-runner") is left alone: the point
+// is to make the report useful, not to redact everything.
+func redactLabel(label string) string {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" {
+		return ""
+	}
+	// A label with spaces is a human name, not a token.
+	if strings.ContainsAny(trimmed, " \t") {
+		return trimmed
+	}
+	// Already elided by the relay: nothing left to hide.
+	if strings.Contains(trimmed, "...") || strings.Contains(trimmed, "…") {
+		return trimmed
+	}
+	if looksLikeCredential(trimmed) {
+		return upstream.Mask(trimmed)
+	}
+	return trimmed
+}
+
+// credentialPrefixes are the token formats seen across relay providers.
+var credentialPrefixes = []string{
+	"sk-", "sk-or-", "sk-or1", "ms-", "gw-", "gsk_", "xai-", "AIza", "hf_", "csk-",
+}
+
+// looksLikeCredential reports whether a whitespace-free token is probably a
+// secret. Known provider prefixes are decisive; otherwise a long unbroken token
+// with no separators is treated as a secret, because no human label looks like
+// that and being wrong in this direction only costs readability.
+func looksLikeCredential(s string) bool {
+	for _, p := range credentialPrefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return len(s) >= 24 && !strings.ContainsAny(s, "-_./:")
+}
+
 // --- discovery ---
 
 // catalogOptions builds adapter options for a source.
@@ -334,6 +383,7 @@ func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceChec
 	var res sourceCheckResult
 	if ki, ok := provider.(catalog.KeyInspector); ok {
 		if info, err := ki.GetKey(ctx); err == nil {
+			info.Label = redactLabel(info.Label)
 			res.key = info
 			res.hasKey = true
 			return res, nil
