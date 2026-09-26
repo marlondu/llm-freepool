@@ -18,14 +18,23 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-echo "==> building"
-(cd "$SRC" && make build >/dev/null)
+if [[ -x "$SRC/bin/gateway" && -x "$SRC/bin/mockupstream" ]]; then
+  # Cross-compile path: the target host needs no Go toolchain, only the
+  # binaries. They must have been built for this host's GOOS/GOARCH.
+  echo "==> using prebuilt binaries from $SRC/bin"
+else
+  echo "==> building"
+  (cd "$SRC" && make build >/dev/null)
+fi
 
 echo "==> installing into $PREFIX"
 install -d -m 0755 "$PREFIX/bin"
 install -m 0755 "$SRC/bin/gateway" "$PREFIX/bin/gateway"
 install -m 0755 "$SRC/bin/mockupstream" "$PREFIX/bin/mockupstream"
 install -m 0644 "$SRC/README.md" "$PREFIX/README.md"
+# Record what is actually deployed, so "which build is this?" is answerable
+# with `cat /opt/llm-api-gateway/VERSION` even after the source tree is gone.
+"$PREFIX/bin/gateway" version | tee "$PREFIX/VERSION"
 
 echo "==> creating the service user"
 if ! id llm-gateway >/dev/null 2>&1; then
@@ -43,7 +52,8 @@ fi
 
 if [[ ! -f "$CONF_DIR/env" ]]; then
   cat > "$CONF_DIR/env" <<EOF
-# Secrets for llm-api-gateway. Keep this file 0600 (it is installed that way).
+# Secrets for llm-api-gateway. Mode 0640 root:llm-gateway: readable by the
+# service account, writable only by root. Never commit this file.
 OPENROUTER_API_KEY=
 # Generated for you; rotate it by editing this file and restarting the service.
 GW_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')

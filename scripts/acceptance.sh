@@ -20,8 +20,10 @@ ADMIN=acceptance-admin
 export PATH="$PATH:/usr/local/go/bin"
 
 rm -rf "$WORK"; mkdir -p "$WORK" "$BIN"
-go build -o "$BIN/gateway" ./cmd/gateway || exit 1
-go build -o "$BIN/mockupstream" ./cmd/mockupstream || exit 1
+# One build path for every artifact: the scripts used to rebuild with default
+# CGO_ENABLED, silently replacing the static binaries that make build produces
+# (and therefore changing what a later `make install` would ship).
+make build >/dev/null || exit 1
 
 PASS=0; FAIL=0; SKIP=0
 declare -a FAILED

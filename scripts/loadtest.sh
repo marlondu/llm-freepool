@@ -17,9 +17,8 @@ BIN="$ROOT/bin"
 export PATH="$PATH:/usr/local/go/bin"
 
 mkdir -p "$WORK" bin
-go build -o bin/gateway ./cmd/gateway || exit 1
-go build -o bin/mockupstream ./cmd/mockupstream || exit 1
-go build -o bin/loadgen ./cmd/loadgen || exit 1
+# One build path for every artifact (see scripts/acceptance.sh).
+make build loadgen >/dev/null || exit 1
 
 cleanup() {
   [[ -n "${GW_PID:-}" ]] && kill "$GW_PID" 2>/dev/null

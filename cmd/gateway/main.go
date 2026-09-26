@@ -49,7 +49,13 @@ import (
 	"llm-api-gateway/internal/web"
 )
 
-var version = "0.4.0-m4"
+// version is the release name. Link-time override:
+//
+//	go build -ldflags "-X main.version=$(git describe --tags --always --dirty)"
+//
+// The default is a placeholder so an unstamped build is visibly unstamped
+// rather than silently claiming a release.
+var version = "0.5.0-dev"
 
 const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
 
@@ -64,6 +70,7 @@ commands:
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|revoke)
   init         write a sample config.json
+  version      print the build identity (release, commit, go version)
 
 run "gateway <command> -h" for the flags of a command.`
 
@@ -102,7 +109,7 @@ func run(args []string) error {
 		fmt.Println(usage)
 		return nil
 	case "version":
-		fmt.Println(version)
+		fmt.Println(buildVersion())
 		return nil
 	default:
 		fmt.Println(usage)

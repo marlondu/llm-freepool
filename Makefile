@@ -5,7 +5,15 @@ ENTRY   := ./cmd/gateway
 MOCK    := ./cmd/mockupstream
 CONFIG  ?= config.json
 
-.PHONY: help build test race vet fmt tidy demo acceptance loadtest docker \
+# Stamp the release name into the binary so a deployed copy can be identified
+# from the binary alone ("gateway version"), with no git checkout next to it.
+# Git also embeds the revision itself, so this only supplies the name.
+# Cross-compiles cleanly: VERSION/GOOS/GOARCH are all overridable.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
+LDFLAGS := -X main.version=$(VERSION)
+
+
+.PHONY: help build loadgen test race vet fmt tidy demo acceptance loadtest docker \
         init check-config discover probe pool check-key keys serve mock run sdk-smoke clean
 
 help: ## Show this help
@@ -14,8 +22,12 @@ help: ## Show this help
 
 build: ## Build the gateway and the mock relay into bin/
 	@mkdir -p $(BIN)
-	$(GO) build -o $(BIN)/gateway $(ENTRY)
-	$(GO) build -o $(BIN)/mockupstream $(MOCK)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/gateway $(ENTRY)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
+
+loadgen: ## Build the load generator used by scripts/loadtest.sh
+	@mkdir -p $(BIN)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/loadgen ./cmd/loadgen
 
 test: ## Run unit tests
 	$(GO) test $(PKG)

@@ -33,8 +33,8 @@ trap cleanup EXIT
 step() { printf '\n=== %s ===\n' "$1"; }
 
 step "build"
-go build -o "$BIN/mockupstream" ./cmd/mockupstream || exit 1
-go build -o "$BIN/gateway" ./cmd/gateway || exit 1
+# One build path for every artifact (see scripts/acceptance.sh).
+make build >/dev/null || exit 1
 
 step "config (probe budget deliberately small to show the guard)"
 cat > "$CFG" <<EOF
