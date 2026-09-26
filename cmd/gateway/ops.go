@@ -184,6 +184,19 @@ type keyReloader struct {
 	store *auth.Store
 	mtime time.Time
 	size  int64
+	// mode is tracked alongside mtime and size because losing read access does
+	// not change the modification time. Without it, a file made unreadable
+	// (wrong ownership after a root-run CLI) would go unnoticed until the next
+	// write, and every key created in the meantime would silently fail.
+	//
+	// A pure chown that leaves content, mode and mtime untouched is still not
+	// detectable through the portable os.FileInfo; the cost is only that new
+	// keys wait for the next write, while already-loaded keys keep working.
+	mode os.FileMode
+	// lastErr de-duplicates warnings. The check runs every second, so an
+	// unresolved problem (typically wrong file ownership) would otherwise
+	// produce tens of thousands of identical lines and bury real events.
+	lastErr string
 }
 
 // keyReloadInterval is how often the keys file is re-checked. It is much
@@ -205,17 +218,31 @@ func (r *keyReloader) reloadIfChanged(log logger) {
 	if err != nil {
 		return
 	}
-	if info.ModTime().Equal(r.mtime) && info.Size() == r.size {
+	if info.ModTime().Equal(r.mtime) && info.Size() == r.size &&
+		info.Mode().Perm() == r.mode.Perm() && r.lastErr == "" {
 		return
 	}
 
 	fresh := auth.NewStore(r.path)
 	if err := fresh.Load(); err != nil {
-		log.Warn("could not reload the api keys file", "path", r.path, "err", err)
+		// Keep the keys already loaded: a half-written or unreadable file must
+		// not lock every client out. Retry on the next tick, but say it once.
+		// The usual cause is ownership: a CLI run as root used to leave a
+		// root-owned keys.json that the service account cannot read.
+		if msg := err.Error(); msg != r.lastErr {
+			r.lastErr = msg
+			log.Warn("could not reload the api keys file; keeping the keys already loaded",
+				"path", r.path, "err", err,
+				"hint", "check the file is owned by the service user (a CLI run as root can change ownership)")
+		}
 		return
 	}
+	if r.lastErr != "" {
+		log.Info("api keys file became readable again", "path", r.path, "keys", fresh.Len())
+		r.lastErr = ""
+	}
 	r.store.ReplaceFrom(fresh)
-	r.mtime, r.size = info.ModTime(), info.Size()
+	r.mtime, r.size, r.mode = info.ModTime(), info.Size(), info.Mode()
 	log.Info("api keys reloaded from disk", "path", r.path, "keys", fresh.Len())
 }
 

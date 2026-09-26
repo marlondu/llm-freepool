@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +121,97 @@ func TestKeyReloaderNilPathIsSafe(t *testing.T) {
 	watch.reloadIfChanged(testLogger())
 	if err := context.Background().Err(); err != nil {
 		t.Fatalf("ctx: %v", err)
+	}
+}
+
+// captureLogger returns a logger writing into buf, so a test can assert on what
+// the server would have written to the journal.
+func captureLogger() (*bytes.Buffer, logger) {
+	buf := &bytes.Buffer{}
+	return buf, slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// TestKeyReloaderWarnsOncePerDistinctError covers the log-spam half of the
+// ownership failure: the reload check runs every second, so an unreadable keys
+// file (the symptom of a root-run CLI taking ownership) used to emit an
+// identical warning tens of thousands of times a day, burying real events.
+// The failure must still be reported — once.
+func TestKeyReloaderWarnsOncePerDistinctError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+	writeKeys(t, path, `{"keys":[]}`)
+
+	store := auth.NewStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	watch := newKeyReloader(path, store)
+
+	// Make the file unreadable even for its owner (root bypasses this, which is
+	// why the test is meaningful for an ordinary user too).
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	buf, log := captureLogger()
+	for i := 0; i < 5; i++ {
+		watch.reloadIfChanged(log)
+	}
+	if n := strings.Count(buf.String(), "could not reload"); n != 1 {
+		t.Fatalf("warned %d times over 5 ticks, want 1:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "owned by the service user") {
+		t.Fatalf("warning lacks the actionable hint:\n%s", buf.String())
+	}
+
+	// Once the file is readable again the reloader must recover and say so.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod back: %v", err)
+	}
+	buf.Reset()
+	watch.reloadIfChanged(log)
+	if !strings.Contains(buf.String(), "became readable again") {
+		t.Fatalf("no recovery message:\n%s", buf.String())
+	}
+
+	// A later, different failure must warn again rather than stay silent
+	// forever: de-duplication must not become suppression.
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	buf.Reset()
+	watch.reloadIfChanged(log)
+	if n := strings.Count(buf.String(), "could not reload"); n != 1 {
+		t.Fatalf("after recovery a new failure warned %d times, want 1:\n%s", n, buf.String())
+	}
+}
+
+// TestKeyReloaderKeepsWorkingAfterOwnershipFailure is the security-relevant
+// half: while the live file is unreadable the service must keep serving the keys
+// it already had. Losing them would lock out every client, and resurrecting a
+// revoked key from a backup is worse.
+func TestKeyReloaderKeepsWorkingAfterOwnershipFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+	body, secret := mintKey(t, dir, "keeper")
+
+	writeKeys(t, path, body)
+	store := auth.NewStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	watch := newKeyReloader(path, store)
+
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	_, log := captureLogger()
+	watch.reloadIfChanged(log)
+
+	if _, err := store.Authenticate(secret); err != nil {
+		t.Fatalf("an unreadable keys file revoked the keys already loaded: %v", err)
 	}
 }

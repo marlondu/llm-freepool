@@ -26,10 +26,48 @@ var (
 // DefaultBackups is how many timestamped backups to keep per file.
 const DefaultBackups = 7
 
+// backupsDirName is the directory rotated copies are written to.
+const backupsDirName = "backups"
+
+// stateRoot returns the directory whose ownership a state artifact must adopt:
+// the state directory itself, or its parent when the artifact is a rotated copy
+// living in backups/.
+func stateRoot(path string) string {
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == backupsDirName {
+		return filepath.Dir(dir)
+	}
+	return dir
+}
+
+// adoptOwner makes an already-written file or directory owned by the owner of
+// the state root, so that the outcome depends on where the artifact lives
+// rather than on which uid ran the command.
+//
+// Permission errors are deliberately ignored. The case that matters is root (or
+// the owner) writing into another account's state directory, and that is exactly
+// the case where chown succeeds. A non-root stranger simply keeps its own
+// ownership, which is the best outcome available to it.
+func adoptOwner(path, statePath string) {
+	info, err := os.Stat(stateRoot(statePath))
+	if err != nil {
+		return
+	}
+	uid, gid, ok := dirOwner(info)
+	if !ok {
+		return
+	}
+	_ = os.Chown(path, uid, gid)
+}
+
 // Save writes v to path atomically, keeping up to backups previous versions.
 //
 // The sequence is: marshal -> write temp -> fsync -> rotate -> rename -> fsync
 // dir. Nothing touches path until the new content is safely on disk.
+//
+// The new file (and its rotated copies) adopt the ownership of the state
+// directory, so a CLI run as root cannot take the state away from the service
+// account that needs to read it.
 func Save[T any](path string, v T, backups int) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -56,6 +94,21 @@ func Save[T any](path string, v T, backups int) error {
 		tmp.Close()
 		return fmt.Errorf("store: chmod temp: %w", err)
 	}
+	// Hand the file to the state directory's owner.
+	//
+	// Why: the gateway's state directory belongs to the service account
+	// (llm-gateway), but operators also run the CLI as root — for example
+	// `sudo gateway keys -action create`. Without this, the CLI's atomic write
+	// produces a root-owned keys.json, the running service can no longer read
+	// it, and every client key silently stops working while the service falls
+	// back to a stale backup. That was observed on a real deployment: revoked
+	// keys could be resurrected from the backup. Inheriting the directory's
+	// ownership makes the outcome depend on where the file lives rather than on
+	// who happened to run the command.
+	//
+	// A failure here is not fatal: a non-root writer that is not the directory's
+	// owner simply keeps its own ownership, which is the best available outcome.
+	adoptOwner(tmpName, path)
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("store: write temp: %w", err)
@@ -131,16 +184,22 @@ func rotate(path string, keep int) error {
 		return fmt.Errorf("store: read for backup: %w", err)
 	}
 
-	dir := filepath.Join(filepath.Dir(path), "backups")
+	dir := filepath.Join(filepath.Dir(path), backupsDirName)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("store: create backup dir: %w", err)
 	}
+	// A root-run CLI must not leave a 0700 root-owned backups/ behind: the
+	// service could then neither list it nor write its own rotation, which
+	// would silently stop all state persistence. Adopt the state owner.
+	adoptOwner(dir, path)
 
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	name := fmt.Sprintf("%s-%s.json", base, time.Now().UTC().Format("20060102T150405.000000000Z"))
-	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+	backupPath := filepath.Join(dir, name)
+	if err := os.WriteFile(backupPath, data, 0o600); err != nil {
 		return fmt.Errorf("store: write backup: %w", err)
 	}
+	adoptOwner(backupPath, path)
 
 	backups, err := filepath.Glob(filepath.Join(dir, base+"-*.json"))
 	if err != nil {

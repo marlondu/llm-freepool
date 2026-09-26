@@ -86,23 +86,37 @@ for path in /healthz /readyz; do
   if [[ "$code" == 200 ]]; then pass "$path" "HTTP $code"; else bad "$path" "HTTP $code"; fi
 done
 # /metrics must be public (no client key) and must not contain secrets.
+# The pattern must match credential *shapes*, not words: an earlier version of
+# this check flagged the legitimate metric `gateway_api_keys` (a count of client
+# keys) and reported a false alarm.
 if curl -sS -m 10 -o /tmp/gw-metrics.$$ "$BASE/metrics" 2>/dev/null; then
   pass "metrics" "public, $(grep -c '^[a-z]' /tmp/gw-metrics.$$) series"
-  if grep -qiE 'sk-or-v1|api_key|authorization' /tmp/gw-metrics.$$; then
+  if grep -qE 'sk-or-v1|sk-or1|sk-ant-|Bearer [A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{20,}' /tmp/gw-metrics.$$; then
     bad "metrics" "a credential-looking value appears in /metrics"
+    grep -nE 'sk-or-v1|sk-or1|sk-ant-|Bearer [A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{20,}' /tmp/gw-metrics.$$ | head -3 | sed 's/^/     /'
   fi
 else
   bad "metrics" "not reachable"
 fi
 rm -f /tmp/gw-metrics.$$
 
-# /admin/ must refuse anonymous access: the console is gated by GW_ADMIN_TOKEN.
-admin_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE/admin/" 2>/dev/null || echo 000)
-if [[ "$admin_code" == 401 || "$admin_code" == 403 ]]; then
-  pass "admin gated" "anonymous /admin/ -> HTTP $admin_code"
+# The console shell is static and intentionally public (it carries no data);
+# what must be gated is the admin API behind it. Assert the API, and report the
+# shell's status as information rather than a failure.
+shell_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE/admin/" 2>/dev/null || echo 000)
+if [[ "$shell_code" == 200 ]]; then
+  note "console shell" "/admin/ -> HTTP $shell_code (static page, no data)"
 else
-  bad "admin gated" "anonymous /admin/ -> HTTP $admin_code (expected 401/403)"
+  note "console shell" "/admin/ -> HTTP $shell_code"
 fi
+for p in /admin/api/status /admin/api/models /admin/api/keys /admin/api/sources; do
+  code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE$p" 2>/dev/null || echo 000)
+  if [[ "$code" == 401 || "$code" == 403 ]]; then
+    pass "gated $p" "HTTP $code"
+  else
+    bad "gated $p" "HTTP $code (expected 401/403)"
+  fi
+done
 
 # Client keys must be required on the API surface.
 api_code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' \
