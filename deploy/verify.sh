@@ -81,6 +81,25 @@ fi
 
 echo
 echo "== http surface =="
+# Wait for readiness before probing. `systemctl is-active` is not enough: with
+# Type=simple systemd reports "active" as soon as the process is exec'd, while
+# the gateway only binds the port after discovery has run (a few seconds). A
+# verification that starts too early sees connection refused and reports a
+# failure that does not exist.
+ready=0
+for _ in $(seq 1 30); do
+  if [[ "$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$BASE/readyz" 2>/dev/null || echo 000)" == 200 ]]; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [[ $ready -eq 1 ]]; then
+  pass "ready" "serving within the wait window"
+else
+  bad "ready" "never became ready; see the journal (systemctl status / journalctl -u ${UNIT})"
+fi
+
 for path in /healthz /readyz; do
   code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE$path" 2>/dev/null || echo 000)
   if [[ "$code" == 200 ]]; then pass "$path" "HTTP $code"; else bad "$path" "HTTP $code"; fi
