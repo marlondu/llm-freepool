@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Install the gateway as a systemd service.
 #
 #   sudo ./deploy/install.sh

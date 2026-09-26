@@ -13,7 +13,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.
 LDFLAGS := -X main.version=$(VERSION)
 
 
-.PHONY: help build loadgen test race vet fmt tidy demo acceptance loadtest docker \
+.PHONY: help build loadgen check-scripts test race vet fmt tidy demo acceptance loadtest docker \
         init check-config discover probe pool check-key keys serve mock run sdk-smoke clean
 
 help: ## Show this help
@@ -25,11 +25,23 @@ build: ## Build the gateway and the mock relay into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/gateway $(ENTRY)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
 
+check-scripts: ## Verify every shell script has a shebang and parses under bash
+	@fail=0; for f in deploy/*.sh scripts/*.sh; do \
+		if ! head -1 "$$f" | grep -q '^#!'; then \
+			echo "missing shebang: $$f (it would run under sh, where bashisms fail)"; fail=1; \
+		elif head -1 "$$f" | grep -qv 'bash'; then \
+			echo "shebang is not bash: $$f"; fail=1; \
+		fi; \
+		bash -n "$$f" || fail=1; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "check-scripts: FAILED"; exit 1; fi; \
+	echo "check-scripts: OK"
+
 loadgen: ## Build the load generator used by scripts/loadtest.sh
 	@mkdir -p $(BIN)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/loadgen ./cmd/loadgen
 
-test: ## Run unit tests
+test: check-scripts ## Run unit tests
 	$(GO) test $(PKG)
 
 race: ## Run tests with the race detector
