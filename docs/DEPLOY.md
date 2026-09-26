@@ -1,0 +1,241 @@
+# 部署方案（远程服务器）
+
+本文记录 llm-api-gateway 在远程服务器上的部署形态、安装/升级流程、日常运维、
+故障排查与加固建议。所有"实测"数据来自 2026-09-26 对 `admin@112.126.66.21`
+的真实部署与验证。
+
+---
+
+## 1. 目标机现状（实测）
+
+| 项 | 值 |
+|---|---|
+| 系统 | Ubuntu 24.04.2 LTS (Noble)，kernel 6.8.0-63 |
+| 架构 / CPU | x86_64 / 2 vCPU |
+| 内存 / 磁盘 | 894 MB（可用 531 MB）/ 30 GB（已用 2.9 GB） |
+| 工具链 | **无 Go、无 Docker**（因此走交叉编译 + 静态二进制） |
+| init | systemd（running），`sudo` 免密 |
+| 原有服务 | 无（部署前仅 22 端口在听，无同名 unit） |
+| 防火墙 | ufw inactive，iptables INPUT ACCEPT |
+
+因为目标机没有 Go 也没有 Docker，**不能**用 `make build` 在远端编译，也不能用
+compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自带的 `deploy/install.sh`
+装成 systemd 服务（该脚本已支持"bin/ 下已有产物就跳过构建"）。
+
+---
+
+## 2. 部署后的形态
+
+```
+/opt/llm-api-gateway/            # 程序（root 可读，0755）
+    bin/gateway                  #   静态二进制，CGO_ENABLED=0
+    bin/mockupstream             #   本地 mock 中转站（演练用）
+    VERSION                      #   部署的构建身份：dcfe7a9 (dcfe7a9e5bc1) go1.27.1
+    README.md
+/etc/llm-api-gateway/            # 配置（root:llm-gateway 0750）
+    config.json                  #   0640 root:llm-gateway
+    env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
+/var/lib/llm-api-gateway/        # 状态（llm-gateway:llm-gateway 0700）
+    pool.json  keys.json  budget.json  gateway.lock  backups/
+/etc/systemd/system/llm-api-gateway.service
+用户 llm-gateway                 # --system --shell /usr/sbin/nologin
+```
+
+- 监听：**仅 127.0.0.1:8787**（systemd 单元里写死），外部访问走 SSH 隧道（见 §5）
+- 资源：RSS 约 **14 MB**（冷启动 6.7 MB），状态目录 428 KB
+- 开机自启：`systemctl enable` 已生效
+- 崩溃保护：`Restart=on-failure` + `StartLimitIntervalSec=60 / Burst=5`
+
+---
+
+## 3. 安装与升级
+
+### 3.1 首次安装 / 升级（幂等）
+
+本地：
+
+```bash
+make check-scripts && make test          # 门禁：脚本卫生 + 单元测试
+make build                               # 产出静态二进制，stamp 版本号
+mkdir -p tmp/bundle/bin tmp/bundle/deploy
+cp bin/gateway bin/mockupstream tmp/bundle/bin/
+cp deploy/{install.sh,verify.sh,llm-api-gateway.service} tmp/bundle/deploy/
+cp config.example.json README.md tmp/bundle/
+(cd tmp/bundle && tar czf ../bundle.tar.gz .)
+scp tmp/bundle.tar.gz admin@<host>:/tmp/
+```
+
+远端：
+
+```bash
+STAGE=~/deploy/llm-gateway; rm -rf $STAGE; mkdir -p $STAGE
+tar xzf /tmp/bundle.tar.gz -C $STAGE
+cd $STAGE && sudo ./deploy/install.sh
+sudo systemctl restart llm-api-gateway
+```
+
+`install.sh` 的行为：已有 `bin/` 产物则跳过构建 → 安装二进制并把
+`gateway version` 落盘为 `VERSION` → 幂等地创建用户/配置/env/单元 →
+`daemon-reload` + `enable --now`。
+**它不会覆盖已存在的 `config.json` 与 `env`**，所以升级不会丢密钥与配置。
+
+### 3.2 填密钥（只经 stdin，不进 argv/历史/日志）
+
+```bash
+printf 'OPENROUTER_API_KEY=%s\n' "$KEY" | ssh admin@<host> 'sudo bash ~/deploy/setkey.sh'
+```
+
+`setkey.sh` 逐字替换 `env` 里的 `OPENROUTER_API_KEY` 一行，保留
+`GW_ADMIN_TOKEN` 与注释，并拒绝写入空值。密钥不出现在命令行参数里（否则会在
+目标机 `ps` 中可见一段时间），也不需要人工登录编辑。
+
+> 教训（本次实测踩到）：`printf ... | ssh 'sudo sh -s' <<'HEREDOC'` 这种写法里
+> **heredoc 会覆盖管道**，ssh 的 stdin 只有一个来源，密钥根本没送到。
+> 辅助脚本要先 `scp` 上去，再单独用管道喂 stdin。
+
+---
+
+## 4. 验证
+
+一条命令覆盖全部关键面：
+
+```bash
+sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
+```
+
+它检查：构建身份 → systemd active+enabled → `check-config` →
+`check-key`（不耗推理额度）→ `/healthz` `/readyz` → `/metrics` 公开且**不含凭据**
+→ `/admin/api/*` 匿名 401 → API 匿名 401 → 状态文件存在且 0700/0600 →
+监听套接字。
+
+> `verify.sh` 之所以自己 `.` 一次 `env`：systemd 单元会读 `env`，但手动跑 CLI
+> 不会。不加载就会看到"no credential is set"这种**假告警**，把排查引向不存在
+> 的问题。
+
+### 4.1 本次真实部署的验证结果
+
+| 项 | 结果 |
+|---|---|
+| 构建身份 | `dcfe7a9 (dcfe7a9e5bc1) go1.27.1`，静态链接 `CGO_ENABLED=0` |
+| systemd | active + enabled，`NRestarts=0` |
+| check-config | 0 error / 0 warning |
+| check-key | `label=sk-or-v1-32d...a4d free_tier=false remaining=3.0000 limit=3.0000` |
+| 发现 | OpenRouter 458 条目录 → 21 条免费（18 available / 1 candidate / 2 quarantined） |
+| OpenAI 入口 | `POST /v1/chat/completions` → **200**，`X-Gateway-Source: openrouter`，`X-Gateway-Model: stealth/space-bunny-alpha`，`cost: 0`，TTFT 1.8–3.5 s |
+| Anthropic 入口 | `POST /v1/messages`（`x-api-key`）→ **200**，`type: message`，`stop_reason: end_turn`，`cost: 0` |
+| SSH 隧道 | 本地 18787 → 远端 8787 全部端点可用，隧道内真实推理 200 |
+| 持久化 | 重启后 `pool restored entries=21`；`space-bunny-alpha CALLS=3 OK%=100 p50=1903ms` 保留 |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 39 条序列无凭据；状态文件 0600/0700 属主 `llm-gateway` |
+
+`/admin/` 匿名返回 200 是**设计如此**：那只是控制台的静态外壳（8.5 KB HTML，
+不含任何数据），数据全部来自需要令牌的 `/admin/api/*`。
+
+---
+
+## 5. 访问方式
+
+默认只听 127.0.0.1。三种可用路径，按推荐顺序：
+
+1. **SSH 隧道**（最省事、最安全，无需新增开放端口）
+
+   ```bash
+   ssh -N -L 8787:127.0.0.1:8787 admin@<host>
+   # 之后客户端 base_url = http://127.0.0.1:8787
+   ```
+
+2. **反向代理 + TLS**（要给多台机器/公网用时）
+
+   用 nginx/Caddy 终止 TLS 并反代到 `127.0.0.1:8787`。注意网关自身不做 TLS，
+   也不转发客户端凭证（`internal/upstream` 负责换成上游密钥），所以代理层只需
+   透传 `Authorization` / `x-api-key` 即可。此时才需要 `ufw` 放行 443。
+
+3. 改单元里的 `-bind` 直接对外监听 —— **不推荐**：等于把一个能花你上游额度的
+   端点直接暴露，且当前机器 ufw 是 inactive、iptables 全 ACCEPT。
+
+---
+
+## 6. 日常运维
+
+```bash
+# 状态与健康
+sudo systemctl status llm-api-gateway
+sudo journalctl -u llm-api-gateway -f
+curl -sS http://127.0.0.1:8787/healthz
+
+# 池 / 探测 / 上游配额（后两者不耗推理额度）
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway pool -config /etc/llm-api-gateway/config.json -state-dir /var/lib/llm-api-gateway
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway check-key -config /etc/llm-api-gateway/config.json
+
+# 客户端密钥（服务运行中执行也安全：1 秒内生效，状态文件属主不变）
+sudo /opt/llm-api-gateway/bin/gateway keys -config /etc/llm-api-gateway/config.json \
+  -state-dir /var/lib/llm-api-gateway -action create -label laptop -allow '*'
+
+# 配置变更走管理 API/控制台（立即生效）；改文件后需 restart
+sudo nano /etc/llm-api-gateway/config.json && sudo systemctl restart llm-api-gateway
+```
+
+注意两个"内存 vs 磁盘"的差异，都是设计而非故障：
+
+- 内存态比磁盘态**领先最多 30 秒**（状态落盘周期）。`/admin/api/status` 报
+  `pool.available=19` 而 `pool` CLI 报 `available=18 candidate=1` 时，等一个周期
+  两者会一致。
+- `/admin/api/requests`（路由轨迹）是**内存环形缓冲**，重启即清空；池内
+  `CALLS/OK%/p50` 统计则**持久化**在 `pool.json`。
+
+---
+
+## 7. 故障排查（本次实测踩到的真实故障）
+
+| 症状（日志原文） | 根因 | 处置 |
+|---|---|---|
+| `could not reload the api keys file ... permission denied; recovered from keys-*.json`，随后**每秒重复**；新密钥 401 | 曾用 `sudo gateway keys -action create`，原子写把 `keys.json` 变成 root 拥有，服务读不到 | **已修复**（`447f468`）：状态文件继承状态目录所有者；告警按错误内容去重；权限变化纳入变更检测。仍出现时按提示 `chown llm-gateway:llm-gateway /var/lib/llm-api-gateway/keys.json` |
+| `error: load api keys: ...recovered from ...` + `restart counter is at 7` | 启动时密钥文件不可读且只能回退备份。这是**刻意**的致命错误：宁可拒绝启动，也不带着回滚的密钥集运行（否则备份之后撤销的密钥会复活） | 已把错误信息改成给出具体 `chown` 命令；单元加了 `StartLimitBurst=5`，5 次/分钟后进入 failed 可见状态。修好文件后 `systemctl restart` |
+| `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-api-gateway/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-api-gateway/env` 后再跑 |
+| `./deploy/install.sh: 8: set: Illegal option -o pipefail` | 该脚本是仓库里唯一没有 shebang 的脚本，裸执行时落到 `sh`(dash) | **已修复**（`3203c78`）：补 shebang，并加 `make check-scripts` 挂进 `make test` 防回归 |
+| `label=sk-or-v1-32d...a4d` 出现在日志/响应里 | OpenRouter 的 `/key` 把凭据放在 `label` 字段返回（截断形式） | **已加固**（`6a03697`）：中转站自报字段按不可信输入脱敏，已截断的原样保留、可疑形状用 `upstream.Mask` |
+
+---
+
+## 8. 安全现状与建议
+
+**已经做到的**（无需再动）：
+
+- systemd 硬化：`NoNewPrivileges` / `PrivateTmp` / `PrivateDevices` /
+  `ProtectSystem=strict` / `ProtectHome` / `RestrictAddressFamilies` /
+  `SystemCallFilter=@system-service` / `UMask=0077` —— 进程除出站 TCP 外不需要
+  任何特权
+- 密钥只来自环境变量，落在 `env`（0640 root:llm-gateway）；状态文件 0600 属主
+  `llm-gateway`，状态目录 0700
+- 客户端 API 必须带密钥（`require_client_key=true`，实测匿名 401）；管理 API 需
+  `GW_ADMIN_TOKEN`；`/metrics` 与 `/healthz` 是唯一公开面，且不含敏感值
+- 服务账户是 `--system` + `nologin`
+
+**建议补的**（按性价比排序）：
+
+1. **启用防火墙**：当前 ufw inactive、iptables 全 ACCEPT。除 SSH 外不必开放任何
+   入站端口（网关只听 127.0.0.1）。
+   `sudo ufw allow OpenSSH && sudo ufw enable`
+2. **状态备份**：`/var/lib/llm-api-gateway` 只有轮转副本（现 21 个文件、428 KB）。
+   加一条每日 cron 打包到异地，密钥文件 `env` 单独加密备份。
+3. **磁盘水位告警**：状态目录会缓慢增长（探测轨迹、备份轮转），当前用量可忽略，
+   但 30 GB 的盘值得一条 80% 告警。
+4. **上游额度告警**：`check-key` 可读到 `limit_remaining`。免费额度耗尽会表现为
+   大量 429/402 与熔断，建议把 `gateway_pool_entries{state="quarantined"}` 与
+   请求失败率接进告警。
+5. **给探测设上限**：`probe.daily_l2_limit_per_source`（当前 10）是唯一会花额度的
+   开关。OpenRouter 侧 L1 免费（端点统计）所以大多数探测不花钱，但 L2 会。
+6. 若日后要接 ModelScope：先 `export MODELSCOPE_API_KEY=...` 写进 `env`，再把
+   `config.json` 里那个源 `enabled: true`，并复核 L2 预算（该站无 L1，每次探测
+   都花额度）。见 `docs/SOURCES.md`。
+
+---
+
+## 9. 已知限制
+
+- 目标机无 Go/Docker：升级必须走交叉编译（`make build` 的静态产物）；Docker 路径
+  （`make docker`）未在该机验证。
+- 网关不终止 TLS：对外暴露必须配反代，或走 SSH 隧道。
+- `/admin/api/requests` 路由轨迹不持久化（内存环形缓冲），重启清空。
+- 静态二进制 + `-trimpath` 使崩溃栈不含路径信息（换来可复现构建与更小依赖面）。
+- 免费额度型源（如 ModelScope，`R6:source_free_tier`）超额后会失败；`R1/R2/R3`
+  是价格为零的真免费。两者语义差别见 `docs/SOURCES.md` §5。

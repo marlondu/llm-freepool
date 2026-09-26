@@ -46,9 +46,10 @@ internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
 docs/tech-spike.md    M0 技术验证报告与关键发现
 docs/SOURCES.md       接入新中转站指南（含 ModelScope 实测记录与适配器改动清单）
+docs/DEPLOY.md        远程部署方案（交叉编译 + systemd、验证、运维、故障排查、加固）
 docs/M5.md            打包、预检、压测与验收报告
 docs/REAL_ENV.md      接入真实客户端（Claude Code / Cline / SDK）指南
-deploy/               systemd 单元与安装脚本
+deploy/               systemd 单元、install.sh / verify.sh / setkey.sh
 config.example.json   参考配置（`gateway init` 会生成同样内容）
 scripts/demo.sh       M1 端到端演示（本地 mock，零上游消耗）
 ```

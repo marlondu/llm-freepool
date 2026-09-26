@@ -71,7 +71,8 @@ systemctl enable --now llm-api-gateway
 
 echo
 echo "installed. next steps:"
-echo "  1. put your upstream key in $CONF_DIR/env"
+echo "  1. put your upstream key in $CONF_DIR/env (edit it, or pipe the key in without"
+echo "     putting it on a command line:  printf 'OPENROUTER_API_KEY=%s\n' \"\$KEY\" | sudo bash $SRC/deploy/setkey.sh)"
 echo "  2. adjust $CONF_DIR/config.json (sources, policy, probe budget)"
 echo "  3. systemctl restart llm-api-gateway"
 echo "  4. create a client key:  $PREFIX/bin/gateway keys -action create -label first -allow '*:free'"

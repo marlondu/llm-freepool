@@ -272,6 +272,9 @@ curl -N http://127.0.0.1:8787/v1/messages \
 接入新源（含完整的 ModelScope 实测记录与代码改动清单）见
 [`docs/SOURCES.md`](docs/SOURCES.md)。
 
+远程服务器的完整部署方案（交叉编译、systemd、验证脚本、故障排查、加固建议）见
+[`docs/DEPLOY.md`](docs/DEPLOY.md)。
+
 ## 部署
 
 ### Docker / Compose
