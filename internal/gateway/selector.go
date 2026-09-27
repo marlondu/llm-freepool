@@ -7,10 +7,8 @@ import (
 	"strings"
 
 	"llm-api-gateway/internal/pool"
+	"llm-api-gateway/internal/router"
 )
-
-// Version is reported by /readyz and the startup log.
-const Version = "0.4.0-m4"
 
 // X-Gateway-* diagnostic headers (FR-5.5).
 const (
@@ -29,6 +27,10 @@ type modelListEntry struct {
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
 	OwnedBy string `json:"owned_by"`
+	// Description is only set for virtual models. Real catalog entries already
+	// have a name that says what they are; a bare "auto" does not, and agent
+	// clients that render descriptions are the ones this feature exists for.
+	Description string `json:"description,omitempty"`
 }
 
 type modelList struct {
@@ -36,11 +38,23 @@ type modelList struct {
 	Data   []modelListEntry `json:"data"`
 }
 
+// virtualModelOwner marks the synthetic entries so a client can tell a routing
+// policy apart from a catalog model. It is not a source id.
+const virtualModelOwner = "gateway"
+
 // ModelsHandler serves GET /v1/models from the pool.
 //
 // Only routable entries are listed unless ?scope=all is passed: the model list
 // is what clients pick from, so advertising an unverified model would invite
 // failures (FR-4.6).
+//
+// The built-in virtual models are listed first and unconditionally (FR-4.6,
+// FR-4.7). They are not pool entries, so no scope filter applies to them, and
+// they stay listed even when the pool is empty: a client picking a model from
+// this list is choosing a routing policy, and that choice remains valid whether
+// or not a probe has succeeded yet. Hiding them would leave an agent client with
+// nothing to select on a fresh install, which is exactly the moment the default
+// policy is most useful.
 func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
 	opts := s.Router.Options()
 	sel := pool.SelectOptions{OnlyFree: opts.OnlyFree}
@@ -49,7 +63,20 @@ func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := opts.Pool.Candidates(sel)
 
-	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries))}
+	virtual := router.VirtualModels()
+	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries)+len(virtual))}
+	for _, v := range virtual {
+		// created stays 0: these are not catalog entries and have no release
+		// date. Inventing one would misreport how old a model is, and a client
+		// sorting by this field would rank a policy above every real model.
+		list.Data = append(list.Data, modelListEntry{
+			ID:          v.ID,
+			Object:      "model",
+			Created:     0,
+			OwnedBy:     virtualModelOwner,
+			Description: v.Description,
+		})
+	}
 	for _, e := range entries {
 		list.Data = append(list.Data, modelListEntry{
 			ID:      e.ModelID,

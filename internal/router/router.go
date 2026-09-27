@@ -198,8 +198,9 @@ func (r *Router) Candidates(req Requirements, requested string) []Candidate {
 // the scored order behind it as fallbacks (FR-4.7).
 func (r *Router) promoteRequested(cands []Candidate, requested string) []Candidate {
 	requested = strings.TrimSpace(requested)
-	switch requested {
-	case "", "auto", "free", "free:newest":
+	// A virtual model asks for a policy, not for an entry, so the scored order
+	// already is the answer. See virtual.go for the vocabulary.
+	if IsVirtual(requested) {
 		return cands
 	}
 

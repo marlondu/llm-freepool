@@ -48,6 +48,13 @@ type Server struct {
 	MaxAttempts  int
 	MaxBodyBytes int64
 
+	// Version identifies the running build, reported by /readyz. It is set by
+	// the wiring layer from the link-time stamp instead of being a constant
+	// here: a hardcoded copy drifts, and a /readyz that answers "0.4.0-m4" on a
+	// 4a1a20f build is worse than no version at all, because it looks
+	// authoritative during an incident.
+	Version string
+
 	// Now is injectable for tests.
 	Now func() time.Time
 }
@@ -105,7 +112,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		"pool":    counts,
 		"models":  s.Pool.Len(),
 		"sources": s.Pool.SourceHealths(),
-		"version": Version,
+		"version": s.Version,
 	})
 }
 

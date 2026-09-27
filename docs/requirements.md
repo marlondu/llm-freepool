@@ -176,7 +176,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | FR-4.3 | 人工干预：置顶、锁定（禁止被自动淘汰）、禁用、备注、修改人工权重 | P0 |
 | FR-4.4 | 淘汰规则：连续隔离超过 N 天（默认 7）→ 归档；源被删除 → 级联归档；归档条目不再参与路由但保留统计 | P1 |
 | FR-4.5 | 池快照：导出/导入 JSON（便于备份与迁移），导入支持 merge / replace 两种模式 | P1 |
-| FR-4.6 | 对外暴露：`GET /v1/models` 返回池中模型（OpenAI 格式），支持 `?scope=available|all|free` 过滤——这样客户端下拉框里只出现真正可用的模型 | P0 |
+| FR-4.6 | 对外暴露：`GET /v1/models` 返回池中模型（OpenAI 格式），支持 `?scope=available|all|free` 过滤——这样客户端下拉框里只出现真正可用的模型。**同时返回内置虚拟模型**（`auto`、`free:newest`、`free`，见 FR-4.7），置于列表最前，`owned_by="gateway"`、`created=0`、带 `description` 说明其解析到的策略。虚拟模型不属于池，因此**不受 `scope` 过滤影响**，池为空时也照常返回（否则新建部署时客户端无可选） | P0 |
 | FR-4.7 | 虚拟模型/别名（可配置）：<br>`auto` → 按默认策略选（等价于 `free:newest`）<br>`free` → 仅免费且 `available`<br>`free:newest` → 最新优先<br>`<vendor>/<model>:free` → 若在池中则直用，否则回退到 `auto`（可配） | P0 |
 
 **验收要点**：`curl /v1/models` 只列出 `available`（或按 scope）的模型；人工置顶的模型在同等条件下优先被选中。
@@ -516,6 +516,7 @@ POST   /admin/api/login              POST /admin/api/logout
 |---|---|---|---|
 | D2 | 协议翻译策略 | **原生直通优先，翻译兜底** | OpenRouter 同时提供 OpenAI 与 Anthropic 两种协议入口，直通可零损耗 |
 | D3 | 免费判定实现 | **规则引擎（R1–R7）**，不用 LLM 推测 | 可解释、可测试、可配置；OpenRouter 上实测命中 R1/R2，R4 默认关闭。R6 用于目录无价格的源（ModelScope：35 条目录 → 33 条 chat → 全部 R6），R7 用于剔除混入的非 chat 条目 |
+| D8 | 虚拟模型如何暴露给客户端 | **`/v1/models` 与路由共用同一份词表（`router.VirtualModels()` / `IsVirtual`），虚拟名置顶、`created=0`、`owned_by=gateway`、带 description** | Agent 客户端（Cline/各类 SDK）只能从 `/v1/models` 里选模型，网关接受却不列出的名字等于不存在。两份词表会漂移，而漂移的症状是"客户端坏了"——两处必须同源。`created=0` 表示"非目录条目、无发布日期"，不伪造时间戳把策略排到所有真实模型之上；不受 scope 过滤是因为 scope 描述的是池，而虚拟名是网关的属性 |
 | D7 | 多源目录形状差异 | **按源类型选可插拔 `catalog.Provider`**（`catalog.KindForType`），能力按需实现 | 抓取路径仍然是单一入口（`discoverSource`），新源接入只加适配器与配置，不动探测与路由；L1 端点统计与配额自检是可选能力，缺失时自动降级（不把 404 记成探测失败）。见 `docs/SOURCES.md` |
 | D4 | 存储 | **JSON 文件 + JSONL 日志**（原子写 + 备份轮转），SQLite 延后 | 单进程规模够用，免 CGO/依赖 |
 | D5 | "最新优先"落点 | 作为**默认策略**而非唯一规则；新模型必须通过探测才可路由 | 避免最新但不可用的模型拖垮服务质量 |

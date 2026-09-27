@@ -280,6 +280,11 @@ func TestNoModelInPool(t *testing.T) {
 }
 
 // TestModelListOnlyExposesRoutableModels covers FR-4.6.
+//
+// The list also carries the built-in virtual models (auto, free, free:newest),
+// which are routing policies rather than pool entries. This test is about the
+// catalog half of the list, so it compares only the real entries — see
+// virtual_models_test.go for the policy half.
 func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	srv, _ := newTestServer(t, testServerOptions{
 		upstreamURL: "http://127.0.0.1:1",
@@ -302,8 +307,8 @@ func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(list.Data) != 1 || list.Data[0].ID != "mock/ready:free" {
-		t.Fatalf("models = %+v, want only mock/ready:free", list.Data)
+	if real := realModelIDs(list); len(real) != 1 || real[0] != "mock/ready:free" {
+		t.Fatalf("catalog models = %v, want only mock/ready:free", real)
 	}
 
 	// ?scope=all exposes the raw pool for operators.
@@ -316,9 +321,21 @@ func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	if err := json.NewDecoder(resp2.Body).Decode(&all); err != nil {
 		t.Fatalf("decode scope=all: %v", err)
 	}
-	if len(all.Data) != 2 {
-		t.Fatalf("scope=all models = %d, want 2", len(all.Data))
+	if real := realModelIDs(all); len(real) != 2 {
+		t.Fatalf("scope=all catalog models = %v, want 2", real)
 	}
+}
+
+// realModelIDs returns the ids of catalog entries, skipping the virtual models.
+func realModelIDs(l modelList) []string {
+	out := make([]string, 0, len(l.Data))
+	for _, e := range l.Data {
+		if router.IsVirtual(e.ID) {
+			continue
+		}
+		out = append(out, e.ID)
+	}
+	return out
 }
 
 // TestRequestCapabilitiesFilterCandidates is FR-5.2: a request that needs tools
@@ -492,5 +509,38 @@ func TestTransportFailureDoesNotPenalizeModel(t *testing.T) {
 	}
 	if st.Breaker.State != "" {
 		t.Errorf("breaker = %+v, want untouched", st.Breaker)
+	}
+}
+
+// TestReadyzReportsTheConfiguredVersion guards the drift that made /readyz
+// answer "0.4.0-m4" on a build stamped 4a1a20f. A readiness endpoint that names
+// a version nobody shipped is worse than one that names none, because during an
+// incident its answer looks authoritative.
+func TestReadyzReportsTheConfiguredVersion(t *testing.T) {
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: "http://127.0.0.1:1",
+		strict:      true,
+		entries: []pool.Entry{
+			entry("mock/ready:free", 2000, true, pool.StateAvailable),
+		},
+	})
+	srv.Version = "test-build (abc1234) go1.99"
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	resp, err := http.Get(public.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Version != srv.Version {
+		t.Fatalf("/readyz version = %q, want %q", body.Version, srv.Version)
 	}
 }
