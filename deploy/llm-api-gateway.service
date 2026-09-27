@@ -24,8 +24,13 @@ EnvironmentFile=-/etc/llm-api-gateway/env
 # -probe-on-start spends a few upstream requests once so a fresh deployment has
 # a routable pool immediately (FR-5.1 rule 5). Remove it to rely on the
 # scheduled probe cycle instead.
+# The config lives in the state directory, not /etc: ProtectSystem=strict below
+# makes every path outside StateDirectory= read-only, while the admin API has to
+# persist configuration edits (FR-12.6) with an atomic write into the config's
+# own directory. /etc/llm-api-gateway keeps only the env file, which this process
+# can read but must never be able to rewrite.
 ExecStart=/opt/llm-api-gateway/bin/gateway serve \
-  -config /etc/llm-api-gateway/config.json \
+  -config /var/lib/llm-api-gateway/config.json \
   -state-dir /var/lib/llm-api-gateway \
   -bind 127.0.0.1 -port 8787 \
   -discover-on-start -probe-on-start

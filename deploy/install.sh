@@ -46,9 +46,29 @@ echo "==> configuration"
 install -d -m 0750 -o root -g llm-gateway "$CONF_DIR"
 install -d -m 0700 -o llm-gateway -g llm-gateway "$STATE_DIR"
 
-if [[ ! -f "$CONF_DIR/config.json" ]]; then
-  install -m 0640 -o root -g llm-gateway "$SRC/config.example.json" "$CONF_DIR/config.json"
-  echo "    wrote a starter $CONF_DIR/config.json"
+# The config lives in the state directory, not next to the secrets.
+#
+# Why: the unit runs with ProtectSystem=strict, so every path outside
+# StateDirectory= is read-only to the process. But the admin API persists
+# configuration edits (FR-12.6) via an atomic write, which needs write access to
+# the config's own directory. Keeping the config under /etc therefore made every
+# console edit fail with "read-only file system" — the two requirements were
+# mutually exclusive.
+#
+# The alternative (grant the service write access to /etc/llm-api-gateway) is
+# worse: directory write permission means the service could unlink and recreate
+# `env`, which holds the upstream key and the admin token. Here /etc keeps only
+# secrets, root-owned and unwritable, while the state directory — already
+# writable — holds everything the process legitimately needs to rewrite. As a
+# bonus, config edits now get the same backup rotation as the rest of the state.
+if [[ ! -f "$STATE_DIR/config.json" ]]; then
+  install -m 0600 -o llm-gateway -g llm-gateway "$SRC/config.example.json" "$STATE_DIR/config.json"
+  echo "    wrote a starter $STATE_DIR/config.json"
+fi
+
+if [[ -f "$CONF_DIR/config.json" ]]; then
+  echo "    NOTE: $CONF_DIR/config.json is no longer used (the config now lives in the"
+  echo "          state directory). It was left in place; delete it once you are happy."
 fi
 
 if [[ ! -f "$CONF_DIR/env" ]]; then
@@ -73,7 +93,7 @@ echo
 echo "installed. next steps:"
 echo "  1. put your upstream key in $CONF_DIR/env (edit it, or pipe the key in without"
 echo "     putting it on a command line:  printf 'OPENROUTER_API_KEY=%s\n' \"\$KEY\" | sudo bash $SRC/deploy/setkey.sh)"
-echo "  2. adjust $CONF_DIR/config.json (sources, policy, probe budget)"
+echo "  2. adjust $STATE_DIR/config.json (sources, policy, probe budget)"
 echo "  3. systemctl restart llm-api-gateway"
 echo "  4. create a client key:  $PREFIX/bin/gateway keys -action create -label first -allow '*:free'"
 echo "     (safe to run while the service is up: it picks the key up within a second;"

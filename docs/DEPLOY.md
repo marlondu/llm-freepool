@@ -27,19 +27,44 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
 ## 2. 部署后的形态
 
 ```
-/opt/llm-api-gateway/            # 程序（root 可读，0755）
+/opt/llm-api-gateway/            # 程序（root 拥有，0755）
     bin/gateway                  #   静态二进制，CGO_ENABLED=0
     bin/mockupstream             #   本地 mock 中转站（演练用）
-    VERSION                      #   部署的构建身份：dcfe7a9 (dcfe7a9e5bc1) go1.27.1
+    VERSION                      #   部署的构建身份
     README.md
-/etc/llm-api-gateway/            # 配置（root:llm-gateway 0750）
-    config.json                  #   0640 root:llm-gateway
+/etc/llm-api-gateway/            # 只放密钥（root:llm-gateway 0750，服务**不可写**）
     env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
-/var/lib/llm-api-gateway/        # 状态（llm-gateway:llm-gateway 0700）
+/var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
+    config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
     pool.json  keys.json  budget.json  gateway.lock  backups/
 /etc/systemd/system/llm-api-gateway.service
 用户 llm-gateway                 # --system --shell /usr/sbin/nologin
 ```
+
+### 2.1 为什么配置不在 /etc
+
+单元用 `ProtectSystem=strict`，除 `StateDirectory=` 之外**整盘对进程只读**。而管理面
+改配置要走原子写（FR-12.6：`config.Save` → `store.Save`，先在同目录建
+`config.json.tmp-XXX` 再 rename），需要配置所在**目录**可写。两者直接冲突：配置放
+/etc 时，控制台每次保存都报
+
+```
+store: temp file: open /etc/llm-api-gateway/config.json.tmp-1382586159: read-only file system
+```
+
+而且这不止于挂载：即使解开只读挂载，`/etc/llm-api-gateway` 是 `0750`，组只有 `r-x`，
+服务账户同样建不了临时文件。
+
+两种修法里选了"配置移进状态目录"：
+
+| | 方案 A：给 /etc 写权限 | **方案 B：配置进状态目录（采用）** |
+|---|---|---|
+| 单元 | 需加 `ReadWritePaths=` + 目录改 0770 | **不动**，`ProtectSystem=strict` 保持 |
+| 凭据 | 目录可写 ⇒ 服务能 `unlink`+重建 `env`（改上游密钥/管理令牌） | `/etc` 只剩 `env`，root 拥有、服务**不可写** |
+| 配置备份 | `/etc` 下建不了 `backups/`，改配置无备份 | 复用状态目录的轮转，已验证生成 `config-*.json` |
+| 代价 | 凭据可被篡改 | `config.json` 归服务账户（0600）：被攻陷的进程可改写自己的配置 |
+
+即 FR-9.1 的"路由策略"页在方案 A 之外原本**完全不可用**。
 
 - 监听：**仅 127.0.0.1:8787**（systemd 单元里写死），外部访问走 SSH 隧道（见 §5）
 - 资源：RSS 约 **14 MB**（冷启动 6.7 MB），状态目录 428 KB
@@ -78,6 +103,9 @@ sudo systemctl restart llm-api-gateway
 `gateway version` 落盘为 `VERSION` → 幂等地创建用户/配置/env/单元 →
 `daemon-reload` + `enable --now`。
 **它不会覆盖已存在的 `config.json` 与 `env`**，所以升级不会丢密钥与配置。
+
+若检测到旧路径的 `/etc/llm-api-gateway/config.json`，脚本只打印提示、**不删除**
+（静默删运维的配置比留个副本更糟），确认新配置无误后自行 `rm` 即可。
 
 ### 3.2 填密钥（只经 stdin，不进 argv/历史/日志）
 
@@ -126,6 +154,8 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 | SSH 隧道 | 本地 18787 → 远端 8787 全部端点可用，隧道内真实推理 200 |
 | 持久化 | 重启后 `pool restored entries=21`；`space-bunny-alpha CALLS=3 OK%=100 p50=1903ms` 保留 |
 | 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 39 条序列无凭据；状态文件 0600/0700 属主 `llm-gateway` |
+| 配置落盘 | `PUT /admin/api/policy` → **200**，`config.json` mtime 更新并生成 `backups/config-*.json`；有效策略值与改前逐项一致（回写无损） |
+| 隔离 | `/etc/llm-api-gateway` 对服务账户不可写（凭据目录无法被篡改） |
 
 `/admin/` 匿名返回 200 是**设计如此**：那只是控制台的静态外壳（8.5 KB HTML，
 不含任何数据），数据全部来自需要令牌的 `/admin/api/*`。
@@ -170,8 +200,14 @@ sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway check-key -config /etc/llm-
 sudo /opt/llm-api-gateway/bin/gateway keys -config /etc/llm-api-gateway/config.json \
   -state-dir /var/lib/llm-api-gateway -action create -label laptop -allow '*'
 
-# 配置变更走管理 API/控制台（立即生效）；改文件后需 restart
-sudo nano /etc/llm-api-gateway/config.json && sudo systemctl restart llm-api-gateway
+# 配置变更走管理 API/控制台（立即生效并落盘）
+curl -X PUT -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'X-Gateway-CSRF: 1' \
+  -H 'Content-Type: application/json' -d @policy.json \
+  http://127.0.0.1:8787/admin/api/policy
+
+# 改配置文件本身（注意路径在状态目录，不在 /etc），改完需 restart
+sudo -u llm-gateway nano /var/lib/llm-api-gateway/config.json
+sudo systemctl restart llm-api-gateway
 ```
 
 注意两个"内存 vs 磁盘"的差异，都是设计而非故障：
@@ -190,9 +226,12 @@ sudo nano /etc/llm-api-gateway/config.json && sudo systemctl restart llm-api-gat
 |---|---|---|
 | `could not reload the api keys file ... permission denied; recovered from keys-*.json`，随后**每秒重复**；新密钥 401 | 曾用 `sudo gateway keys -action create`，原子写把 `keys.json` 变成 root 拥有，服务读不到 | **已修复**（`447f468`）：状态文件继承状态目录所有者；告警按错误内容去重；权限变化纳入变更检测。仍出现时按提示 `chown llm-gateway:llm-gateway /var/lib/llm-api-gateway/keys.json` |
 | `error: load api keys: ...recovered from ...` + `restart counter is at 7` | 启动时密钥文件不可读且只能回退备份。这是**刻意**的致命错误：宁可拒绝启动，也不带着回滚的密钥集运行（否则备份之后撤销的密钥会复活） | 已把错误信息改成给出具体 `chown` 命令；单元加了 `StartLimitBurst=5`，5 次/分钟后进入 failed 可见状态。修好文件后 `systemctl restart` |
+| `store: temp file: open /etc/.../config.json.tmp-XXXX: read-only file system` | 单元的 `ProtectSystem=strict` 让 /etc 对进程只读，而管理面改配置要原子写。控制台"路由策略"页因此**每次保存都失败** | **已修复**：配置移到 `/var/lib/llm-api-gateway/config.json`（状态目录本就可写），`/etc` 只留 `env`。`sudo deploy/verify.sh` 的 "config persistence" 一节会持续检查这一点 |
+| `Permission denied`（在 /etc 下 touch） | `/etc/llm-api-gateway` 是 0750 root:llm-gateway，服务账户无写位 | **这是期望的隔离**：凭据目录必须只读。需要改配置请用状态目录里的那份 |
 | `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-api-gateway/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-api-gateway/env` 后再跑 |
 | `./deploy/install.sh: 8: set: Illegal option -o pipefail` | 该脚本是仓库里唯一没有 shebang 的脚本，裸执行时落到 `sh`(dash) | **已修复**（`3203c78`）：补 shebang，并加 `make check-scripts` 挂进 `make test` 防回归 |
 | `label=sk-or-v1-32d...a4d` 出现在日志/响应里 | OpenRouter 的 `/key` 把凭据放在 `label` 字段返回（截断形式） | **已加固**（`6a03697`）：中转站自报字段按不可信输入脱敏，已截断的原样保留、可疑形状用 `upstream.Mask` |
+| 偶发 `content: null` 而 `finish_reason: length` | 上游在 `max_tokens` 用尽前只输出了思考块、还没产出正文。网关按 FR-6.4 原生直通原样透传 | 不是故障。调大 `max_tokens` 即可（实测 24 → null，64 → 正常文本）。另外注意上游可能用 `reasoning`/`reasoning_details` 而非 OpenAI 的 `reasoning_content` 字段名，客户端需自行兼容 |
 
 ---
 

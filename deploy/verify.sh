@@ -17,7 +17,7 @@
 set -euo pipefail
 
 PREFIX=${PREFIX:-/opt/llm-api-gateway}
-CONF=${CONF:-/etc/llm-api-gateway/config.json}
+CONF=${CONF:-/var/lib/llm-api-gateway/config.json}
 STATE=${STATE:-/var/lib/llm-api-gateway}
 ENVF=${ENVF:-/etc/llm-api-gateway/env}
 UNIT=${UNIT:-llm-api-gateway.service}
@@ -145,6 +145,33 @@ if [[ "$api_code" == 401 ]]; then
   pass "auth required" "unauthenticated request -> HTTP 401"
 else
   bad "auth required" "unauthenticated request -> HTTP $api_code (expected 401)"
+fi
+
+echo
+echo "== config persistence =="
+# The admin API persists configuration edits with an atomic write (FR-12.6),
+# which needs two things: write access to the config's directory, and that
+# directory not being read-only. ProtectSystem=strict can break the second one
+# silently — every console edit then fails with "read-only file system" — so
+# check it here instead of discovering it from a failed save.
+confdir=$(dirname "$CONF")
+if sudo -u llm-gateway test -w "$confdir" 2>/dev/null; then
+  pass "config dir writable" "$confdir (console edits will persist)"
+else
+  bad "config dir writable" "$confdir is not writable by the service user: console config edits will fail"
+fi
+if sudo -u llm-gateway test -w "$CONF" 2>/dev/null; then
+  pass "config writable" "$CONF"
+else
+  note "config writable" "$CONF not directly writable; atomic replace relies on the directory instead"
+fi
+# And the mirror-image invariant: the secrets directory must NOT be writable by
+# the service, or a compromised process could rewrite the upstream key.
+secretsdir=$(dirname "$ENVF")
+if sudo -u llm-gateway test -w "$secretsdir" 2>/dev/null; then
+  bad "secrets read-only" "$secretsdir is writable by the service user: it could replace $ENVF"
+else
+  pass "secrets read-only" "$secretsdir is not writable by the service user"
 fi
 
 echo
