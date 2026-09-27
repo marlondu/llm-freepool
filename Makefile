@@ -10,7 +10,7 @@ CONFIG  ?= config.json
 # Git also embeds the revision itself, so this only supplies the name.
 # Cross-compiles cleanly: VERSION/GOOS/GOARCH are all overridable.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
-LDFLAGS := -X main.version=$(VERSION)
+LDFLAGS := -X llm-api-gateway/internal/buildinfo.Version=$(VERSION)
 
 
 .PHONY: help build loadgen check-scripts test race vet fmt tidy demo acceptance loadtest docker \

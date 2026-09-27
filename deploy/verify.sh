@@ -104,6 +104,21 @@ for path in /healthz /readyz; do
   code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$BASE$path" 2>/dev/null || echo 000)
   if [[ "$code" == 200 ]]; then pass "$path" "HTTP $code"; else bad "$path" "HTTP $code"; fi
 done
+
+# The build must identify itself consistently wherever it is asked. A /readyz
+# that reports a stale or empty version is worse than one that reports none,
+# because during an incident its answer looks authoritative — this exact drift
+# shipped once (a hardcoded "0.4.0-m4" on a 4a1a20f build) and again as a
+# silently missing wiring line.
+ready_version=$(curl -sS -m 10 "$BASE/readyz" 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+if [[ -z "$ready_version" ]]; then
+  bad "/readyz version" "not reported; the gateway is not identifying its build"
+elif [[ "$ready_version" == "$PREFIX/VERSION" ]]; then
+  pass "/readyz version" "$ready_version"
+else
+  note "/readyz version" "$ready_version"
+  note "" "VERSION file says: $(cat "$PREFIX/VERSION" 2>/dev/null || echo missing)"
+fi
 # /metrics must be public (no client key) and must not contain secrets.
 # The pattern must match credential *shapes*, not words: an earlier version of
 # this check flagged the legitimate metric `gateway_api_keys` (a count of client

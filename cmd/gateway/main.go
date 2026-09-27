@@ -35,6 +35,7 @@ import (
 
 	"llm-api-gateway/internal/admin"
 	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/buildinfo"
 	"llm-api-gateway/internal/catalog"
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/gateway"
@@ -48,14 +49,6 @@ import (
 	"llm-api-gateway/internal/upstream"
 	"llm-api-gateway/internal/web"
 )
-
-// version is the release name. Link-time override:
-//
-//	go build -ldflags "-X main.version=$(git describe --tags --always --dirty)"
-//
-// The default is a placeholder so an unstamped build is visibly unstamped
-// rather than silently claiming a release.
-var version = "0.5.0-dev"
 
 const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
 
@@ -146,7 +139,7 @@ func run(args []string) error {
 		fmt.Println(usage)
 		return nil
 	case "version":
-		fmt.Println(buildVersion())
+		fmt.Println(buildinfo.Describe())
 		return nil
 	default:
 		fmt.Println(usage)
@@ -1120,6 +1113,9 @@ func cmdServe(args []string) error {
 		Log:          log,
 		MaxAttempts:  currentCfg.Policy.MaxAttempts,
 		MaxBodyBytes: currentCfg.Security.MaxBodyBytes,
+		// Injected from the single build-info value; a forgotten field would make
+		// /readyz report an empty version, which verify.sh cross-checks.
+		Version: buildinfo.Version,
 	}
 	server.SetSources(reg)
 
@@ -1162,7 +1158,7 @@ func cmdServe(args []string) error {
 		RouteLog:     routeLog,
 		Metrics:      metricsReg,
 		Registry:     server.Sources(),
-		Version:      version,
+		Version:      buildinfo.Version,
 		Started:      time.Now(),
 		Log:          log,
 	}
@@ -1186,7 +1182,7 @@ func cmdServe(args []string) error {
 	counts := p.CountByState()
 	log.Info("gateway listening",
 		"addr", currentCfg.Server.Addr(),
-		"version", version,
+		"version", buildinfo.Describe(),
 		"state_dir", cfg.StateDir,
 		"sources", reg.Len(),
 		"pool_size", p.Len(),
