@@ -1113,9 +1113,11 @@ func cmdServe(args []string) error {
 		Log:          log,
 		MaxAttempts:  currentCfg.Policy.MaxAttempts,
 		MaxBodyBytes: currentCfg.Security.MaxBodyBytes,
-		// Injected from the single build-info value; a forgotten field would make
-		// /readyz report an empty version, which verify.sh cross-checks.
-		Version: buildinfo.Version,
+		// The full build identity, not just the release name: verify.sh compares
+		// this against /opt/llm-api-gateway/VERSION, so an exact match proves the
+		// running process and the installed file are the same build. A forgotten
+		// field would report an empty version, which the same check catches.
+		Version: buildinfo.Describe(),
 	}
 	server.SetSources(reg)
 
