@@ -45,7 +45,7 @@ import (
 	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/store"
+	"llm-api-gateway/internal/state"
 	"llm-api-gateway/internal/upstream"
 	"llm-api-gateway/internal/web"
 )
@@ -260,44 +260,53 @@ func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string)
 
 // --- state persistence ---
 
-type stateFiles struct {
-	dir    string
-	pool   string
-	budget string
+// stateStore bundles the persistence seams the gateway uses. It is an
+// interface set, not a path table: restore and persist depend on the narrow
+// interfaces they actually need (FR-13.1), so a different backend can be
+// substituted without touching this file.
+type stateStore struct {
+	Pool   state.PoolStore
+	Budget state.BudgetStore
+	Config state.ConfigStore
+	// paths only feed log lines and the CLI's "a server is running" warning;
+	// persistence itself goes through the interfaces above.
+	paths *state.Files
 }
 
-func statePaths(dir string) stateFiles {
-	return stateFiles{
-		dir:    dir,
-		pool:   filepath.Join(dir, "pool.json"),
-		budget: filepath.Join(dir, "budget.json"),
-	}
+// newStateStore wires the file-backed implementation. configPath is passed
+// through verbatim because the configuration may legitimately live outside the
+// state directory (deploy installs it into the state dir, but -config may point
+// anywhere); the CLI commands never save the config, so they pass "".
+func newStateStore(dir, configPath string) stateStore {
+	files := state.NewFiles(dir).WithConfigPath(configPath)
+	return stateStore{Pool: files, Budget: files, Config: files, paths: files}
 }
 
-func restoreState(paths stateFiles, p *pool.Pool, budget *probe.Budget, log logger) error {
-	var poolData pool.StateData
-	err := store.Load(paths.pool, &poolData)
+// restoreState loads the pool and the probe budget at startup.
+//
+// Both failures are warnings, never fatal: a missing file is a normal first run,
+// and a damaged one must not stop the gateway from serving (NFR-2, FR-12.6 —
+// never silently reset the pool).
+func restoreState(st stateStore, p *pool.Pool, budget *probe.Budget, log logger) error {
+	poolData, err := st.Pool.LoadPool()
 	switch {
-	case errors.Is(err, store.ErrNotFound):
-		log.Info("no pool state yet; starting empty", "path", paths.pool)
+	case state.IsNotFound(err):
+		log.Info("no pool state yet; starting empty", "path", st.paths.Path(state.FilePool))
 	case err != nil:
-		// A recovery or a total loss is important enough to warn about, but it
-		// must not stop the gateway from serving (NFR-2).
-		log.Warn("pool state problem", "path", paths.pool, "err", err)
+		log.Warn("pool state problem", "path", st.paths.Path(state.FilePool), "err", err)
 		fallthrough
 	default:
 		if len(poolData.Entries) > 0 {
 			p.Restore(poolData.Entries)
-			log.Info("pool restored", "entries", len(poolData.Entries), "path", paths.pool)
+			log.Info("pool restored", "entries", len(poolData.Entries), "path", st.paths.Path(state.FilePool))
 		}
 	}
 
-	var budgetData probe.BudgetData
-	err = store.Load(paths.budget, &budgetData)
+	budgetData, err := st.Budget.LoadBudget()
 	switch {
-	case errors.Is(err, store.ErrNotFound):
+	case state.IsNotFound(err):
 	case err != nil:
-		log.Warn("probe budget problem", "path", paths.budget, "err", err)
+		log.Warn("probe budget problem", "path", st.paths.Path(state.FileBudget), "err", err)
 	default:
 		budget.Restore(budgetData)
 	}
@@ -306,16 +315,20 @@ func restoreState(paths stateFiles, p *pool.Pool, budget *probe.Budget, log logg
 }
 
 // persistState writes pool and budget state, skipping unchanged pools.
-func persistState(paths stateFiles, p *pool.Pool, budget *probe.Budget, lastRev *uint64, log logger, force bool) uint64 {
+//
+// The revision check is the reason this is cheap today: on a quiet gateway most
+// ticks write nothing at all, which is why the full-file rewrite has never been
+// the bottleneck (see docs/requirements-20260928.md §2.1).
+func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, lastRev *uint64, log logger, force bool) uint64 {
 	rev := p.Revision()
 	if !force && rev == *lastRev {
 		return rev
 	}
-	if err := store.Save(paths.pool, p.Snapshot(), store.DefaultBackups); err != nil {
+	if err := st.Pool.SavePool(p.Snapshot()); err != nil {
 		log.Error("failed to persist pool", "err", err)
 		return rev
 	}
-	if err := store.Save(paths.budget, budget.Snapshot(), store.DefaultBackups); err != nil {
+	if err := st.Budget.SaveBudget(budget.Snapshot()); err != nil {
 		log.Error("failed to persist probe budget", "err", err)
 	}
 	*lastRev = rev
@@ -495,7 +508,7 @@ func cmdDiscover(args []string) error {
 		return err
 	}
 	warnIfStateBusy(cfg.StateDir, log, "discover")
-	paths := statePaths(cfg.StateDir)
+	paths := newStateStore(cfg.StateDir, "")
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
 	budget := probe.NewBudget()
@@ -623,7 +636,7 @@ func cmdProbe(args []string) error {
 		return err
 	}
 	warnIfStateBusy(cfg.StateDir, log, "probe")
-	paths := statePaths(cfg.StateDir)
+	paths := newStateStore(cfg.StateDir, "")
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
 	budget := probe.NewBudget()
@@ -705,7 +718,7 @@ func cmdPool(args []string) error {
 	if err != nil {
 		return err
 	}
-	paths := statePaths(cfg.StateDir)
+	paths := newStateStore(cfg.StateDir, "")
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
 	budget := probe.NewBudget()
@@ -897,7 +910,9 @@ func cmdServe(args []string) error {
 	if *port != 0 {
 		cfg.Server.Port = *port
 	}
-	paths := statePaths(cfg.StateDir)
+	// configFile(cf) is the same resolution configPath below performs, so the
+	// store is wired to the very file this process was started with.
+	paths := newStateStore(cfg.StateDir, configFile(cf))
 
 	p := pool.NewWithPolicy(pool.DefaultPolicy())
 	budget := probe.NewBudget()
@@ -1141,8 +1156,12 @@ func cmdServe(args []string) error {
 		snapshot := *cfgPtr
 		cfgMu.Unlock()
 
+		// Persist through the state abstraction rather than calling config.Save
+		// directly, so a future backend owns this write too (FR-13.1). The guard
+		// is the pre-existing behaviour: with no config file there is nothing to
+		// write, and inventing a path here would create one.
 		if configPath != "" {
-			if err := config.Save(configPath, snapshot); err != nil {
+			if err := paths.Config.SaveConfig(snapshot); err != nil {
 				return err
 			}
 		}

@@ -594,9 +594,14 @@ func Sample() Config {
 // Save writes cfg to path atomically. The admin API uses it when it edits the
 // configuration at runtime, and an invalid configuration is refused rather than
 // persisted (FR-12.6).
+//
+// The file keeps the pretty encoding even though state files are compact: an
+// operator edits this one by hand (deploy/install.sh, the admin API, an editor),
+// so its whitespace is legibility, not waste. It is also written rarely, which
+// is the other half of why compact encoding is not worth applying here.
 func Save(path string, cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config: refusing to save an invalid configuration: %w", err)
 	}
-	return store.Save(path, cfg, store.DefaultBackups)
+	return store.SaveIndented(path, cfg, store.DefaultBackups)
 }
