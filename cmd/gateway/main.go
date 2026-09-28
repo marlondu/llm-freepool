@@ -1626,6 +1626,16 @@ func cmdServe(args []string) error {
 		Run: func(ctx context.Context) error {
 			_, stateErr := persistState(paths, p, budget, &lastRev, log, false)
 			keysErr := persistKeys(keysStore)
+			// Accounts are mutated on the admin request path (password, disable,
+			// role), not by a job, so the periodic save is the backstop for anything
+			// that did not persist itself. A password change saves immediately; this
+			// catches the rest without rewriting users.json every tick.
+			if wrote, err := accounts.SaveIfDirty(); err != nil {
+				log.Warn("could not persist the account directory", "err", err)
+				keysErr = errors.Join(keysErr, err)
+			} else if wrote {
+				log.Info("account directory persisted", "users", accounts.Len())
+			}
 			// The trace is buffered rather than fsynced per request, so this is
 			// where it reaches the disk. Bounding the loss window to one persist
 			// interval is what makes that trade acceptable. A failure is reported

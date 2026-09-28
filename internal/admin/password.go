@@ -84,6 +84,19 @@ func (s *Server) handlePasswordChange(adminAuth *auth.AdminAuth) http.HandlerFun
 			return
 		}
 
+		// Persist before answering. A password change that is only in memory is a
+		// trap: it works until the next restart, then silently reverts, and the
+		// operator who "just changed it" is locked out with no obvious cause. The
+		// same reasoning as refusing to start when a bootstrapped password cannot be
+		// written.
+		if err := s.Accounts.Save(); err != nil {
+			s.logger().Error("password changed in memory but could not be persisted",
+				"user", user.Username, "err", err)
+			writeError(w, http.StatusInternalServerError, "persist_failed",
+				"the password was changed but could not be written to disk; try again")
+			return
+		}
+
 		s.logger().Info("password changed", "user", user.Username, "self_service", true)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true,

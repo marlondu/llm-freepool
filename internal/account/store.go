@@ -131,6 +131,14 @@ type Store struct {
 	mu    sync.RWMutex
 	path  string
 	users map[string]*User // by username
+	// dirty records that a mutation has not reached the disk yet.
+	//
+	// It exists because account mutations happen on the admin request path, not in
+	// a background job: a password change, a disable, a role change. Without this the
+	// store would need an unconditional save on every tick, and — worse — it is the
+	// kind of omission that looks fine until a restart, at which point a changed
+	// password has silently reverted.
+	dirty bool
 }
 
 // Errors the store returns.
@@ -203,8 +211,40 @@ func (s *Store) Save() error {
 	if s.path == "" {
 		return nil
 	}
-	return store.Save(s.path, s.snapshot(), store.DefaultBackups)
+	if err := store.Save(s.path, s.snapshot(), store.DefaultBackups); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.dirty = false
+	s.mu.Unlock()
+	return nil
 }
+
+// SaveIfDirty writes the directory only when a mutation has not been persisted.
+//
+// This is what the periodic persist job calls. It is the backstop for the mutations
+// that happen on the admin request path: those call Save themselves when the change
+// is a credential (a password must not wait for a tick), and this catches the rest
+// without rewriting an unchanged file every thirty seconds.
+func (s *Store) SaveIfDirty() (bool, error) {
+	s.mu.RLock()
+	dirty := s.dirty
+	s.mu.RUnlock()
+	if !dirty {
+		return false, nil
+	}
+	return true, s.Save()
+}
+
+// Dirty reports whether a mutation is unpersisted.
+func (s *Store) Dirty() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dirty
+}
+
+// markDirty must be called with the lock held.
+func (s *Store) markDirty() { s.dirty = true }
 
 func (s *Store) snapshot() fileData {
 	s.mu.RLock()
@@ -275,6 +315,7 @@ func (s *Store) Create(opts CreateOptions) (User, error) {
 		PasswordHash: hash,
 	}
 	s.users[username] = u
+	s.markDirty()
 	return *u, nil
 }
 
@@ -373,6 +414,7 @@ func (s *Store) MarkLogin(username string) error {
 	}
 	now := time.Now().UTC()
 	u.LastLoginAt = &now
+	s.markDirty()
 	return nil
 }
 
@@ -436,6 +478,7 @@ func (s *Store) setPassword(username, password string, bumpEpoch bool) error {
 	if bumpEpoch {
 		u.SessionEpoch++
 	}
+	s.markDirty()
 	return nil
 }
 
@@ -507,6 +550,7 @@ func (s *Store) SetStatus(username string, status Status) error {
 		return ErrLastAdmin
 	}
 	u.Status = status
+	s.markDirty()
 	return nil
 }
 
@@ -531,6 +575,7 @@ func (s *Store) SetRole(username string, role Role) error {
 		return ErrLastAdmin
 	}
 	u.Role = role
+	s.markDirty()
 	return nil
 }
 
@@ -554,6 +599,7 @@ func (s *Store) Delete(username string) error {
 		return ErrLastAdmin
 	}
 	delete(s.users, key)
+	s.markDirty()
 	return nil
 }
 
@@ -611,6 +657,7 @@ func (s *Store) Rehash(username, password string) error {
 		return ErrNotFound
 	}
 	u.PasswordHash = fresh
+	s.markDirty()
 	return nil
 }
 

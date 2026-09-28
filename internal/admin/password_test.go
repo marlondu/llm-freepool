@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -392,5 +393,94 @@ func TestGateOnlyAppliesToForcedAccounts(t *testing.T) {
 	cookie := loginAs(t, s, account.BootstrapUsername, changedPassword)
 	if got := do(t, s, http.MethodGet, "/admin/api/models", "", map[string]string{"Cookie": cookie}); got.Code != http.StatusOK {
 		t.Errorf("an account that already set a password is gated: HTTP %d", got.Code)
+	}
+}
+
+// TestPasswordChangeIsPersistedImmediately is the bug this test was written for.
+//
+// A password change that only reached memory works until the next restart, then
+// silently reverts — and the operator who "just changed it" is locked out with no
+// obvious cause. It is invisible to every other test in this file, because they all
+// use the same in-memory store.
+func TestPasswordChangeIsPersistedImmediately(t *testing.T) {
+	dir := t.TempDir()
+	accounts := account.New(account.DefaultPath(dir))
+	boot, err := accounts.Bootstrap()
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if err := accounts.Save(); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+	s := &Server{Accounts: accounts, Pool: pool.New(), Started: time.Now()}
+	cookie := loginAs(t, s, boot.User.Username, boot.Password)
+
+	body := `{"current_password":"` + boot.Password + `","new_password":"` + changedPassword + `"}`
+	rec := do(t, s, http.MethodPost, passwordPath, body, map[string]string{
+		"Cookie": cookie, auth.CSRFHeader: "1", "Content-Type": "application/json",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("password change = %d (body %s)", rec.Code, rec.Body.String())
+	}
+
+	// A brand new process, reading only what is on disk.
+	reloaded := account.New(account.DefaultPath(dir))
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if _, err := reloaded.Verify(boot.User.Username, changedPassword); err != nil {
+		t.Errorf("the new password does not survive a reload: %v", err)
+	}
+	if _, err := reloaded.Verify(boot.User.Username, boot.Password); err == nil {
+		t.Error("the old password still works after a reload; the change was not persisted")
+	}
+	if reloaded.NeedsPasswordChange(boot.User.Username) {
+		t.Error("the forced change is still required after a reload; the change was not persisted")
+	}
+	// And the epoch survived, which is what makes old sessions stay dead across a
+	// restart rather than coming back to life.
+	user, err := reloaded.Get(boot.User.Username)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if user.SessionEpoch == 0 {
+		t.Error("the session epoch did not survive the reload; old sessions would revive")
+	}
+}
+
+// TestPasswordChangeReportsAFailedPersist: if the directory cannot be written, the
+// change must not be reported as done.
+func TestPasswordChangeReportsAFailedPersist(t *testing.T) {
+	dir := t.TempDir()
+	accounts := account.New(account.DefaultPath(dir))
+	boot, err := accounts.Bootstrap()
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if err := accounts.Save(); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+	// Make the save fail by putting a directory where the file belongs: the atomic
+	// write needs to create a temp file beside it, and a directory of that name
+	// cannot be replaced by a rename.
+	path := account.DefaultPath(dir)
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove the file: %v", err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatalf("block the path: %v", err)
+	}
+	s := &Server{Accounts: accounts, Pool: pool.New(), Started: time.Now()}
+	cookie := loginAs(t, s, boot.User.Username, boot.Password)
+
+	body := `{"current_password":"` + boot.Password + `","new_password":"` + changedPassword + `"}`
+	rec := do(t, s, http.MethodPost, passwordPath, body, map[string]string{
+		"Cookie": cookie, auth.CSRFHeader: "1", "Content-Type": "application/json",
+	})
+	if rec.Code == http.StatusOK {
+		t.Error("a password change reported success although the directory could not be written")
+	}
+	if code := errorCode(t, rec); code != "persist_failed" {
+		t.Errorf("code = %q, want persist_failed", code)
 	}
 }

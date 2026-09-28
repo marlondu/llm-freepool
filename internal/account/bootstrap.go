@@ -76,6 +76,7 @@ func (s *Store) SetMustChangePassword(username string, required bool) error {
 		return ErrNotFound
 	}
 	u.MustChangePassword = required
+	s.markDirty()
 	return nil
 }
 
