@@ -152,7 +152,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 		decision.Bytes = chosen.bytes
 		decision.LatencyMS = chosen.latencyMS
 		decision.TTFTMS = chosen.ttftMS
-		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, false)
+		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, chosen, false)
 		return
 	}
 
@@ -170,7 +170,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 
 	decision.Status = status
 	decision.LatencyMS = s.clock().Sub(started).Milliseconds()
-	s.finishRequest(r, decision, spec.bodyBytes, true)
+	s.finishRequest(r, decision, spec.bodyBytes, commitResult{}, true)
 }
 
 // commitResult carries what commit measured, for the route log and the key's
@@ -179,6 +179,11 @@ type commitResult struct {
 	bytes     int64
 	latencyMS int64
 	ttftMS    int64
+	// usageTokens is the upstream's own token count when the response carried
+	// one, and usageKnown says whether it did. When it did not, the caller falls
+	// back to a byte-based estimate.
+	usageTokens int64
+	usageKnown  bool
 }
 
 // commit writes the upstream response head and streams the body through the
@@ -207,11 +212,16 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 	w.WriteHeader(resp.StatusCode)
 
 	out := &ttftWriter{w: w, started: started}
-	n, err := spec.write(out, resp, cand)
+	// The capture sits between the ttft writer and the protocol writer, so it
+	// observes the bytes on their way to the client without delaying, buffering
+	// or altering them.
+	capture := newUsageCapture(out)
+	n, err := spec.write(capture, resp, cand)
 
 	ended := s.clock()
 	latencyMS := ended.Sub(started).Milliseconds()
 	ttftMS := out.ttft.Milliseconds()
+	usageTokens, usageKnown := responseUsage(capture.Head(), capture.Tail())
 
 	outcome := pool.OutcomeRecord{At: ended, LatencyMS: latencyMS, TTFTMS: ttftMS}
 	switch {
@@ -221,7 +231,8 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 		// The client hung up: neither success nor the model's fault.
 		s.Log.Info("client disconnected mid-stream",
 			"model", cand.ModelID, "protocol", spec.clientProto, "bytes", n)
-		return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS}
+		return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS,
+			usageTokens: usageTokens, usageKnown: usageKnown}
 	default:
 		outcome.Err = err.Error()
 	}
@@ -237,12 +248,13 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 		"ttft_ms", ttftMS,
 		"interrupted", err != nil)
 
-	return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS}
+	return commitResult{bytes: n, latencyMS: latencyMS, ttftMS: ttftMS,
+		usageTokens: usageTokens, usageKnown: usageKnown}
 }
 
 // finishRequest records the route decision, charges the client key and updates
 // metrics (FR-10.1, FR-11.2, FR-11.4).
-func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, failed bool) {
+func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, usage commitResult, failed bool) {
 	if s.RouteLog != nil {
 		s.RouteLog.Record(decision)
 	}
@@ -252,10 +264,20 @@ func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalB
 	}
 	if s.Keys != nil {
 		if key, ok := auth.KeyFrom(r.Context()); ok {
-			// Exact usage is unavailable on the pass-through path, so the count
-			// is a byte-based estimate; the admin view flags it as such.
-			tokens := int64(estimateTokens(int(totalBytes)))
-			s.Keys.Charge(key.ID, tokens, true, s.clock())
+			// Prefer what the upstream reported. The byte-based estimate exists
+			// for responses that carry no usage (streamed replies without
+			// stream_options.include_usage, relays that omit it, errors), and it
+			// over-counts by roughly 1.5x because HTTP framing, JSON keys and SSE
+			// event delimiters are not token text. Measuring that on a live
+			// deployment: a 299-byte request with a 959-byte response charged 314
+			// tokens against an actual 170. So the estimate is the fallback, not
+			// the default, and only days that include it are flagged as estimated
+			// in the admin view.
+			if usage.usageKnown && usage.usageTokens > 0 {
+				s.Keys.Charge(key.ID, usage.usageTokens, false, s.clock())
+			} else {
+				s.Keys.Charge(key.ID, int64(estimateTokens(int(totalBytes))), true, s.clock())
+			}
 		}
 	}
 	if failed {
