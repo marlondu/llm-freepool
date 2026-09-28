@@ -390,7 +390,95 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ---
 
-## 7. 故障排查（本次实测踩到的真实故障）
+## 7. 崩溃恢复与跨文件一致性
+
+这一节回答 FR-13.7 要求的那个问题：**一次崩溃之后，磁盘上可能出现哪些组合，各自会怎样，
+以及会不会自愈。** 结论先说：**单文件原子，跨文件不原子，而且跨文件不一致是设计而非缺陷
+——因为一次落盘只写一个面。**
+
+### 7.1 状态目录里每个文件是什么
+
+`/var/lib/llm-api-gateway/`（实测形态，2026-09-28）：
+
+| 文件 | 谁写 | 写入方式 | 丢失 / 损坏的后果 | 自愈路径 |
+|---|---|---|---|---|
+| `pool.json` | persist 任务（**冷面**） | 原子写 + 7 份备份 | 池的身份、能力、健康、`state` 全部丢失 | 读备份；仍不可读则**只告警并以空池继续**（NFR-2），下一次 `discover` 重建 |
+| `stats.json` | persist 任务（**热面**） | 原子写 + 7 份备份 | 全部统计与**熔断器**归零 | 读备份；仍不可读则**只告警**，用冷面启动（统计归零），见 §7.3 组合 2 |
+| `budget.json` | persist 任务 | 原子写 + 7 份备份 | 当日探测配额计数归零 → **当天可能探测超预算，会碰到真实额度** | 读备份；仍不可读则计数归零 |
+| `keys.json` | persist 任务 / 密钥管理面 | 原子写 + 7 份备份 | **拒绝启动**（刻意，见 §7.3 组合 4） | 报错里给出 `chown` 命令；修好后重启，或删除以零客户端密钥启动 |
+| `config.json` | 管理面保存 | 原子写，**带缩进**（人读） | 回到上一次保存的配置 | rename 原子，不存在"半份配置"；手改坏了会在校验阶段**拒绝启动** |
+| `admin-token` | 首次启动生成一次 | 一次性写入 | 重新生成 → 运维手上的旧令牌失效 | 从 `/etc/llm-api-gateway/env` 读取则完全不受影响（推荐做法） |
+| `gateway.lock` | 启动 / 退出 | 覆盖写 | 无 | 读方检查 PID 是否存活；下次启动覆盖 |
+| `events.jsonl` | 审计钩子（管理写操作） | **只追加**，非原子 | 崩溃留下半行 | 跳过该行并计入 `skipped`，API 与 CLI 都报出 |
+| `requests.jsonl` | 请求路径（缓冲，persist 落盘） | 只追加 | 同上 | 同上 |
+| `tasks.jsonl` | 调度任务 | 只追加 | 同上 | 同上 |
+| `backups/` | 每次覆盖前复制 | — | 无 | 每个状态文件保留最近 7 份 |
+
+### 7.2 原子性的确切边界
+
+- **单文件是原子的**：临时文件 → `fsync` → `rename` → `fsync` 目录。读者永远看到完整的旧
+  版本或完整的新版本，**不会看到半份**。这是 `internal/store` 的保证。
+- **跨文件不是原子的，也不追求原子**。因为一次 persist tick **只写一个面**：
+  - 冷面需要更新（发现、探测、状态迁移、运维操作）→ 写 `pool.json`，**并且**在同一次调用里
+    紧接着写 `stats.json`；
+  - 只有统计动了（每个请求）→ 只写 `stats.json`。
+- **两个面的写入顺序是"先冷后面"，这是有保证的，而且有测试钉住**：
+  `TestSavePoolWritesColdBeforeHot`（把热面路径堵住，断言冷面文件已经落盘）与
+  `TestSavePoolColdWriteFailurePreventsTheHotWrite`（把冷面路径堵住，断言热面**没有**被写）。
+  顺序反过来的话，崩在两次写之间会让**统计比身份活得更久**——一个已删除的模型可能带着
+  自己的统计复活。
+
+由此得到两条可以依赖的事实：
+
+- `stats.json` 的时间戳**经常比 `pool.json` 新**（安静 tick 只写热面）。这不是异常。
+- `stats.json` 也可能**比 `pool.json` 旧**（冷面写完、热面写失败或中途崩溃）。
+
+### 7.3 崩溃点 → 可能出现的组合 → 会怎样
+
+| # | 崩溃点 | 磁盘上的组合 | 后果 | 自愈 / 需要人做 |
+|---|---|---|---|---|
+| 1 | 冷面写完、热面未写 | 新身份 + 旧统计；新条目统计为 0；已删条目的统计残留 | 统计偏旧 | **自动**：合并时冷面没有的统计直接丢弃，冷面没有的热面记录不进入池；统计由后续请求自然重建 |
+| 2 | `stats.json` 丢失且无可用备份 | 池的身份/健康完整，**全部统计与熔断器归零** | **已跳闸（tripped）的模型重新成为路由候选**，会再失败几次才重新跳闸；成功率信号归零，路由权重回落到"最新" | **自动**（刻意选择：坏掉的统计不值得赔上整个池）。`journalctl` 里有 `pool statistics unreadable, continuing without them`；熔断由 `MinSamples` 重新触发 |
+| 3 | `budget.json` 丢失 | 探测配额计数归零 | **当天可能探测超预算，消耗真实上游额度** | 自动（计数从零重新累计）。**这是唯一一处一致性缺口会碰到钱**，所以 §7.4 把它列为已知缺口 |
+| 4 | `keys.json` 损坏或不可读 | 密钥集不可信 | **拒绝启动** | 人：按报错里的 `chown llm-gateway:llm-gateway .../keys.json` 修好，或删除以零密钥启动。**为什么这么严**：带着回滚的密钥集运行 = 备份之后撤销的密钥会复活。注意**从备份恢复也不算通过**——`store.Load` 回退成功时仍然返回错误，所以"悄悄回滚"不会发生 |
+| 5 | `config.json` 半写 | 不可能 | — | `rename` 是原子的。手工改坏 JSON 会在校验阶段拒绝启动，而不是静默用默认值 |
+| 6 | 三个 `.jsonl` 崩在半行 | 末尾一行不完整 | 该条记录丢失 | **自动**：跳过并计入 `skipped`；`gateway events/requests/tasks` 会打印 `warning: N unreadable line(s) skipped`，API 也有 `skipped` 字段 |
+| 7 | 轮转崩在 `rename` 之后、重新 `open` 之前 | 活动文件不存在 | 无 | **自动**：`Open` 重建活动文件；已轮转出去的文件仍可读 |
+| 8 | 服务与 CLI 同时写同一状态目录 | 两个写者 | **明确不支持** | 人：`lock` 文件只打印警告不阻止；`liveOwner` 会报 `another gateway is running…`，CLI 的改动只落盘不影响在服务的路由 |
+
+### 7.4 已知缺口（明确不做的事）
+
+- **两个面之间没有任何校验。** `pool.json` 和 `stats.json` 各带一个 `saved_at`，但**没有任何
+  代码比较它们**，也没有共享的 epoch、revision 或校验和。所以偏移**只能被容忍，不能被
+  检测**——§7.3 组合 1 和 2 之所以能自愈，正是因为不需要检测。缺口由
+  `TestNeitherPlaneCarriesAValidationStamp` 钉在测试里：它断言两个面仍然写 `saved_at`
+  （文档需要跟着更新时会失败），也断言一个 72 小时前的热面能被无声地读进来。
+  **什么时候该补**：D13 的阶段 B 触发条件之一就是"需要跨时间聚合"，那时偏移检测会比现在
+  便宜得多，因为已经有事务边界了。
+- **`config.json` 不在 persist 任务的路径里**：管理面保存是独立的一次原子写。它与池之间
+  没有任何一致性关系，也不该有。
+- **单写者假设**：没有文件锁。`gateway.lock` 是提示，不是互斥。
+
+### 7.5 怎么判断当前是否健康
+
+```bash
+# 部署后校验（含 state/events/tasks/trace 三项可写性与"无正文"检查）
+sudo bash ~/deploy/llm-gateway/deploy/verify.sh
+
+# 落盘是否在动：两个面的时间戳不同是正常的（一次只写一个面）
+sudo stat -c '%n  %y' /var/lib/llm-api-gateway/{pool,stats}.json
+
+# 有没有从备份恢复过（store.Load 回退成功时也会打这条）
+sudo journalctl -u llm-api-gateway --since today --no-pager \
+  | grep -E 'recovered from|unreadable|continuing without'
+
+# 三个历史文件里有多少行读不出来（崩溃缺口）
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events   -since 24h
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 24h
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks    -failed -since 168h
+```
+
+## 8. 故障排查（本次实测踩到的真实故障）
 
 | 症状（日志原文） | 根因 | 处置 |
 |---|---|---|
@@ -409,7 +497,7 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ---
 
-## 8. 安全现状与建议
+## 9. 安全现状与建议
 
 **已经做到的**（无需再动）：
 
@@ -449,12 +537,13 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ---
 
-## 9. 已知限制
+## 10. 已知限制
 
 - 目标机无 Go/Docker：升级必须走交叉编译（`make build` 的静态产物）；Docker 路径
   （`make docker`）未在该机验证。
 - 网关不终止 TLS：对外暴露必须配反代，或走 SSH 隧道。
-- `/admin/api/requests` 路由轨迹不持久化（内存环形缓冲），重启清空。
+- `/admin/api/requests` 的内存环（`security.route_log_size`，默认 200）重启清空；**落盘
+  轨迹不受影响**（见 §6.2），所以按 id / 模型 / 状态 / 时间的查询跨重启有效。
 - 静态二进制 + `-trimpath` 使崩溃栈不含路径信息（换来可复现构建与更小依赖面）。
 - 免费额度型源（如 ModelScope，`R6:source_free_tier`）超额后会失败；`R1/R2/R3`
   是价格为零的真免费。两者语义差别见 `docs/SOURCES.md` §5。
