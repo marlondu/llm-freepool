@@ -351,10 +351,17 @@ type persistedRevs struct {
 //
 // force is the shutdown path and always writes everything, so a clean stop
 // leaves a fully compacted state directory.
-func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, last *persistedRevs, log logger, force bool) uint64 {
+//
+// The error is returned as well as logged. Logging alone is what made the persist
+// job unable to report a failure: it logged and returned normally, so a state
+// write that failed was invisible to the run history (FR-7.6) — and a failed state
+// write is precisely the class of failure an operator most needs to find after a
+// weekend away. The scheduled caller propagates it; the one-shot callers log and
+// carry on, because failing a command that already did its work helps nobody.
+func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, last *persistedRevs, log logger, force bool) (uint64, error) {
 	rev, meta := p.Revision(), p.MetaRevision()
 	if !force && rev == last.all {
-		return rev
+		return rev, nil
 	}
 
 	coldStale := force || meta != last.meta
@@ -368,25 +375,35 @@ func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, last *persi
 	}
 	if err != nil {
 		log.Error("failed to persist pool", "err", err)
-		return rev
+		// The revision is deliberately not advanced, so the next tick retries
+		// instead of treating an unwritten state as saved.
+		return rev, err
 	}
 	// The budget is a handful of counters (167 bytes measured), so it is written
 	// whenever anything at all changed rather than tracked separately.
+	var budgetErr error
 	if err := st.Budget.SaveBudget(budget.Snapshot()); err != nil {
 		log.Error("failed to persist probe budget", "err", err)
+		budgetErr = err
 	}
 	last.all, last.meta = rev, meta
-	return rev
+	return rev, budgetErr
 }
 
 // persistKeys saves the client keys when they changed.
-func persistKeys(store *auth.Store) {
+//
+// It returns the error for the same reason persistState does: a key file that
+// failed to persist means a key revoked here still authenticates after a restart,
+// and that has to be visible in the run history rather than only in the log.
+func persistKeys(store *auth.Store) error {
 	if store.Len() == 0 {
-		return
+		return nil
 	}
 	if err := store.Save(); err != nil {
 		slog.Default().Error("failed to persist api keys", "err", err)
+		return err
 	}
+	return nil
 }
 
 // redactLabel strips anything credential-shaped out of a relay's self-reported
@@ -589,8 +606,6 @@ func cmdDiscover(args []string) error {
 		results = append(results, r)
 	}
 
-	persistState(paths, p, budget, &persistedRevs{}, log, true)
-
 	counts := p.CountByState()
 	if *jsonOut {
 		data, _ := json.MarshalIndent(map[string]any{
@@ -710,7 +725,8 @@ func cmdProbe(args []string) error {
 
 	report := pr.Run(ctx, probe.Options{Force: *force, Max: *max, SourceID: *sourceID})
 
-	persistState(paths, p, budget, &persistedRevs{}, log, true)
+	// The error is already logged inside; this one-shot caller has done its work.
+	_, _ = persistState(paths, p, budget, &persistedRevs{}, log, true)
 
 	if *jsonOut {
 		data, _ := json.MarshalIndent(report, "", "  ")
@@ -1522,15 +1538,18 @@ func cmdServe(args []string) error {
 	if err := scheduler.Add(sched.Job{
 		Name: "persist", Interval: currentCfg.PersistInterval(), RunOnStart: true,
 		Run: func(ctx context.Context) error {
-			persistState(paths, p, budget, &lastRev, log, false)
-			persistKeys(keysStore)
+			_, stateErr := persistState(paths, p, budget, &lastRev, log, false)
+			keysErr := persistKeys(keysStore)
 			// The trace is buffered rather than fsynced per request, so this is
 			// where it reaches the disk. Bounding the loss window to one persist
-			// interval is what makes that trade acceptable.
-			if err := traceStore.Flush(); err != nil {
-				log.Warn("flushing the request trace failed", "err", err)
+			// interval is what makes that trade acceptable. A failure is reported
+			// for the same reason: a trace that silently stops recording looks
+			// exactly like a trace with nothing to report.
+			traceErr := traceStore.Flush()
+			if traceErr != nil {
+				log.Warn("flushing the request trace failed", "err", traceErr)
 			}
-			return nil
+			return errors.Join(stateErr, keysErr, traceErr)
 		},
 	}); err != nil {
 		return err
@@ -1665,6 +1684,7 @@ func cmdServe(args []string) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	err = httpSrv.Shutdown(shutdownCtx)
-	persistState(paths, p, budget, &lastRev, log, true)
+	// Shutdown: the error is already logged and the process is on its way out.
+	_, _ = persistState(paths, p, budget, &lastRev, log, true)
 	return err
 }
