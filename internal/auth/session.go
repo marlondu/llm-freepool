@@ -22,10 +22,74 @@ const SessionTTL = 12 * time.Hour
 // ErrBadSession means a session cookie is missing, malformed, or expired.
 var ErrBadSession = errors.New("auth: invalid or expired session")
 
-// Sessions issues and verifies HMAC-signed session cookies (FR-9.5).
+// Principal is who a session belongs to (FR-14.4).
 //
-// The payload carries only an expiry and a nonce: everything else lives in the
-// admin request, so a stolen cookie grants console access but no credentials.
+// It carries the account's id and role, never its username. The cookie is a bearer
+// credential — whoever holds it has the session — so keeping personally
+// identifying data out of it costs nothing (the username is one store lookup away
+// where it is actually needed) and means a cookie captured off a plaintext
+// connection identifies a role rather than a person.
+//
+// Role here is a *claim made at login*, not authority. The role in a cookie can be
+// stale the moment an administrator demotes someone, so the admin surface
+// re-checks the account before honouring it; that check is what makes a demotion
+// or a disable take effect on the next request rather than at the next login
+// (FR-14.9, FR-14.10).
+type Principal struct {
+	// UserID is the account's stable id, empty for a token session.
+	UserID string
+	// Role is the role the session was issued with.
+	Role string
+	// Token marks a session issued against the static admin token rather than an
+	// account. Such a session has no UserID and is not subject to account state
+	// (FR-14.13).
+	Token bool
+	// Username is filled in by the caller that had the account store to resolve
+	// the id. It is never read from a cookie; it exists so the audit stream can
+	// record a name instead of a hash.
+	Username string
+}
+
+// Anonymous is a principal for a request with no session.
+var Anonymous = Principal{}
+
+// Named is a principal carrying a username. It exists for the audit stream, which
+// wants to record who rather than which id.
+func (p Principal) Named(username string) Principal {
+	p.Username = username
+	return p
+}
+
+// Username is the resolved account name, filled in by the caller that had the
+// store to resolve it. It is never read from a cookie.
+func (p Principal) String() string {
+	switch {
+	case p.UserID != "" && p.Username != "":
+		return "user:" + p.Username
+	case p.UserID != "":
+		return "user:" + p.UserID
+	case p.Token:
+		return "token"
+	default:
+		return "anonymous"
+	}
+}
+
+// Sessions issues and verifies HMAC-signed session cookies (FR-9.5, FR-14.4).
+//
+// The payload carries an expiry, a nonce and — for an account login — the account
+// id and role. Nothing else: no credential and no username, so a stolen cookie
+// grants console access but no secrets.
+//
+// Two payload shapes exist and both verify:
+//
+//	<expiry>.<nonce>.<signature>                      token session
+//	<expiry>.<nonce>.<userID>.<role>.<signature>      account session
+//
+// The short shape is the pre-T8 format and is still accepted, so upgrading does not
+// log every open console out. FR-14.13 requires the token channel to keep working
+// unchanged, and a cookie whose lifetime silently changed under it would be a
+// change in disguise.
 type Sessions struct {
 	secret []byte
 	ttl    time.Duration
@@ -44,37 +108,87 @@ func NewSessions(secret string, ttl time.Duration) *Sessions {
 // TTL reports the session lifetime.
 func (s *Sessions) TTL() time.Duration { return s.ttl }
 
-// Issue returns a signed cookie value valid for the configured TTL.
+// Issue returns a signed token-session cookie valid for the configured TTL.
 func (s *Sessions) Issue(now time.Time) (string, error) {
+	return s.IssueFor(now, Principal{Token: true})
+}
+
+// IssueFor returns a signed cookie value for a principal.
+//
+// A principal with no user id produces the short (token) shape, so the two call
+// sites stay honest: an account login cannot accidentally produce a session the
+// account system cannot revoke.
+func (s *Sessions) IssueFor(now time.Time, p Principal) (string, error) {
 	nonce := make([]byte, 12)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	payload := strconv.FormatInt(now.Add(s.ttl).Unix(), 10) + "." + hex.EncodeToString(nonce)
+	parts := []string{
+		strconv.FormatInt(now.Add(s.ttl).Unix(), 10),
+		hex.EncodeToString(nonce),
+	}
+	if p.UserID != "" {
+		if p.Role == "" {
+			// A session with an id and no role would authorise nothing and confuse
+			// every later reader. Refusing to mint it is cheaper than debugging it.
+			return "", errors.New("auth: an account session needs a role")
+		}
+		parts = append(parts, p.UserID, p.Role)
+	}
+	payload := strings.Join(parts, ".")
 	return payload + "." + s.sign(payload), nil
 }
 
 // Verify checks a cookie value's signature and expiry.
 func (s *Sessions) Verify(value string, now time.Time) error {
+	_, err := s.Parse(value, now)
+	return err
+}
+
+// Parse verifies a cookie value and reports who it belongs to.
+//
+// The signature covers every field before the last dot, so neither the role nor the
+// user id can be edited without invalidating the cookie. That is the whole security
+// argument for putting them in the payload at all: an unsigned role would be a
+// suggestion, and a role signed at login is at least a claim the server made.
+//
+// Every failure is ErrBadSession. Distinguishing "expired" from "forged" here would
+// tell an attacker holding a stolen cookie whether it is worth replaying, and the
+// caller has nothing useful to do differently.
+func (s *Sessions) Parse(value string, now time.Time) (Principal, error) {
 	if value == "" {
-		return ErrBadSession
+		return Anonymous, ErrBadSession
 	}
 	parts := strings.Split(value, ".")
-	if len(parts) != 3 {
-		return ErrBadSession
+	// 3 parts: expiry, nonce, signature. 5: expiry, nonce, user id, role, signature.
+	var signed, sig string
+	var p Principal
+	switch len(parts) {
+	case 3:
+		signed = strings.Join(parts[:2], ".")
+		sig = parts[2]
+		p = Principal{Token: true}
+	case 5:
+		signed = strings.Join(parts[:4], ".")
+		sig = parts[4]
+		if parts[2] == "" || parts[3] == "" {
+			return Anonymous, ErrBadSession
+		}
+		p = Principal{UserID: parts[2], Role: parts[3]}
+	default:
+		return Anonymous, ErrBadSession
 	}
-	payload := parts[0] + "." + parts[1]
-	if !hmac.Equal([]byte(parts[2]), []byte(s.sign(payload))) {
-		return ErrBadSession
+	if !hmac.Equal([]byte(sig), []byte(s.sign(signed))) {
+		return Anonymous, ErrBadSession
 	}
 	expiry, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil {
-		return ErrBadSession
+		return Anonymous, ErrBadSession
 	}
 	if now.Unix() > expiry {
-		return ErrBadSession
+		return Anonymous, ErrBadSession
 	}
-	return nil
+	return p, nil
 }
 
 func (s *Sessions) sign(payload string) string {
@@ -82,40 +196,6 @@ func (s *Sessions) sign(payload string) string {
 	mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
-
-// SessionUser returns the user name carried by a session cookie value.
-//
-// It exists for the audit trail's benefit (FR-14.11) and deliberately does not
-// verify anything: it reads the claim, and Principal's caller has already
-// established that the cookie is authentic. Reading a claim from an unverified
-// cookie is fine here *because* of that, which is why this is not a general
-// helper — for anything that grants access, Verify is the only way in.
-//
-// Until accounts exist (T8) no session carries a user, so the answer is always
-// false and Principal falls back to the plain "session" label. Keeping the
-// fallback means the audit format does not change shape when T8 lands.
-func SessionUser(value string) (string, bool) {
-	parts := strings.Split(value, ".")
-	if len(parts) != 3 {
-		return "", false
-	}
-	// The payload is "<expiry>.<nonce>" today and "<expiry>.<nonce>.<user>" once
-	// T8 adds the claim, so the user would arrive as a fourth field. Rather than
-	// guess that layout here, look for a recognisable user field among the
-	// dot-separated components.
-	for _, part := range parts[1:] {
-		if strings.HasPrefix(part, SessionUserClaim+"=") {
-			name := strings.TrimPrefix(part, SessionUserClaim+"=")
-			if name != "" {
-				return name, true
-			}
-		}
-	}
-	return "", false
-}
-
-// SessionUserClaim is the payload key T8 will use for the session's user name.
-const SessionUserClaim = "u"
 
 // AdminAuth guards the management surface (FR-10.7).
 type AdminAuth struct {
@@ -164,29 +244,42 @@ func (a *AdminAuth) Authorized(r *http.Request, now time.Time, write bool) error
 	return nil
 }
 
+// SessionPrincipal reports who a request's session belongs to, and whether it had
+// one at all.
+//
+// A bearer credential is reported as a token session without consulting the
+// payload: a wrong token is still a token as far as this function is concerned, and
+// that is exactly what makes the pair of audit records worth having — the server
+// genuinely cannot tell a guessed token from the real one.
+func (a *AdminAuth) SessionPrincipal(r *http.Request) (Principal, bool) {
+	if bearerToken(r) != "" {
+		return Principal{Token: true}, true
+	}
+	cookie, err := r.Cookie(SessionCookie)
+	if err != nil || cookie.Value == "" {
+		return Anonymous, false
+	}
+	p, err := a.Sessions.Parse(cookie.Value, time.Now())
+	if err != nil {
+		return Anonymous, false
+	}
+	return p, true
+}
+
 // Principal labels who is making a request, for the audit stream (FR-14.11).
 //
-// It returns a label, never the credential: recording the admin token or a
-// session cookie in an audit file would put a live secret on disk in a file that
-// operators read, grep and copy around. "token" and "session" are enough to
-// answer "was this a script or a person?", and once accounts exist (T8) the
-// session case becomes "user:<name>" from the session payload — the only place
-// that changes is here.
+// It returns a label, never the credential: recording the admin token or a session
+// cookie in an audit file would put a live secret on disk in a file that operators
+// read, grep and copy around.
 //
 // An unauthenticated request is labelled "anonymous", which is the interesting
-// case for an audit trail: a denied write by an anonymous caller is the signal
-// that a credential is being guessed.
+// case for an audit trail: a denied write by an anonymous caller is the signal that
+// a credential is being guessed.
 func (a *AdminAuth) Principal(r *http.Request) string {
-	if bearerToken(r) != "" {
-		return "token"
+	if p, ok := a.SessionPrincipal(r); ok {
+		return p.String()
 	}
-	if cookie, err := r.Cookie(SessionCookie); err == nil && cookie.Value != "" {
-		if user, ok := SessionUser(cookie.Value); ok {
-			return "user:" + user
-		}
-		return "session"
-	}
-	return "anonymous"
+	return Anonymous.String()
 }
 
 // CSRFHeader must be present on state-changing admin requests, which stops

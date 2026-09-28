@@ -152,6 +152,19 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 				s.audit(r, adminAuth, nil)
 				return
 			}
+			// The session verified; now check the account behind it still exists and
+			// is enabled. Without this, a disable or a demotion would only take
+			// effect at the next login — up to twelve hours later (FR-14.10).
+			if p, ok := adminAuth.SessionPrincipal(r); ok {
+				if err := s.accountUsable(p); err != nil {
+					s.logger().Info("session rejected: account no longer usable",
+						"user_id", p.UserID, "err", err)
+					writeError(w, http.StatusUnauthorized, "unauthorized",
+						"this account is no longer enabled")
+					s.audit(r, adminAuth, nil)
+					return
+				}
+			}
 			if !write {
 				h(w, r)
 				return
