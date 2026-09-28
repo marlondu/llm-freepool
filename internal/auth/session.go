@@ -48,6 +48,15 @@ type Principal struct {
 	// the id. It is never read from a cookie; it exists so the audit stream can
 	// record a name instead of a hash.
 	Username string
+	// Epoch is the account's session epoch at the moment the session was issued.
+	//
+	// A signed cookie cannot be forged, which is the usual objection to stateless
+	// sessions: it also means one cannot be *revoked*. Carrying the epoch makes it
+	// revocable in one comparison — changing a password bumps the account's epoch
+	// and every session issued under the old one stops working, without a server-side
+	// session store to consult (FR-14.10). A token session has no epoch and is not
+	// checked against one.
+	Epoch int
 }
 
 // Anonymous is a principal for a request with no session.
@@ -83,13 +92,16 @@ func (p Principal) String() string {
 //
 // Two payload shapes exist and both verify:
 //
-//	<expiry>.<nonce>.<signature>                      token session
-//	<expiry>.<nonce>.<userID>.<role>.<signature>      account session
+//	<expiry>.<nonce>.<signature>                          token session
+//	<expiry>.<nonce>.<userID>.<role>.<sig>                account session, no epoch
+//	<expiry>.<nonce>.<userID>.<role>.<epoch>.<signature>  account session
 //
-// The short shape is the pre-T8 format and is still accepted, so upgrading does not
-// log every open console out. FR-14.13 requires the token channel to keep working
-// unchanged, and a cookie whose lifetime silently changed under it would be a
-// change in disguise.
+// The shorter shapes are still accepted. The three-part one is the pre-T8 format,
+// and keeping it means upgrading does not log every open console out — FR-14.13
+// requires the token channel to keep working unchanged, and a cookie whose lifetime
+// silently changed under it would be a change in disguise. The five-part one is the
+// brief T8 shape; it is accepted with epoch 0, which is correct for an account whose
+// epoch has never been bumped.
 type Sessions struct {
 	secret []byte
 	ttl    time.Duration
@@ -133,7 +145,7 @@ func (s *Sessions) IssueFor(now time.Time, p Principal) (string, error) {
 			// every later reader. Refusing to mint it is cheaper than debugging it.
 			return "", errors.New("auth: an account session needs a role")
 		}
-		parts = append(parts, p.UserID, p.Role)
+		parts = append(parts, p.UserID, p.Role, strconv.Itoa(p.Epoch))
 	}
 	payload := strings.Join(parts, ".")
 	return payload + "." + s.sign(payload), nil
@@ -168,13 +180,24 @@ func (s *Sessions) Parse(value string, now time.Time) (Principal, error) {
 		signed = strings.Join(parts[:2], ".")
 		sig = parts[2]
 		p = Principal{Token: true}
-	case 5:
-		signed = strings.Join(parts[:4], ".")
-		sig = parts[4]
+	case 5, 6:
+		fields := 4
+		if len(parts) == 6 {
+			fields = 5
+		}
+		signed = strings.Join(parts[:fields], ".")
+		sig = parts[fields]
 		if parts[2] == "" || parts[3] == "" {
 			return Anonymous, ErrBadSession
 		}
 		p = Principal{UserID: parts[2], Role: parts[3]}
+		if len(parts) == 6 {
+			epoch, err := strconv.Atoi(parts[4])
+			if err != nil || epoch < 0 {
+				return Anonymous, ErrBadSession
+			}
+			p.Epoch = epoch
+		}
 	default:
 		return Anonymous, ErrBadSession
 	}

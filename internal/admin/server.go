@@ -155,13 +155,25 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 			// The session verified; now check the account behind it still exists and
 			// is enabled. Without this, a disable or a demotion would only take
 			// effect at the next login — up to twelve hours later (FR-14.10).
-			if p, ok := adminAuth.SessionPrincipal(r); ok {
+			p, hasPrincipal := adminAuth.SessionPrincipal(r)
+			if hasPrincipal {
 				if err := s.accountUsable(p); err != nil {
 					s.logger().Info("session rejected: account no longer usable",
 						"user_id", p.UserID, "err", err)
 					writeError(w, http.StatusUnauthorized, "unauthorized",
 						"this account is no longer enabled")
 					s.audit(r, adminAuth, nil)
+					return
+				}
+				// FR-14.3: an account whose password was never chosen by a person may
+				// only change it. The gate is an allowlist of two paths, so a route
+				// added later is refused until someone deliberately opens it.
+				if s.gateForcedChange(p, r) {
+					s.logger().Info("request gated: password change required",
+						"user_id", p.UserID, "path", r.URL.Path)
+					writeError(w, http.StatusForbidden, "password_change_required",
+						forcedChangeRefused)
+					s.audit(r, adminAuth, &auditOutcome{status: http.StatusForbidden})
 					return
 				}
 			}
@@ -178,6 +190,11 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 
 	read := func(h http.HandlerFunc) http.HandlerFunc { return guard(false, h) }
 	write := func(h http.HandlerFunc) http.HandlerFunc { return guard(true, h) }
+
+	// The one endpoint a forced-change account may reach (FR-14.3). It is a real
+	// route rather than part of the guard, because the guard's job is to decide
+	// whether a given request is allowed through, not to invent endpoints.
+	mux.HandleFunc("POST "+passwordPath, write(s.handlePasswordChange(adminAuth)))
 
 	mux.HandleFunc("GET /admin/api/status", read(s.handleStatus))
 

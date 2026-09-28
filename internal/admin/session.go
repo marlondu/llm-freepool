@@ -2,7 +2,6 @@ package admin
 
 import (
 	"crypto/subtle"
-	"errors"
 	"net/http"
 	"time"
 
@@ -108,9 +107,13 @@ func (s *Server) loginWithPassword(w http.ResponseWriter, r *http.Request, admin
 		// over a bookkeeping write.
 		s.logger().Warn("could not record the login time", "user", user.Username, "err", err)
 	}
+	// The epoch travels with the session. Leaving it at zero would mint a session
+	// that is stale the moment the account has ever changed its password — which is
+	// every account, after its first change.
 	s.issueSession(w, r, adminAuth, auth.Principal{
 		UserID: user.ID,
 		Role:   string(user.Role),
+		Epoch:  user.SessionEpoch,
 	}, "password")
 }
 
@@ -185,44 +188,21 @@ func adminTokenFromRequest(r *http.Request) string {
 	return body.Token
 }
 
-// errNoAccount is returned when an account session is used and the directory no
-// longer knows the account.
-var errNoAccount = errors.New("admin: the account behind this session is gone")
-
 // accountUsable reports whether a session principal may still act.
 //
 // The cookie's own claims are not enough: a role is a statement about the moment of
-// login, and an administrator can demote or disable an account afterwards. Without
-// this check a demotion would take up to twelve hours to have any effect, and
-// "disable this account" would be a suggestion (FR-14.9, FR-14.10).
+// login, and an administrator can demote or disable an account afterwards. The
+// epoch check adds the other half — a password change bumps the account's epoch, so
+// sessions issued under the old password stop working without a server-side session
+// store (FR-14.9, FR-14.10).
 //
 // A token session is always usable: it has no account, and FR-14.13 requires that
-// channel to keep working.
+// channel to keep working even when every account is disabled.
 func (s *Server) accountUsable(p auth.Principal) error {
 	if p.Token || p.UserID == "" || s.Accounts == nil {
 		return nil
 	}
-	user, err := s.Accounts.GetByID(p.UserID)
-	if err != nil {
-		return errNoAccount
-	}
-	if !user.Active() {
-		return errNoAccount
-	}
-	return nil
-}
-
-// accountRole resolves the authoritative role for a session, preferring the store
-// over the cookie's claim. It returns an empty string for a token session.
-func (s *Server) accountRole(p auth.Principal) string {
-	if p.UserID == "" || s.Accounts == nil {
-		return ""
-	}
-	user, err := s.Accounts.GetByID(p.UserID)
-	if err != nil {
-		return ""
-	}
-	return string(user.Role)
+	return s.Accounts.Usable(p.UserID, p.Epoch)
 }
 
 // nopWriter lets decodeJSON run without a real ResponseWriter: the login body is

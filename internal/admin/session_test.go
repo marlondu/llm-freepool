@@ -119,8 +119,8 @@ func TestLoginWithPassword(t *testing.T) {
 		t.Fatalf("password login = %d (body %s)", rec.Code, rec.Body.String())
 	}
 	cookie := sessionCookie(t, rec)
-	if strings.Count(cookie.Value, ".") != 4 {
-		t.Errorf("account session = %q, want five parts carrying the id and role", cookie.Value)
+	if strings.Count(cookie.Value, ".") != 5 {
+		t.Errorf("account session = %q, want six parts carrying the id, role and epoch", cookie.Value)
 	}
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {

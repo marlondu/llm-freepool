@@ -44,8 +44,8 @@ func TestAccountSessionCarriesIDAndRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IssueFor: %v", err)
 	}
-	if strings.Count(value, ".") != 4 {
-		t.Fatalf("account session = %q, want five parts", value)
+	if strings.Count(value, ".") != 5 {
+		t.Fatalf("account session = %q, want six parts carrying id, role and epoch", value)
 	}
 	p, err := s.Parse(value, now)
 	if err != nil {
@@ -66,6 +66,70 @@ func TestAccountSessionCarriesIDAndRole(t *testing.T) {
 	// With a name resolved, the label prefers the name.
 	if got := p.Named("alice").String(); got != "user:alice" {
 		t.Errorf("Named().String() = %q, want user:alice", got)
+	}
+}
+
+// TestEpochRoundTrips is what makes a stateless session revocable: the epoch the
+// account had when the cookie was minted must come back out of it.
+func TestEpochRoundTrips(t *testing.T) {
+	now := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	s := NewSessions("token-secret", time.Hour)
+	for _, epoch := range []int{0, 1, 7, 4294967296} {
+		value, err := s.IssueFor(now, Principal{UserID: "usr_abc", Role: "admin", Epoch: epoch})
+		if err != nil {
+			t.Fatalf("IssueFor(epoch=%d): %v", epoch, err)
+		}
+		p, err := s.Parse(value, now)
+		if err != nil {
+			t.Fatalf("Parse(epoch=%d): %v", epoch, err)
+		}
+		if p.Epoch != epoch {
+			t.Errorf("epoch = %d, want %d", p.Epoch, epoch)
+		}
+	}
+}
+
+// TestEpochCannotBeTampered: bumping the epoch server-side has to actually
+// invalidate the cookie, so the epoch must be inside the signature.
+func TestEpochCannotBeTampered(t *testing.T) {
+	now := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	s := NewSessions("token-secret", time.Hour)
+	value, err := s.IssueFor(now, Principal{UserID: "usr_abc", Role: "user", Epoch: 0})
+	if err != nil {
+		t.Fatalf("IssueFor: %v", err)
+	}
+	parts := strings.Split(value, ".")
+	// Claim a higher epoch while keeping the old signature.
+	forged := strings.Join([]string{parts[0], parts[1], parts[2], parts[3], "999", parts[5]}, ".")
+	if _, err := s.Parse(forged, now); err == nil {
+		t.Error("a cookie with a rewritten epoch verified; bumping the epoch would revoke nothing")
+	}
+	// A negative or non-numeric epoch is malformed, not "epoch 0".
+	for _, bad := range []string{"-1", "abc"} {
+		attempt := strings.Join([]string{parts[0], parts[1], parts[2], parts[3], bad, parts[5]}, ".")
+		if _, err := s.Parse(attempt, now); err == nil {
+			t.Errorf("an epoch of %q was accepted", bad)
+		}
+	}
+}
+
+// TestFivePartAccountSessionIsAccepted: the brief T8 shape must keep verifying with
+// epoch 0, so a cookie minted between T8 and T7 is not a logout.
+func TestFivePartAccountSessionIsAccepted(t *testing.T) {
+	now := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	s := NewSessions("token-secret", time.Hour)
+	payload := strconv.FormatInt(now.Add(time.Hour).Unix(), 10) + ".0011223344.usr_abc.user"
+	legacy := payload + "." + s.sign(payload)
+
+	p, err := s.Parse(legacy, now)
+	if err != nil {
+		t.Fatalf("a five-part session was rejected: %v", err)
+	}
+	if p.UserID != "usr_abc" || p.Role != "user" {
+		t.Errorf("parsed %+v, want usr_abc/user", p)
+	}
+	if p.Epoch != 0 {
+		t.Errorf("epoch = %d, want 0 for the epoch-less shape", p.Epoch)
 	}
 }
 

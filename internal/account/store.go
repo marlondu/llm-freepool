@@ -64,6 +64,26 @@ type User struct {
 
 	// PasswordHash is `pbkdf2-sha256$<iterations>$<salt>$<hash>`.
 	PasswordHash string `json:"password_hash"`
+
+	// MustChangePassword marks an account that has to set its own password before
+	// it can do anything else (FR-14.3). It is set on the bootstrapped first
+	// administrator, whose password was printed to a log rather than chosen by
+	// anyone, and cleared by the change itself.
+	//
+	// While it is set, the admin surface answers everything except the
+	// password-change endpoint and logout with 403. A field in the account is the
+	// only place this can live: the state has to survive a restart, or a gateway
+	// bounce would hand the account unrestricted access.
+	MustChangePassword bool `json:"must_change_password,omitempty"`
+
+	// SessionEpoch is bumped whenever the password changes. Sessions carry the epoch
+	// they were issued under, so a bump invalidates every one of them at once.
+	//
+	// This is why a stateless HMAC session can still be revoked: the signature makes
+	// the cookie unforgeable, and the epoch makes it revocable. Without it,
+	// "change my password" would leave a stolen cookie working for the rest of its
+	// twelve hours (FR-14.10).
+	SessionEpoch int `json:"session_epoch,omitempty"`
 }
 
 // Active reports whether the account may authenticate.
@@ -84,6 +104,10 @@ type View struct {
 	Status      Status     `json:"status"`
 	CreatedAt   time.Time  `json:"created_at"`
 	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
+	// MustChangePassword tells the console to show only the change-password page
+	// (FR-14.12). The server enforces the same rule; this is so the console does not
+	// render a dozen controls that will all be refused.
+	MustChangePassword bool `json:"must_change_password,omitempty"`
 }
 
 // View strips the password hash.
@@ -91,6 +115,7 @@ func (u User) View() View {
 	return View{
 		ID: u.ID, Username: u.Username, Role: u.Role, Status: u.Status,
 		CreatedAt: u.CreatedAt, LastLoginAt: u.LastLoginAt,
+		MustChangePassword: u.MustChangePassword,
 	}
 }
 
@@ -352,7 +377,46 @@ func (s *Store) MarkLogin(username string) error {
 }
 
 // SetPassword replaces an account's password.
+//
+// It does not bump the session epoch: an administrator resetting somebody's
+// password is not the same event as that person changing it, and the
+// administrator may well be doing it precisely because the account's sessions are
+// suspect — silently keeping them alive would defeat the point. Use ChangePassword
+// for the self-service case.
 func (s *Store) SetPassword(username, password string) error {
+	return s.setPassword(username, password, false)
+}
+
+// ChangePassword is the self-service change: it sets the password, clears
+// MustChangePassword and bumps the session epoch so that every session issued under
+// the old password stops working, including the one making the request (FR-14.3,
+// FR-14.10).
+func (s *Store) ChangePassword(username, current, next string) error {
+	if !VerifyPassword(s.hashFor(username), current) {
+		// The caller supplies the current password, so a wrong one here is a real
+		// failure and not an authentication question: report it as such.
+		return ErrPasswordMismatch
+	}
+	return s.setPassword(username, next, true)
+}
+
+// ErrPasswordMismatch is returned when the current password is wrong.
+var ErrPasswordMismatch = errors.New("account: the current password is not correct")
+
+func (s *Store) hashFor(username string) string {
+	key, err := NormaliseUsername(username)
+	if err != nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u, ok := s.users[key]; ok {
+		return u.PasswordHash
+	}
+	return ""
+}
+
+func (s *Store) setPassword(username, password string, bumpEpoch bool) error {
 	key, err := NormaliseUsername(username)
 	if err != nil {
 		return ErrNotFound
@@ -368,7 +432,56 @@ func (s *Store) SetPassword(username, password string) error {
 		return ErrNotFound
 	}
 	u.PasswordHash = hash
+	u.MustChangePassword = false
+	if bumpEpoch {
+		u.SessionEpoch++
+	}
 	return nil
+}
+
+// Usable reports whether a session issued under the given epoch may still act.
+//
+// The epoch check is what makes a stateless session revocable: a cookie is signed so
+// it cannot be forged, and every session carries the epoch it was minted under, so
+// bumping the account's epoch invalidates all of them at once.
+func (s *Store) Usable(userID string, epoch int) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.users {
+		if u.ID != userID {
+			continue
+		}
+		if !u.Active() {
+			return ErrNotActive
+		}
+		if u.SessionEpoch != epoch {
+			return ErrSessionStale
+		}
+		return nil
+	}
+	return ErrNotFound
+}
+
+// Reasons an account session is refused. They are distinct values so the audit log
+// can say why, while the HTTP layer still answers with one message.
+var (
+	// ErrNotActive means the account is disabled (FR-14.9).
+	ErrNotActive = errors.New("account: the account is not active")
+	// ErrSessionStale means the session predates a password change (FR-14.10).
+	ErrSessionStale = errors.New("account: the session predates a credential change")
+)
+
+// NeedsPasswordChange reports whether an account must set its own password before
+// it can do anything else.
+func (s *Store) NeedsPasswordChange(userID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.users {
+		if u.ID == userID {
+			return u.MustChangePassword
+		}
+	}
+	return false
 }
 
 // SetStatus enables or disables an account.

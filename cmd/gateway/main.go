@@ -1378,6 +1378,38 @@ func cmdServe(args []string) error {
 		log.Info("accounts loaded", "users", accounts.Len(), "admins", countAdmins(accounts),
 			"path", account.DefaultPath(cfg.StateDir))
 	}
+
+	// Mint the first administrator if there is none (FR-14.3). Idempotent: a
+	// directory that already has an active admin is left alone, which is what makes
+	// it safe to run on every start.
+	boot, err := accounts.Bootstrap()
+	if err != nil {
+		return fmt.Errorf("bootstrap the first administrator: %w", err)
+	}
+	if boot.Created {
+		// The password is printed exactly once, here. It is never stored — only its
+		// PBKDF2 hash is — so no restart can reprint it, and there is nothing to
+		// rotate except by this account changing it. A restart before the operator
+		// reads the log therefore loses the password; the token channel is the way
+		// back in, and the operator can then run `accounts` to set a new one.
+		//
+		// The warning lines are what an operator actually greps for, so the value is
+		// repeated there rather than only in a pretty table nobody scrolls to.
+		log.Warn("=" + strings.Repeat("=", 66))
+		log.Warn("INITIAL ADMINISTRATOR CREATED — this password is shown ONCE and is not stored",
+			"username", boot.User.Username, "id", boot.User.ID)
+		log.Warn("password: "+boot.Password, "username", boot.User.Username)
+		log.Warn("You must change it at your first login; until then only the password "+
+			"endpoint and logout are available.", "username", boot.User.Username)
+		log.Warn("If you lose it, the admin token (GW_ADMIN_TOKEN) still works.")
+		log.Warn("=" + strings.Repeat("=", 66))
+		if err := accounts.Save(); err != nil {
+			// A password that was printed but not persisted is the worst outcome: the
+			// log now holds a credential nobody can use. Refusing to continue makes
+			// that visible immediately instead of at the operator's next login.
+			return fmt.Errorf("persist the bootstrapped administrator: %w", err)
+		}
+	}
 	// Record this process as the state owner, so CLI commands can tell that a
 	// live server holds the pool.
 	if pid, busy := liveOwner(cfg.StateDir); busy {
