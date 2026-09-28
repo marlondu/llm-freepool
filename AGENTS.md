@@ -35,6 +35,7 @@ internal/anthropic/   Anthropic Messages 协议：wire 类型、解析、校验�
 internal/translate/   OpenAI ↔ Anthropic 双向翻译：请求/响应/SSE/工具调用/用量
 internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
 internal/config/      config.json 加载、默认值、校验、环境变量覆盖
+internal/account/     账户实体与口令哈希：PBKDF2-SHA256 210k、独立盐、弱口令拒绝（FR-14.1/14.2）
 internal/journal/     append-only 轮转日志的文件机制：轮转/过期/torn line 容错/时间检索
 internal/eventlog/    管理写操作审计流：journal 之上的类型层（FR-13.3、FR-14.11）
 internal/routes/      路由决策：内存环 + 落盘请求轨迹（FR-13.4，7 天保留）

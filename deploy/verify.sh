@@ -317,7 +317,7 @@ fi
 
 echo
 echo "== state =="
-for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl tasks.jsonl admin-token; do
+for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl tasks.jsonl users.json admin-token; do
   if [[ -e "$STATE/$f" ]]; then
     pass "state/$f" "$(stat -c '%a %U:%G' "$STATE/$f")"
   else

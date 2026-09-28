@@ -36,7 +36,7 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
     env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
 /var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
-    pool.json  stats.json  keys.json  budget.json
+    pool.json  stats.json  keys.json  budget.json  users.json
     events.jsonl  requests.jsonl  tasks.jsonl
     gateway.lock  backups/
 /etc/systemd/system/llm-api-gateway.service
@@ -408,6 +408,7 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 | `keys.json` | persist 任务 / 密钥管理面 | 原子写 + 7 份备份 | **拒绝启动**（刻意，见 §7.3 组合 4） | 报错里给出 `chown` 命令；修好后重启，或删除以零客户端密钥启动 |
 | `config.json` | 管理面保存 | 原子写，**带缩进**（人读） | 回到上一次保存的配置 | rename 原子，不存在"半份配置"；手改坏了会在校验阶段**拒绝启动** |
 | `admin-token` | 首次启动生成一次 | 一次性写入 | 重新生成 → 运维手上的旧令牌失效 | 从 `/etc/llm-api-gateway/env` 读取则完全不受影响（推荐做法） |
+| `users.json` | persist 任务 / 用户管理面 | 原子写 + 7 份备份 | **拒绝启动**：谁持有 admin 角色必须已知 | 报错里给出 `chown` 命令。**不要删它来绕过**——那会丢掉全部账户，T7 落地后网关还会**新建一个 admin**，那是提权而不是修复 |
 | `gateway.lock` | 启动 / 退出 | 覆盖写 | 无 | 读方检查 PID 是否存活；下次启动覆盖 |
 | `events.jsonl` | 审计钩子（管理写操作） | **只追加**，非原子 | 崩溃留下半行 | 跳过该行并计入 `skipped`，API 与 CLI 都报出 |
 | `requests.jsonl` | 请求路径（缓冲，persist 落盘） | 只追加 | 同上 | 同上 |

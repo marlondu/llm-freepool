@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/admin"
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/buildinfo"
@@ -74,6 +75,41 @@ commands:
   version      print the build identity (release, commit, go version)
 
 run "gateway <command> -h" for the flags of a command.`
+
+// accountsLoadError explains a fatal account-directory load failure.
+//
+// The wording matters more here than for most startup errors: the operator is being
+// told to go edit a file by hand, and the file holds password hashes. What they must
+// not do is delete it to "get unstuck" — that discards every account, and with T7 in
+// place the gateway would then mint a *new* administrator, which is a privilege
+// change disguised as a fix.
+func accountsLoadError(err error, stateDir string) error {
+	owner := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if info, statErr := os.Stat(stateDir); statErr == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			owner = fmt.Sprintf("%d:%d", st.Uid, st.Gid)
+		}
+	}
+	return fmt.Errorf("load accounts: %w\n"+
+		"  refusing to start: the user directory is unreadable, and who holds the admin role must be known\n"+
+		"  do NOT delete users.json to get past this — that discards every account, and the gateway will\n"+
+		"  then create a new administrator, which is a privilege change rather than a fix\n"+
+		"  check the file (owner must be the service user, mode 0600), or restore it from backups/:\n"+
+		"    chown %s %s/users.json\n"+
+		"  then: systemctl restart %s",
+		err, owner, stateDir, serviceUnitName)
+}
+
+// countAdmins reports how many active administrators exist, for the startup line.
+func countAdmins(s *account.Store) int {
+	n := 0
+	for _, u := range s.List() {
+		if u.Role == account.RoleAdmin && u.Status == account.StatusActive {
+			n++
+		}
+	}
+	return n
+}
 
 // keysLoadError explains a fatal client-key load failure.
 //
@@ -1324,6 +1360,24 @@ func cmdServe(args []string) error {
 	if err := keysStore.Load(); err != nil {
 		return keysLoadError(err, cfg.StateDir)
 	}
+
+	// The account directory (FR-14.1). A missing file is normal — the first run has
+	// no accounts, and T7 mints the initial administrator — but a *corrupt* one is
+	// fatal, for the same reason the key file is: a directory that cannot be read
+	// leaves the set of administrators unknown, and continuing would either lock
+	// everyone out or, once T7 lands, mint a second admin next to the ones already
+	// there. Both are worse than refusing to start with a message naming the file.
+	accounts := account.New(account.DefaultPath(cfg.StateDir))
+	if err := accounts.Load(); err != nil {
+		return accountsLoadError(err, cfg.StateDir)
+	}
+	if accounts.Len() == 0 {
+		log.Info("no accounts yet; the admin token is the only way in until one is created",
+			"path", account.DefaultPath(cfg.StateDir))
+	} else {
+		log.Info("accounts loaded", "users", accounts.Len(), "admins", countAdmins(accounts),
+			"path", account.DefaultPath(cfg.StateDir))
+	}
 	// Record this process as the state owner, so CLI commands can tell that a
 	// live server holds the pool.
 	if pid, busy := liveOwner(cfg.StateDir); busy {
@@ -1621,6 +1675,7 @@ func cmdServe(args []string) error {
 	}
 
 	adminSrv = &admin.Server{
+		Accounts:     accounts,
 		GetConfig:    getConfig,
 		UpdateConfig: updateConfig,
 		Ops:          ops,

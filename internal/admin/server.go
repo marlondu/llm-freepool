@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/metrics"
@@ -88,6 +89,13 @@ type Server struct {
 
 	// Registry exposes redacted upstream key state (FR-8.2).
 	Registry *upstream.Registry
+
+	// Accounts is the user directory (FR-14.1). T6 wires it; T7 adds the
+	// bootstrap and T8 the login, so nothing reads it over HTTP yet. It is a field
+	// rather than a constructor argument because the admin surface is assembled in
+	// one place and every test that does not care about accounts should not have to
+	// build one.
+	Accounts *account.Store
 
 	// Events is the management audit stream (FR-14.11, FR-13.3). Nil disables
 	// auditing; every write still succeeds, it is simply not recorded. That is

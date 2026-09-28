@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/eventlog"
@@ -122,6 +123,21 @@ type JobHistoryStore interface {
 }
 
 var _ JobHistoryStore = (*sched.HistoryStore)(nil)
+
+// UserStore is the account directory (FR-14.1, FR-13.1).
+//
+// It is declared here for the same reason as the histories: the admin surface and
+// the login path depend on the *operations*, not on the file layout, and the hash
+// format is internal/account's business. A future backend would satisfy this
+// interface without a caller above cmd/gateway changing.
+type UserStore interface {
+	Load() error
+	Save() error
+	Verify(username, password string) (account.User, error)
+	List() []account.View
+}
+
+var _ UserStore = (*account.Store)(nil)
 
 // Files is the default, file-backed implementation of every interface here. It
 // is the only implementation today and the reference for any future backend: a
