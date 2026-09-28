@@ -620,6 +620,47 @@ func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleKeyDelete removes a key permanently.
+//
+// It is a separate endpoint from DELETE /admin/api/keys/{id}, which keeps
+// revoking (disabling) the key. That split is deliberate: revoke is reversible
+// and keeps the usage history, delete is neither, and silently turning a
+// documented "delete" into a "disable" would make a console button mean two
+// different things depending on which version shipped it. POST mirrors
+// /admin/api/sources/delete, the existing pattern for destructive actions.
+func (s *Server) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+			return
+		}
+		id = req.ID
+	}
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	// Report what is being destroyed first, so the caller can see the usage that
+	// goes with it.
+	if v, ok := s.Keys.Get(id); ok {
+		s.logger().Info("client key deleted",
+			"id", v.ID, "label", v.Label,
+			"usage_requests", v.Usage.Requests, "usage_tokens", v.Usage.Tokens)
+	}
+	if err := s.Keys.Delete(id); err != nil {
+		writeError(w, http.StatusNotFound, "unknown_key", err.Error())
+		return
+	}
+	if err := s.Keys.Save(); err != nil {
+		s.logger().Error("failed to persist keys", "err", err)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // --- policy (FR-8.5) ---
 
 func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {

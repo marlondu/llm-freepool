@@ -264,12 +264,40 @@ func (s *Store) Update(id string, mutate func(*Key) error) (KeyView, error) {
 }
 
 // Revoke disables a key without deleting its history.
+// Revoke disables a key without removing it.
+//
+// Revoke is the reversible action: the record, and the usage history attached to
+// it, stay for the audit trail. Delete is what an operator reaches for when the
+// key was a mistake or a throwaway and its history is noise.
 func (s *Store) Revoke(id string) error {
 	_, err := s.Update(id, func(k *Key) error {
 		k.Enabled = false
 		return nil
 	})
 	return err
+}
+
+// Delete removes a key entirely, including its usage counters.
+//
+// Why a hard delete exists at all: a deployment accumulates throwaway keys
+// during setup and verification, and a console listing every one of them — mostly
+// disabled, mostly never used — is worse than useless, because the operator has
+// to work out which one is live. Revoke cannot solve that, by design: it keeps
+// the record on purpose.
+//
+// The cost is stated plainly: the usage history goes with the key. For a
+// credential that was mis-issued and rotated that is the desired outcome; for a
+// key that carried real traffic, prefer Revoke and read the usage off
+// `keys -action list` first.
+func (s *Store) Delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.keys[id]; !ok {
+		return fmt.Errorf("auth: unknown key %q", id)
+	}
+	delete(s.keys, id)
+	s.rev++
+	return nil
 }
 
 // Len reports how many keys exist.

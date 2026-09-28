@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -291,16 +292,24 @@ func cmdKeys(args []string) error {
 	fs := newFlagSet("keys", args)
 	var cf commonFlags
 	addCommon(fs, &cf, false)
-	action := fs.String("action", "list", "list|create|revoke|disable|enable")
-	label := fs.String("label", "", "label for a new key")
+	action := fs.String("action", "list", "list|create|update|revoke|disable|enable|delete")
+	label := fs.String("label", "", "label for a new key, or the new label for -action update")
 	allowlist := fs.String("allow", "", "comma-separated model allowlist patterns (for example *:free)")
-	rpm := fs.Int("rpm", 0, "requests-per-minute cap")
-	tokenCap := fs.Int("daily-tokens", 0, "daily token budget")
+	rpm := fs.Int("rpm", 0, "requests-per-minute cap (0 = unlimited)")
+	tokenCap := fs.Int("daily-tokens", 0, "daily token budget (0 = unlimited)")
 	ttl := fs.Int("ttl", 0, "validity in seconds (0 = no expiry)")
-	keyID := fs.String("id", "", "key id for revoke/disable/enable")
+	keyID := fs.String("id", "", "key id for update/revoke/disable/enable/delete")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	// Which flags the caller actually typed. update needs this because the
+	// meaningful values include zero: "-rpm 0" means "remove the limit" and
+	// "-daily-tokens 0" means "no daily cap", while their absence must mean "leave
+	// it alone". Comparing against the defaults cannot tell those apart, so the
+	// parsed flag set is walked instead.
+	passed := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { passed[f.Name] = true })
 
 	log := newLogger(cf.logFormat)
 	cfg, err := loadConfig(cf, log)
@@ -368,6 +377,79 @@ func cmdKeys(args []string) error {
 		fmt.Println(string(data))
 		return nil
 
+	case "update":
+		if *keyID == "" {
+			return fmt.Errorf("-id is required for update")
+		}
+		view, err := store.Update(*keyID, func(k *auth.Key) error {
+			if passed["label"] {
+				k.Label = *label
+			}
+			if passed["allow"] {
+				k.ModelAllowlist = splitCSV(*allowlist)
+			}
+			if passed["rpm"] {
+				k.RPM = *rpm
+			}
+			if passed["daily-tokens"] {
+				k.DailyTokenCap = *tokenCap
+			}
+			if passed["ttl"] {
+				// Same meaning as create: 0 clears the expiry.
+				if *ttl <= 0 {
+					k.ExpiresAt = nil
+				} else {
+					exp := time.Now().Add(time.Duration(*ttl) * time.Second)
+					k.ExpiresAt = &exp
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := store.Save(); err != nil {
+			return err
+		}
+		// Echo the key's resulting state. An operator raising a cap needs to see
+		// that it took effect, and reading it back off `keys -action list` means
+		// parsing a table.
+		out := map[string]any{
+			"id":              view.ID,
+			"label":           view.Label,
+			"model_allowlist": view.ModelAllowlist,
+			"rpm_limit":       view.RPM,
+			"daily_token_cap": view.DailyTokenCap,
+			"enabled":         view.Enabled,
+			"usage_today": map[string]any{
+				"requests": view.Usage.Requests,
+				"tokens":   view.Usage.Tokens,
+				"day":      view.Usage.Day,
+			},
+		}
+		data, _ := json.Marshal(out)
+		fmt.Println(string(data))
+		return nil
+
+	case "delete":
+		if *keyID == "" {
+			return fmt.Errorf("-id is required for delete")
+		}
+		// Show what is being destroyed before destroying it: delete also removes
+		// the usage history, and that is not recoverable.
+		if v, ok := store.Get(*keyID); ok {
+			fmt.Printf("deleting %s (label=%q enabled=%v usage=%d req / %d tok on %s)\n",
+				v.ID, v.Label, v.Enabled, v.Usage.Requests, v.Usage.Tokens, v.Usage.Day)
+		}
+		if err := store.Delete(*keyID); err != nil {
+			return err
+		}
+		if err := store.Save(); err != nil {
+			return err
+		}
+		fmt.Printf("delete: %s ok\n", *keyID)
+		return nil
+
 	case "revoke", "disable", "enable":
 		if *keyID == "" {
 			return fmt.Errorf("-id is required for %s", *action)
@@ -391,7 +473,7 @@ func cmdKeys(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown action %q (list|create|revoke|disable|enable)", *action)
+		return fmt.Errorf("unknown action %q (list|create|update|revoke|disable|enable|delete)", *action)
 	}
 }
 

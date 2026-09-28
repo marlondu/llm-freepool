@@ -449,3 +449,77 @@ func TestGuardRefreshAllowsTheKeyItFinds(t *testing.T) {
 		t.Fatal("handler did not receive the refreshed key")
 	}
 }
+
+// TestDeleteRemovesKeyAndHistory covers the hard delete: the key is gone, its
+// usage history goes with it, and the secret stops authenticating.
+//
+// A personal deployment accumulates throwaway keys, and a console full of
+// disabled leftovers makes it harder to see which credential is live. Revoke
+// cannot fix that by design, so delete has to exist — and has to be honest that
+// the history is not recoverable.
+func TestDeleteRemovesKeyAndHistory(t *testing.T) {
+	store := newTestStore(t)
+	secret, view, err := store.Create(CreateOptions{Label: "throwaway", RPM: 5, DailyTokenCap: 100})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	store.Charge(view.ID, 40, false, time.Now().UTC())
+	if _, err := store.Authenticate(secret); err != nil {
+		t.Fatalf("the key should work before deletion: %v", err)
+	}
+	if got := store.Len(); got != 1 {
+		t.Fatalf("keys = %d, want 1", got)
+	}
+
+	if err := store.Delete(view.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, err := store.Authenticate(secret); err == nil {
+		t.Fatal("a deleted key still authenticates")
+	}
+	if _, ok := store.Get(view.ID); ok {
+		t.Error("the key is still listed after deletion")
+	}
+	if got := store.Len(); got != 0 {
+		t.Errorf("keys = %d, want 0", got)
+	}
+}
+
+// TestDeleteUnknownKeyIsAnError keeps a typo from looking like a successful
+// deletion, which would otherwise leave the operator believing a key is gone.
+func TestDeleteUnknownKeyIsAnError(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.Delete("key_doesnotexist"); err == nil {
+		t.Fatal("deleting an unknown key must fail")
+	}
+}
+
+// TestRevokeKeepsTheRecord documents why both operations exist: revoke is the
+// reversible one and must leave the key and its history in place.
+func TestRevokeKeepsTheRecord(t *testing.T) {
+	store := newTestStore(t)
+	secret, view, err := store.Create(CreateOptions{Label: "real"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	store.Charge(view.ID, 10, false, time.Now().UTC())
+
+	if err := store.Revoke(view.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+
+	got, ok := store.Get(view.ID)
+	if !ok {
+		t.Fatal("revoke removed the key; it must only disable it")
+	}
+	if got.Enabled {
+		t.Error("revoked key is still enabled")
+	}
+	if got.Usage.Tokens != 10 {
+		t.Errorf("usage = %d, want 10: revoke must keep the history", got.Usage.Tokens)
+	}
+	if _, err := store.Authenticate(secret); err != ErrKeyDisabled {
+		t.Errorf("Authenticate error = %v, want ErrKeyDisabled", err)
+	}
+}

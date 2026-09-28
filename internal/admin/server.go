@@ -154,7 +154,10 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	mux.HandleFunc("GET /admin/api/keys", read(s.handleKeysList))
 	mux.HandleFunc("POST /admin/api/keys", write(s.handleKeyCreate))
 	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(s.handleKeyUpdate))
+	// DELETE revokes (disables) and keeps the record; POST .../delete removes it.
+	// See handleKeyDelete for why they are not the same endpoint.
 	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(s.handleKeyRevoke))
+	mux.HandleFunc("POST /admin/api/keys/delete", write(s.handleKeyDelete))
 
 	mux.HandleFunc("GET /admin/api/policy", read(s.handlePolicyGet))
 	mux.HandleFunc("PUT /admin/api/policy", write(s.handlePolicyPut))
