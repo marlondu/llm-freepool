@@ -499,7 +499,7 @@ CLI 的 warning 行），而不是让整个文件读不出来。为了 1 条坏�
 
 | 任务 | 内容 | 触及 | 验收证据 | 依赖 | 大小 |
 |---|---|---|---|---|---|
-| **T16** | 请求回溯落盘：按 `request_id` / 模型 / 状态 / 时间可检索，**保留 7 天**（D11），正文不落盘（FR-10.3） | 新增 `internal/journal`、`internal/routes`、管理 API、CLI | **已达成**：关闭并重开后 5 条历史完整可查（延迟/尝试等字段无损）；`?id=` / `?model=` / `?status=` / `?since=` 四类检索全部命中；`GET /admin/api/requests/{id}` 在**重启后环已清空**时仍从磁盘解析出客户端上报的 id；7 天过期用注入时钟验证；**真实文件 grep 无 `body`/`messages`/`prompt`/`content` 字段**；压测 103,356 请求实测 **990 B/条**，NFR-1 无回退（JSON 12,045 req/s，100 并发流 p50 23 ms） | T5 | **M** |
+| **T16** | 请求回溯落盘：按 `request_id` / 模型 / 状态 / 时间可检索，**保留 7 天**（D11），正文不落盘（FR-10.3） | 新增 `internal/journal`、`internal/routes`、管理 API、CLI | **已达成**：关闭并重开后 5 条历史完整可查（延迟/尝试等字段无损）；`?id=` / `?model=` / `?status=` / `?since=` 四类检索全部命中；`GET /admin/api/requests/{id}` 在**重启后环已清空**时仍从磁盘解析出客户端上报的 id（线上实测：重启日志 `request trace restored decisions=1`）；7 天过期用注入时钟验证；**真实文件 grep 无 `body`/`messages`/`prompt`/`content` 字段**；压测 103,356 请求实测 **990 B/条**，NFR-1 无回退（JSON 12,045 req/s，100 并发流 p50 23 ms） | T5 | **M** |
 | **T17** | 任务运行历史落盘：替代内存 `histCap=100`，重启不丢（呼应 FR-7.6） | `internal/sched` | 重启后 `GET /admin/api/tasks` 仍可查到此前运行记录 | T5 | **S** |
 | **T18** | 跨文件一致性现状文档化：明确"四文件各自原子、跨文件非原子"及其影响（FR-13.7） | `docs/DEPLOY.md` | 文档写明崩溃恢复时可能出现的组合及其自愈路径 | T1 | **S** |
 

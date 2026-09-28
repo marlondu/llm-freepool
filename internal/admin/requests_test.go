@@ -95,6 +95,10 @@ func TestRequestsListDefaultsToTheRing(t *testing.T) {
 	if body["retained"] == nil {
 		t.Error("retained is missing; the console shows it")
 	}
+	// count matches /admin/api/events, so a console learns one list shape.
+	if body["count"] != float64(5) {
+		t.Errorf("count = %v, want 5", body["count"])
+	}
 }
 
 // TestRequestsListLimit keeps the newest first.
@@ -150,6 +154,13 @@ func TestRequestsListSearchesThePersistedTrace(t *testing.T) {
 			}
 			if got := joined(requestIDs(t, body)); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			wantCount := 0
+			if tc.want != "" {
+				wantCount = len(strings.Split(tc.want, ","))
+			}
+			if body["count"] != float64(wantCount) {
+				t.Errorf("count = %v, want %d", body["count"], wantCount)
 			}
 		})
 	}

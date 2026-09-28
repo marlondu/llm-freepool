@@ -864,8 +864,10 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 		source = "live"
 	}
 	if source == "live" || (source != "trace" && wantsRecent) {
+		recent := s.RouteLog.Recent(limit)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"requests": s.RouteLog.Recent(limit),
+			"requests": recent,
+			"count":    len(recent),
 			"retained": s.RouteLog.Len(),
 			"source":   "live",
 		})
@@ -880,6 +882,9 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"requests": result.Decisions,
+		// count is how many rows this response carries, matching
+		// /admin/api/events. A console should not have to learn two shapes.
+		"count":    len(result.Decisions),
 		"retained": s.RouteLog.Len(),
 		"source":   "trace",
 		// skipped surfaces lines that could not be decoded, so an operator can
