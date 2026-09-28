@@ -317,7 +317,7 @@ fi
 
 echo
 echo "== state =="
-for f in pool.json stats.json keys.json budget.json admin-token; do
+for f in pool.json stats.json keys.json budget.json events.jsonl admin-token; do
   if [[ -e "$STATE/$f" ]]; then
     pass "state/$f" "$(stat -c '%a %U:%G' "$STATE/$f")"
   else
@@ -330,6 +330,24 @@ done
 # rather than passing over.
 if [[ -e "$STATE/stats.json" ]] && [[ ! -e "$STATE/pool.json" ]]; then
   bad "state planes" "stats.json exists but pool.json does not"
+fi
+# The audit stream (FR-13.3, FR-14.11). Two things are checked that a plain
+# existence test would miss: that the service account can still write it (an
+# unwritable log fails every append with a warning and silently stops recording),
+# and that no credential-looking value has been written into it. The second check
+# reads the file an operator would read, so it fails on the real artefact.
+if [[ -e "$STATE/events.jsonl" ]]; then
+  if sudo -u llm-gateway test -w "$STATE/events.jsonl" 2>/dev/null \
+     || [[ -w "$STATE/events.jsonl" ]]; then
+    pass "events writable" "the service can append to the audit stream"
+  else
+    bad "events writable" "$STATE/events.jsonl is not writable by llm-gateway: every management write will log 'audit append failed'"
+  fi
+  if grep -qE '"(body|secret|password|token_value|api_key)"' "$STATE"/events*.jsonl 2>/dev/null; then
+    bad "events no secrets" "a body/credential-shaped field appears in the audit stream (FR-10.3)"
+  else
+    pass "events no secrets" "$(cat "$STATE"/events*.jsonl 2>/dev/null | wc -l) event(s), no body or credential fields"
+  fi
 fi
 if [[ -d "$STATE" ]]; then
   mode=$(stat -c '%a' "$STATE")

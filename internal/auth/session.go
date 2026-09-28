@@ -83,6 +83,40 @@ func (s *Sessions) sign(payload string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// SessionUser returns the user name carried by a session cookie value.
+//
+// It exists for the audit trail's benefit (FR-14.11) and deliberately does not
+// verify anything: it reads the claim, and Principal's caller has already
+// established that the cookie is authentic. Reading a claim from an unverified
+// cookie is fine here *because* of that, which is why this is not a general
+// helper — for anything that grants access, Verify is the only way in.
+//
+// Until accounts exist (T8) no session carries a user, so the answer is always
+// false and Principal falls back to the plain "session" label. Keeping the
+// fallback means the audit format does not change shape when T8 lands.
+func SessionUser(value string) (string, bool) {
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 {
+		return "", false
+	}
+	// The payload is "<expiry>.<nonce>" today and "<expiry>.<nonce>.<user>" once
+	// T8 adds the claim, so the user would arrive as a fourth field. Rather than
+	// guess that layout here, look for a recognisable user field among the
+	// dot-separated components.
+	for _, part := range parts[1:] {
+		if strings.HasPrefix(part, SessionUserClaim+"=") {
+			name := strings.TrimPrefix(part, SessionUserClaim+"=")
+			if name != "" {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
+// SessionUserClaim is the payload key T8 will use for the session's user name.
+const SessionUserClaim = "u"
+
 // AdminAuth guards the management surface (FR-10.7).
 type AdminAuth struct {
 	// Token is the static admin token, normally read from an environment
@@ -128,6 +162,31 @@ func (a *AdminAuth) Authorized(r *http.Request, now time.Time, write bool) error
 		return errors.New("auth: missing CSRF header on a write request")
 	}
 	return nil
+}
+
+// Principal labels who is making a request, for the audit stream (FR-14.11).
+//
+// It returns a label, never the credential: recording the admin token or a
+// session cookie in an audit file would put a live secret on disk in a file that
+// operators read, grep and copy around. "token" and "session" are enough to
+// answer "was this a script or a person?", and once accounts exist (T8) the
+// session case becomes "user:<name>" from the session payload — the only place
+// that changes is here.
+//
+// An unauthenticated request is labelled "anonymous", which is the interesting
+// case for an audit trail: a denied write by an anonymous caller is the signal
+// that a credential is being guessed.
+func (a *AdminAuth) Principal(r *http.Request) string {
+	if bearerToken(r) != "" {
+		return "token"
+	}
+	if cookie, err := r.Cookie(SessionCookie); err == nil && cookie.Value != "" {
+		if user, ok := SessionUser(cookie.Value); ok {
+			return "user:" + user
+		}
+		return "session"
+	}
+	return "anonymous"
 }
 
 // CSRFHeader must be present on state-changing admin requests, which stops

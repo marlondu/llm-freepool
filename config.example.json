@@ -103,6 +103,8 @@
   },
   "security": {
     "max_body_bytes": 8388608,
-    "log_payloads": false
+    "log_payloads": false,
+    "event_retention_days": 30,
+    "event_max_bytes": 8388608
   }
 }

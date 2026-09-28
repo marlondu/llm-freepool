@@ -35,6 +35,7 @@ internal/anthropic/   Anthropic Messages 协议：wire 类型、解析、校验�
 internal/translate/   OpenAI ↔ Anthropic 双向翻译：请求/响应/SSE/工具调用/用量
 internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
 internal/config/      config.json 加载、默认值、校验、环境变量覆盖
+internal/eventlog/    管理写操作审计流：append-only JSONL、轮转、保留期、时间检索（FR-13.3）
 internal/pool/        池条目、状态机、请求统计、熔断、探测队列排序、列表查询（过滤/排序/分页，FR-13.6）、快照/恢复
 internal/router/      候选打分与排序（FR-5.1）、源级熔断规避
 internal/probe/       探测分级 L0/L1/L2、判定、逆退、每日预算
@@ -108,11 +109,16 @@ make serve      # 起服务
 9. **流式相关改动必须守住**：不得引入整体请求超时（会截断 SSE）；不得全量缓冲；
    不得在已向客户端写字节后重试（`commit()` 之后一律只记录并终止）。
 10. **密钥只从环境变量读**，不出现在配置文件、日志、响应中
-   （`upstream.Mask` 用于展示）；状态文件权限 0600。
-11. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-12. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+    （`upstream.Mask` 用于展示）；状态文件权限 0600。
+11. **审计事件只记元数据**：管理写操作经 `internal/admin` 的 guard 统一追加到
+    `events.jsonl`（FR-14.11）。**正文与凭证一律不入账**（FR-10.3），`actor` 是标签
+    （`token`/`session`/`anonymous`）不是凭证。新增管理写路由**不需要**额外埋点，
+    挂上 `write(...)` 就自动入账；新增**读**路由则不要顺手加审计——控制台每几秒轮询
+    一次，会把真正的变更淹掉。
+12. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
+13. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-13. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+14. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

@@ -36,7 +36,7 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
     env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
 /var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
-    pool.json  keys.json  budget.json  gateway.lock  backups/
+    pool.json  stats.json  keys.json  budget.json  events.jsonl  gateway.lock  backups/
 /etc/systemd/system/llm-api-gateway.service
 用户 llm-gateway                 # --system --shell /usr/sbin/nologin
 ```
@@ -269,7 +269,50 @@ sudo systemctl restart llm-api-gateway
   `pool.available=19` 而 `pool` CLI 报 `available=18 candidate=1` 时，等一个周期
   两者会一致。
 - `/admin/api/requests`（路由轨迹）是**内存环形缓冲**，重启即清空；池内
-  `CALLS/OK%/p50` 统计则**持久化**在 `pool.json`。
+  `CALLS/OK%/p50` 统计则**持久化**在 `pool.json` 与 `stats.json`。
+
+### 6.1 审计事件（events.jsonl）
+
+**每一次管理写操作**都追加一行 JSON 到 `/var/lib/llm-api-gateway/events.jsonl`。
+查询方式（两种等价）：
+
+```bash
+# CLI（不需要 HTTP）
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events \
+  -config /var/lib/llm-api-gateway/config.json -since 24h
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events -since 168h -route keys -json
+
+# 管理 API
+curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
+  "http://127.0.0.1:8787/admin/api/events?since=24h&limit=50"
+```
+
+一行事件的真实样子：
+
+```json
+{"at":"2026-09-28T07:55:08.853409813+08:00","actor":"anonymous","method":"POST",
+ "route":"/admin/api/keys","path":"/admin/api/keys","status":401,
+ "result":"denied","ip":"127.0.0.1"}
+```
+
+运维须知：
+
+- **只有写操作和被拒绝的写操作会入账**，读操作不会。控制台每几秒轮询一次，
+  记读操作会把真正的变更淹掉。
+- `actor` 是**标签**（`token` / `session` / `anonymous`），**不是凭证**。文件里
+  永远不会出现密钥、口令、请求或响应正文（FR-10.3）——`grep '"actor":"token"'`
+  命中的是标签，不是 token 本身。
+- `result` 为 `denied` 的行是**有人在猜管理口令**的信号，配合 nginx 的
+  `/admin/` 限速（5r/s）一起看。匿名请求记为 `anonymous`，带错误 token 的请求
+  记为 `token`——服务端确实分不出二者，而分不出正是这条记录有价值的原因。
+- 文件按大小轮转（默认 8 MiB，文件名为 `events-<UTC 时间戳>.jsonl`），按保留期
+  过期（默认 **30 天**，注意与请求回溯的 7 天不同），另有 32 个文件的上限，
+  合计占用不超过约 256 MiB。**跨轮转文件仍可按时间检索**。
+- 输出里的 `warning: N unreadable line(s) skipped` 表示某次崩溃把一行写坏了。
+  这不是故障要修，而是告诉你**审计轨迹有缺口**——跳过而不是整体读不出来，
+  是为了让其余记录在正需要的时候仍然可用。
+- 保留期与阈值在 `config.json` 的 `security.event_retention_days` /
+  `security.event_max_bytes` 调整。
 
 ---
 

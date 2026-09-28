@@ -242,7 +242,30 @@ type Security struct {
 	AdminTokenEnv string `json:"admin_token_env"`
 	// RouteLogSize is how many routing decisions to retain for tracing.
 	RouteLogSize int `json:"route_log_size"`
+
+	// EventRetentionDays is how long management write events are kept
+	// (FR-13.3, FR-13.9). Zero means the package default (30 days); a negative
+	// value keeps rotated files forever, which is a deliberate choice to make
+	// rather than an accident to fall into.
+	//
+	// It is separate from the request-trace retention (7 days, D11) on purpose:
+	// request traces answer "why was this request slow", audit answers "who
+	// changed the policy", and the second question arrives later.
+	EventRetentionDays int `json:"event_retention_days"`
+	// EventMaxBytes is the size at which the event log rotates into a new file.
+	// Zero means the package default (8 MiB).
+	EventMaxBytes int64 `json:"event_max_bytes"`
 }
+
+// EventRetention returns how long rotated event files are kept. A negative
+// configured value means "keep forever" and is reported as such rather than
+// clamped, so an operator who asked for no expiry can see that in the value.
+func (s Security) EventRetention() time.Duration {
+	return time.Duration(s.EventRetentionDays) * 24 * time.Hour
+}
+
+// EventRotateBytes returns the size at which the event log rotates.
+func (s Security) EventRotateBytes() int64 { return s.EventMaxBytes }
 
 // ClientKeysRequired reports the effective client-key policy (default true).
 func (s Security) ClientKeysRequired() bool {
@@ -284,6 +307,11 @@ func Default() Config {
 			RequireClientKey: &enabled,
 			AdminTokenEnv:    "GW_ADMIN_TOKEN",
 			RouteLogSize:     200,
+			// 30 days for the audit stream, 8 MiB per file. The count cap lives
+			// in internal/eventlog as a constant, because a disk ceiling should
+			// not be a tunable someone can raise by accident.
+			EventRetentionDays: 30,
+			EventMaxBytes:      8 << 20,
 		},
 		Sources: []Source{{
 			ID:        "openrouter",
@@ -387,6 +415,12 @@ func (c *Config) applyDefaults() {
 	if c.Security.AdminTokenEnv == "" {
 		c.Security.AdminTokenEnv = def.Security.AdminTokenEnv
 	}
+	if c.Security.EventRetentionDays == 0 {
+		c.Security.EventRetentionDays = def.Security.EventRetentionDays
+	}
+	if c.Security.EventMaxBytes == 0 {
+		c.Security.EventMaxBytes = def.Security.EventMaxBytes
+	}
 	if c.Security.RouteLogSize == 0 {
 		c.Security.RouteLogSize = def.Security.RouteLogSize
 	}
@@ -485,6 +519,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Policy.MaxAttempts < 0 {
 		problems = append(problems, "policy.max_attempts cannot be negative")
+	}
+	if c.Security.EventMaxBytes < 0 {
+		// Rotation is what keeps one append-only file from growing without
+		// bound, and a negative value would disable it. Unlike the retention
+		// setting, "never rotate" has no legitimate reading.
+		problems = append(problems, "security.event_max_bytes cannot be negative (0 selects the default)")
 	}
 	if c.Security.RouteLogSize < 0 {
 		problems = append(problems, "security.route_log_size cannot be negative")

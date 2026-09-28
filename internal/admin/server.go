@@ -20,6 +20,7 @@ import (
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/state"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -88,6 +89,12 @@ type Server struct {
 	// Registry exposes redacted upstream key state (FR-8.2).
 	Registry *upstream.Registry
 
+	// Events is the management audit stream (FR-14.11, FR-13.3). Nil disables
+	// auditing; every write still succeeds, it is simply not recorded. That is
+	// the right failure mode: an operator's change must never be refused or
+	// rolled back because a log could not be written.
+	Events state.EventStore
+
 	Version string
 	Started time.Time
 
@@ -121,13 +128,30 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	mux.HandleFunc("POST /admin/api/login", s.handleLogin(adminAuth))
 	mux.HandleFunc("POST /admin/api/logout", s.handleLogout(adminAuth))
 
+	// The guard is the single choke point every management write passes through,
+	// which is why the audit hook lives here rather than in ~25 handlers: a
+	// per-handler call is a per-handler chance to forget one, and the operation
+	// an operator most wants explained is exactly the one nobody remembered to
+	// instrument.
 	guard := func(write bool, h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if err := adminAuth.Authorized(r, s.clock(), write); err != nil {
 				writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+				// Denials are audited too, and they are the interesting half: a
+				// rejected write is what a credential guess looks like. Reads are
+				// not audited — the console polls every few seconds, which would
+				// bury the writes that matter.
+				s.audit(r, adminAuth, nil)
 				return
 			}
-			h(w, r)
+			if !write {
+				h(w, r)
+				return
+			}
+			started := s.clock()
+			rec := &statusRecorder{ResponseWriter: w}
+			h(rec, r)
+			s.audit(r, adminAuth, &auditOutcome{status: rec.status, started: started})
 		}
 	}
 
@@ -150,6 +174,9 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	mux.HandleFunc("POST /admin/api/models/probe", write(s.handleModelProbe))
 	mux.HandleFunc("GET /admin/api/models/export", read(s.handleModelsExport))
 	mux.HandleFunc("POST /admin/api/models/import", write(s.handleModelsImport))
+
+	// The audit stream is a read: reading it must not itself generate events.
+	mux.HandleFunc("GET /admin/api/events", read(s.handleEvents))
 
 	mux.HandleFunc("GET /admin/api/keys", read(s.handleKeysList))
 	mux.HandleFunc("POST /admin/api/keys", write(s.handleKeyCreate))

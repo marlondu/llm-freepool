@@ -31,6 +31,7 @@ import (
 
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/eventlog"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/store"
@@ -76,6 +77,24 @@ type KeyStore interface {
 	Load() error
 	Save() error
 }
+
+// EventStore is the management audit stream (FR-13.3, FR-14.11).
+//
+// It is the one interface here that Files does not implement. The audit log has a
+// different shape from the state files — append-only, rotated, expired by age
+// rather than rewritten with backups — so it lives in internal/eventlog and only
+// the seam is declared here. Keeping the seam means the admin server records
+// events against an interface, which is what lets its tests assert on audit
+// records without touching a disk, and lets a future backend own the stream
+// without a caller changing.
+type EventStore interface {
+	Append(eventlog.Event) error
+	Query(eventlog.Filter) (eventlog.QueryResult, error)
+	Close() error
+}
+
+// The file log is the default implementation of the audit seam.
+var _ EventStore = (*eventlog.Log)(nil)
 
 // Files is the default, file-backed implementation of every interface here. It
 // is the only implementation today and the reference for any future backend: a

@@ -6,6 +6,7 @@
 //	gateway discover        fetch catalogs, refresh the free-model pool
 //	gateway probe           verify pooled models and update their state
 //	gateway pool            list the model pool
+//	gateway events          read the management audit stream
 //	gateway check-key       report upstream quota for each source
 //	gateway init            write a sample config.json
 //
@@ -38,6 +39,7 @@ import (
 	"llm-api-gateway/internal/buildinfo"
 	"llm-api-gateway/internal/catalog"
 	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/eventlog"
 	"llm-api-gateway/internal/gateway"
 	"llm-api-gateway/internal/metrics"
 	"llm-api-gateway/internal/pool"
@@ -59,9 +61,10 @@ commands:
   discover     fetch catalogs and refresh the pool
   probe        probe pooled models and update their state
   pool         list the model pool
+  events       read the management audit stream (who changed what, when)
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
-  keys         manage client API keys (list|create|revoke)
+  keys         manage client API keys (list|create|update|revoke|delete)
   init         write a sample config.json
   version      print the build identity (release, commit, go version)
 
@@ -127,6 +130,8 @@ func run(args []string) error {
 		return cmdProbe(args)
 	case "pool":
 		return cmdPool(args)
+	case "events":
+		return cmdEvents(args)
 	case "check-key":
 		return cmdCheckKey(args)
 	case "check-config":
@@ -813,6 +818,96 @@ func cmdPool(args []string) error {
 	return nil
 }
 
+// --- management audit events ---
+
+// cmdEvents prints the management audit stream (FR-14.11).
+//
+// It reads the same files the running server appends to, so an operator can
+// answer "what changed, and who changed it" over ssh without an HTTP client.
+// Reading never writes: opening the log here only expires files that are past
+// their retention, which is the same cleanup a restart would do.
+func cmdEvents(args []string) error {
+	fs := flag.NewFlagSet("events", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	since := fs.String("since", "24h", "how far back to look: duration (24h) or RFC3339 timestamp")
+	until := fs.String("until", "", "stop before this RFC3339 timestamp (default now)")
+	actor := fs.String("actor", "", "only this actor: token | session | anonymous")
+	route := fs.String("route", "", "only routes containing this substring")
+	limit := fs.Int("limit", 50, "maximum events to print, newest first")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+
+	events, err := eventlog.Open(eventlog.Options{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.EventRetention(),
+		MaxBytes:  cfg.Security.EventRotateBytes(),
+	})
+	if err != nil {
+		return err
+	}
+	defer events.Close()
+
+	filter := eventlog.Filter{Actor: *actor, Contains: *route, Limit: *limit}
+	now := time.Now()
+	filter.To = now
+	switch {
+	case *until != "":
+		t, perr := time.Parse(time.RFC3339, *until)
+		if perr != nil {
+			return fmt.Errorf("until must be RFC3339: %w", perr)
+		}
+		filter.To = t
+	case *since != "":
+		if t, derr := time.Parse(time.RFC3339, *since); derr == nil {
+			filter.From = t
+		} else if d, derr := time.ParseDuration(*since); derr == nil {
+			filter.From = now.Add(-d)
+		} else {
+			return fmt.Errorf("since must be RFC3339 or a duration like 24h: %w", derr)
+		}
+	}
+
+	result, err := events.Query(filter)
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		data, _ := json.MarshalIndent(map[string]any{
+			"count": len(result.Events), "files_read": result.FilesRead,
+			"skipped": result.Skipped, "events": result.Events,
+		}, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	if len(result.Events) == 0 {
+		fmt.Printf("no management events since %s\n", filter.From.UTC().Format(time.RFC3339))
+	} else {
+		fmt.Printf("%-20s %-10s %-6s %-30s %s\n", "WHEN", "ACTOR", "STATUS", "ROUTE", "PATH")
+		for _, e := range result.Events {
+			fmt.Printf("%-20s %-10s %-6d %-30s %s\n",
+				e.At.UTC().Format("2006-01-02T15:04:05Z"),
+				e.Actor, e.Status, truncate(e.Route, 30), e.Path)
+		}
+	}
+	// A skipped line means a crash tore the last record of some file. Saying so
+	// is the difference between "the trail is short" and "the trail is damaged",
+	// and an operator has to be able to tell those apart.
+	if result.Skipped > 0 {
+		fmt.Printf("\nwarning: %d unreadable line(s) skipped across %d file(s) "+
+			"(a crash mid-append leaves a partial record)\n", result.Skipped, result.FilesRead)
+	}
+	return nil
+}
+
 // --- key check ---
 
 func cmdCheckKey(args []string) error {
@@ -973,6 +1068,29 @@ func cmdServe(args []string) error {
 	}
 
 	// --- M4: client keys, observability and the management surface ---
+	// The audit stream opens before anything can write through the admin API, so
+	// there is no window in which a management change happens unrecorded. A
+	// failure to open is fatal: silently running without an audit trail would
+	// make the log's absence indistinguishable from "nothing happened", which is
+	// the one conclusion an audit log must never support.
+	eventLog, err := eventlog.Open(eventlog.Options{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.EventRetention(),
+		MaxBytes:  cfg.Security.EventRotateBytes(),
+	})
+	if err != nil {
+		return fmt.Errorf("open event log: %w", err)
+	}
+	defer func() {
+		if cerr := eventLog.Close(); cerr != nil {
+			log.Warn("closing the event log failed", "err", cerr)
+		}
+	}()
+	log.Info("event log ready",
+		"path", filepath.Join(cfg.StateDir, eventlog.FileName),
+		"retention_days", cfg.Security.EventRetentionDays,
+		"rotate_bytes", cfg.Security.EventRotateBytes())
+
 	keysStore := auth.NewStore(auth.DefaultPath(cfg.StateDir))
 	if err := keysStore.Load(); err != nil {
 		return keysLoadError(err, cfg.StateDir)
@@ -1213,6 +1331,7 @@ func cmdServe(args []string) error {
 		RouteLog:     routeLog,
 		Metrics:      metricsReg,
 		Registry:     server.Sources(),
+		Events:       eventLog,
 		Version:      buildinfo.Version,
 		Started:      time.Now(),
 		Log:          log,
