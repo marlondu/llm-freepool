@@ -190,6 +190,100 @@ else
 fi
 
 echo
+echo "== public endpoint (nginx) =="
+# Present only when the reverse proxy is installed. The gateway itself binds
+# loopback, so if this section appears the host is reachable from the internet
+# and these are the checks that matter most.
+if command -v nginx >/dev/null && systemctl is-active --quiet nginx; then
+  # Find the public address.
+  #
+  # Two traps, both hit for real:
+  #   - Several echo services are unreachable from some networks (ifconfig.me and
+  #     api.ipify.org both failed here), so one hardcoded endpoint is not enough.
+  #   - Guessing locally is wrong: on a cloud VM the public address is an EIP
+  #     behind NAT, and the only local interface address was a Docker bridge
+  #     (172.17.x). Connecting to that "works" — nginx listens on 0.0.0.0 — but
+  #     the certificate is issued for the public address, so every check fails
+  #     with a confusing name-mismatch. Hence the public-range validation.
+  detect_public_ip() {
+    local ip
+    for svc in https://icanhazip.com https://2ip.io https://ipinfo.io/ip \
+               http://checkip.amazonaws.com https://ifconfig.me/ip; do
+      ip=$(curl -sS -m 6 "$svc" 2>/dev/null | tr -d '[:space:]' | head -c 45)
+      if is_public_ipv4 "$ip"; then
+        printf '%s' "$ip"
+        return 0
+      fi
+    done
+    return 1
+  }
+
+  # Reject anything that is not a routable public IPv4 address.
+  is_public_ipv4() {
+    local ip=${1:-} o
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    IFS='.' read -r -a octets <<<"$ip"
+    for o in "${octets[@]}"; do
+      (( o >= 0 && o <= 255 )) || return 1
+    done
+    (( octets[0] == 10 || octets[0] == 127 || octets[0] == 0 )) && return 1
+    (( octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31 )) && return 1
+    (( octets[0] == 192 && octets[1] == 168 )) && return 1
+    (( octets[0] == 169 && octets[1] == 254 )) && return 1
+    (( octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127 )) && return 1
+    return 0
+  }
+
+  PUBIP=${PUBIP:-$(detect_public_ip || true)}
+  if [[ -z "$PUBIP" ]]; then
+    bad "public address" "could not determine it; re-run with PUBIP=<address>"
+  else
+    # TLS must verify against the system trust store. A self-signed or expired
+    # certificate fails here, which is exactly the condition that would break
+    # every client (Claude Code has no way to skip TLS verification).
+    tls=$(curl -sS -m 15 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$PUBIP/healthz" 2>/dev/null || echo "000 1")
+    code=${tls%% *}; verify=${tls##* }
+    if [[ "$code" == 200 && "$verify" == 0 ]]; then
+      pass "https healthz" "https://$PUBIP/healthz -> 200, certificate trusted"
+    else
+      bad "https healthz" "https://$PUBIP/healthz -> HTTP $code, ssl_verify=$verify (0 = trusted)"
+    fi
+
+    # A 6-day IP certificate silently expiring is a full outage, so its
+    # remaining life is reported rather than assumed.
+    if openssl s_client -connect "$PUBIP:443" -servername "$PUBIP" </dev/null 2>/dev/null \
+        | openssl x509 -noout -enddate >/tmp/gw-cert.$$ 2>/dev/null; then
+      enddate=$(sed 's/notAfter=//' /tmp/gw-cert.$$)
+      days=$(( ( $(date -d "$enddate" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
+      if [[ "$days" -gt 1 ]]; then
+        pass "certificate" "$days day(s) left (expires $enddate)"
+      else
+        bad "certificate" "only ${days} day(s) left (expires $enddate) — check the certbot timer"
+      fi
+    fi
+    rm -f /tmp/gw-cert.$$
+
+    # Port 80 must keep answering the ACME challenge, or renewal fails and the
+    # short-lived certificate dies on schedule.
+    if curl -sS -m 10 -o /dev/null "http://$PUBIP/.well-known/acme-challenge/nonexistent" 2>/dev/null; then
+      pass "acme http-01" "port 80 answers the challenge path"
+    else
+      bad "acme http-01" "port 80 does not answer /.well-known/acme-challenge/: renewal will fail"
+    fi
+
+    # The admin console must not be reachable from outside.
+    admin=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "https://$PUBIP/admin/" 2>/dev/null || echo 000)
+    if [[ "$admin" == 403 || "$admin" == 401 ]]; then
+      pass "admin not public" "https://$PUBIP/admin/ -> HTTP $admin"
+    else
+      bad "admin not public" "https://$PUBIP/admin/ -> HTTP $admin (expected 403/401)"
+    fi
+  fi
+else
+  note "public endpoint" "nginx not installed; the gateway is reachable over an SSH tunnel only"
+fi
+
+echo
 echo "== state =="
 for f in pool.json keys.json budget.json admin-token; do
   if [[ -e "$STATE/$f" ]]; then

@@ -26,7 +26,7 @@ build: ## Build the gateway and the mock relay into bin/
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
 
 check-scripts: ## Verify every shell script has a shebang and parses under bash
-	@fail=0; for f in deploy/*.sh scripts/*.sh; do \
+	@fail=0; for f in deploy/*.sh deploy/nginx/*.sh scripts/*.sh; do \
 		if ! head -1 "$$f" | grep -q '^#!'; then \
 			echo "missing shebang: $$f (it would run under sh, where bashisms fail)"; fail=1; \
 		elif head -1 "$$f" | grep -qv 'bash'; then \

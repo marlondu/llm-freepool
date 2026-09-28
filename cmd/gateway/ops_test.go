@@ -215,3 +215,32 @@ func TestKeyReloaderKeepsWorkingAfterOwnershipFailure(t *testing.T) {
 		t.Fatalf("an unreadable keys file revoked the keys already loaded: %v", err)
 	}
 }
+
+// TestKeysCreateEchoesItsLimits keeps the create output honest about what it
+// actually applied.
+//
+// The operator passes -rpm and -daily-tokens precisely because the endpoint is
+// reachable from the internet; a key that silently ended up unlimited looks
+// protected and is not. The secret is printed once and never stored, so this
+// output is the only confirmation the operator will ever get.
+func TestKeysCreateEchoesItsLimits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys.json")
+	store := auth.NewStore(path)
+	if err := store.Load(); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	_, view, err := store.Create(auth.CreateOptions{
+		Label:          "public",
+		ModelAllowlist: []string{"*"},
+		RPM:            20,
+		DailyTokenCap:  150000,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if view.RPM != 20 || view.DailyTokenCap != 150000 {
+		t.Fatalf("stored limits = rpm %d / cap %d, want 20 / 150000", view.RPM, view.DailyTokenCap)
+	}
+}

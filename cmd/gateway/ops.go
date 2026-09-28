@@ -349,7 +349,21 @@ func cmdKeys(args []string) error {
 		}
 		log.Info("client key created", "id", view.ID, "label", view.Label)
 		// Print the secret as JSON so scripts can capture it.
-		out := map[string]any{"id": view.ID, "label": view.Label, "secret": secret}
+		//
+		// The limits are echoed back deliberately: the operator asked for
+		// -rpm and -daily-tokens precisely because the endpoint is reachable
+		// from outside, so "did my flag actually take effect?" must be answerable
+		// from this output. A key created with an unintended limit is worse than
+		// one created with none, because it looks protected.
+		out := map[string]any{
+			"id":              view.ID,
+			"label":           view.Label,
+			"secret":          secret,
+			"model_allowlist": view.ModelAllowlist,
+			"rpm_limit":       view.RPM,
+			"daily_token_cap": view.DailyTokenCap,
+			"enabled":         view.Enabled,
+		}
 		data, _ := json.Marshal(out)
 		fmt.Println(string(data))
 		return nil

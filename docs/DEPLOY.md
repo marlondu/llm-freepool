@@ -166,21 +166,54 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 
 默认只听 127.0.0.1。三种可用路径，按推荐顺序：
 
-1. **SSH 隧道**（最省事、最安全，无需新增开放端口）
+**当前这台机器用方式 2**（nginx + TLS，公网 IP），方式 1 保留给管理面。
+
+1. **SSH 隧道**（管理面专用，无需开放端口）
 
    ```bash
-   ssh -N -L 8787:127.0.0.1:8787 admin@<host>
-   # 之后客户端 base_url = http://127.0.0.1:8787
+   ssh -N -L 8787:127.0.0.1:8787 admin@112.126.66.21
+   # 浏览器打开 http://127.0.0.1:8787/admin/ 即为控制台
    ```
 
-2. **反向代理 + TLS**（要给多台机器/公网用时）
-
-   用 nginx/Caddy 终止 TLS 并反代到 `127.0.0.1:8787`。注意网关自身不做 TLS，
-   也不转发客户端凭证（`internal/upstream` 负责换成上游密钥），所以代理层只需
-   透传 `Authorization` / `x-api-key` 即可。此时才需要 `ufw` 放行 443。
+2. **反向代理 + TLS**（推理流量走公网）—— 见 §5.1
 
 3. 改单元里的 `-bind` 直接对外监听 —— **不推荐**：等于把一个能花你上游额度的
-   端点直接暴露，且当前机器 ufw 是 inactive、iptables 全 ACCEPT。
+   端点直接暴露在无 TLS 的明文链路上。
+
+### 5.1 nginx 反向代理（已部署）
+
+```bash
+sudo ./deploy/nginx/install-deps.sh                    # nginx + certbot(snap, 需 >= 5.4)
+sudo ./deploy/nginx/issue-cert.sh 112.126.66.21         # 先 staging 再生产
+```
+
+| 项 | 值 |
+|---|---|
+| 对外地址 | `https://112.126.66.21/v1` |
+| 证书 | Let's Encrypt **IP 地址证书**（2026-01 起正式支持），`shortlived` 档案，**有效期 6 天** |
+| 续期 | certbot 的 snap timer（每日两次）+ `--deploy-hook systemctl reload nginx` |
+| 暴露路径 | `/v1/*`、`/healthz`、`/readyz`、`/metrics` |
+| **不暴露** | `/admin/*` → 403（控制台走 SSH 隧道）；其余路径 → 404 |
+| 限流 | 每 IP `30r/s`、`burst=20`、超限 **429**（非 nginx 默认的 503） |
+| 审计日志 | `/var/log/nginx/llm-api-gateway.access.log` 含 `model` / `src` / `attempts` / `rid`（取自 `X-Gateway-*` 响应头） |
+| 防火墙 | ufw 已启用：默认 deny incoming，仅放行 22 / 80 / 443 |
+
+**为什么必须用 IP 证书而不是自签**：本生态的客户端会拒绝不受信任的证书（Claude Code
+对非回环地址直接拒绝 http://，也没有跳过 TLS 校验的开关）。自签等于必须关掉客户端
+那道保护 API key 的安全检查。IP 证书让**不需要任何域名**也能拿到受信任证书。
+
+**6 天证书是自动化问题，不是配置问题**：IP 证书只能用 `shortlived` 档案，所以 80 端口
+必须**永久**保留 ACME http-01 路径（最终配置里它没有退化成纯 301，就是为此）；简化成
+跳转会让续期失败，一周后站点直接不可用。`deploy/verify.sh` 每次都检查证书剩余天数与
+80 端口 challenge 响应。
+
+**流式三件套**（配错会让 SSE 从"正常"变成"卡住"）：
+
+```nginx
+proxy_buffering off;        # 否则分块被合并成最后一次性到达
+proxy_read_timeout 3600s;   # nginx 默认 60s，会砍断长回答
+chunked_transfer_encoding on;
+```
 
 ---
 
@@ -228,6 +261,9 @@ sudo systemctl restart llm-api-gateway
 | `error: load api keys: ...recovered from ...` + `restart counter is at 7` | 启动时密钥文件不可读且只能回退备份。这是**刻意**的致命错误：宁可拒绝启动，也不带着回滚的密钥集运行（否则备份之后撤销的密钥会复活） | 已把错误信息改成给出具体 `chown` 命令；单元加了 `StartLimitBurst=5`，5 次/分钟后进入 failed 可见状态。修好文件后 `systemctl restart` |
 | `store: temp file: open /etc/.../config.json.tmp-XXXX: read-only file system` | 单元的 `ProtectSystem=strict` 让 /etc 对进程只读，而管理面改配置要原子写。控制台"路由策略"页因此**每次保存都失败** | **已修复**：配置移到 `/var/lib/llm-api-gateway/config.json`（状态目录本就可写），`/etc` 只留 `env`。`sudo deploy/verify.sh` 的 "config persistence" 一节会持续检查这一点 |
 | `Permission denied`（在 /etc 下 touch） | `/etc/llm-api-gateway` 是 0750 root:llm-gateway，服务账户无写位 | **这是期望的隔离**：凭据目录必须只读。需要改配置请用状态目录里的那份 |
+| `unknown log format "gateway"` / `unknown directive "http2"` | `log_format` 未定义；`http2 on;` 是 nginx 1.25.1+ 的写法，Ubuntu 24.04 的 1.24 不认 | 用 `listen 443 ssl http2;` 旧式写法；`log_format` 必须在 `http` 块内声明。两者都由 `nginx -t` 在 `reload` 前拦下
+| 一周后客户端突然全部连不上 | 6 天 IP 证书续期失败：80 端口的 ACME 路径被改成纯跳转，或 certbot timer 停了 | `sudo deploy/verify.sh` 会报 certificate 项；检查 `systemctl list-timers | grep certbot` 与 80 端口的 challenge 响应
+| `verify.sh` 报 `https healthz -> HTTP 000, ssl_verify=1` 且地址是 `172.17.x` | 公网 IP 是 EIP/NAT，本机唯一接口地址是 Docker 网桥；证书签给公网 IP，连网桥会名称不匹配 | verify.sh 现在会校验"是否为公网地址"并依次尝试多个回显服务；必要时 `PUBIP=x.x.x.x sudo deploy/verify.sh`
 | `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-api-gateway/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-api-gateway/env` 后再跑 |
 | `./deploy/install.sh: 8: set: Illegal option -o pipefail` | 该脚本是仓库里唯一没有 shebang 的脚本，裸执行时落到 `sh`(dash) | **已修复**（`3203c78`）：补 shebang，并加 `make check-scripts` 挂进 `make test` 防回归 |
 | `label=sk-or-v1-32d...a4d` 出现在日志/响应里 | OpenRouter 的 `/key` 把凭据放在 `label` 字段返回（截断形式） | **已加固**（`6a03697`）：中转站自报字段按不可信输入脱敏，已截断的原样保留、可疑形状用 `upstream.Mask` |
@@ -249,11 +285,17 @@ sudo systemctl restart llm-api-gateway
   `GW_ADMIN_TOKEN`；`/metrics` 与 `/healthz` 是唯一公开面，且不含敏感值
 - 服务账户是 `--system` + `nologin`
 
-**建议补的**（按性价比排序）：
+**后来补上的**（相对本文早期版本）：
 
-1. **启用防火墙**：当前 ufw inactive、iptables 全 ACCEPT。除 SSH 外不必开放任何
-   入站端口（网关只听 127.0.0.1）。
-   `sudo ufw allow OpenSSH && sudo ufw enable`
+- ufw 已启用（默认 deny incoming），只放行 22 / 80 / 443
+- 客户端密钥已限速：`rpm=20`（对齐上游免费档上限）+ `daily_token_cap=150000`
+- 旧的无限制密钥已撤销（其明文曾出现在对话记录里，不宜继续有效）
+- 公网访问日志带 `X-Gateway-*` 审计字段，可回答"这次请求到底用了哪个模型"
+
+**仍建议补的**（按性价比排序）：
+
+1. **证书续期监控**：6 天证书靠 timer 静默续期，timer 一旦停就要 6 天后才发现。
+   把 `verify.sh` 的 certificate 检查挂到 cron，或对 `/healthz` 做外部探活
 2. **状态备份**：`/var/lib/llm-api-gateway` 只有轮转副本（现 21 个文件、428 KB）。
    加一条每日 cron 打包到异地，密钥文件 `env` 单独加密备份。
 3. **磁盘水位告警**：状态目录会缓慢增长（探测轨迹、备份轮转），当前用量可忽略，
