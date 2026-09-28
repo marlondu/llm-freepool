@@ -43,7 +43,7 @@ internal/router/      候选打分与排序（FR-5.1）、源级熔断规避
 internal/probe/       探测分级 L0/L1/L2、判定、逆退、每日预算
 internal/upstream/    出站客户端：多 key 轮换、每源速率上限、不转发客户端凭证
 internal/gateway/     OpenAI 入口、模型改写、SSE 透传、首字节前重试
-internal/sched/       周期任务：互斥、手动触发、运行历史
+internal/sched/       周期任务：互斥、手动触发、运行历史（内存 + 落盘 tasks.jsonl，FR-7.6）
 internal/store/       原子写 + 备份轮转 + 损坏回退 + 紧凑/缩进编码
 internal/state/       持久化接口（池/预算/配置/密钥的 load-save 接缝，FR-13.1）
 internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）

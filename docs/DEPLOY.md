@@ -36,7 +36,8 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
     env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
 /var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
-    pool.json  stats.json  keys.json  budget.json  events.jsonl  requests.jsonl
+    pool.json  stats.json  keys.json  budget.json
+    events.jsonl  requests.jsonl  tasks.jsonl
     gateway.lock  backups/
 /etc/systemd/system/llm-api-gateway.service
 用户 llm-gateway                 # --system --shell /usr/sbin/nologin
@@ -354,6 +355,36 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
   （32）。实测 **990 B/条**：线上真实速率下 7 天约 160 KB，1000 请求/天约 6.9 MB。
 - 阈值在 `config.json` 的 `security.trace_retention_days` /
   `security.trace_max_bytes` 调整。
+
+### 6.3 任务运行历史（tasks.jsonl）
+
+回答的是运维最常问的那个问题：**"我不在的时候有东西坏过吗"**。
+
+```bash
+# 只看失败（跨重启有效）
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks -failed -since 168h
+# 某个任务最近的运行
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks -job probe -since 24h
+
+# 管理 API
+curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
+  "http://127.0.0.1:8787/admin/api/tasks?failed=true&since=168h"
+```
+
+**落盘策略不是"全部落盘"**，这一点值得知道，否则会以为文件丢了记录：
+
+- **失败一律落盘**，无论哪个任务——这才是跨重启要留住的东西。
+- **成功的 `Quiet` 任务不落盘**。`keys` 任务每秒跑一次，全落就是每天 86,400 条；
+  `Quiet` 的含义就是"这个任务自己认为成功不值得写一行日志"，写进运维会读的文件
+  等于让那个决定变成谎言。**它的失败仍然落盘。**
+- **成功的非 Quiet 任务落盘**（discover / probe / persist，小时级）。
+
+**内存里的 `histCap` 历史（50 条）现在只是快路径**：它每秒就被 `keys` 的运行刷掉一轮，
+而 `?failed=true` 或带过滤的查询会自动回落到磁盘，所以"内存里没有"不再等于
+"没有这条记录"。控制台轮询（不带参数）走内存。
+
+保留期 **7 天**，阈值在 `config.json` 的 `security.job_retention_days` /
+`security.job_max_bytes` 调整。
 - 内存环（`security.route_log_size`，默认 200）**重启即清空**，但它只是快路径：查询
   会自动回落到磁盘，所以"内存里没有"不再等于"没有这条请求"。
 

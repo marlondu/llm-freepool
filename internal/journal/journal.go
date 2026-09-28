@@ -556,3 +556,56 @@ func parseStamp(pattern *regexp.Regexp, name string) (time.Time, error) {
 	}
 	return time.Parse(stampLayout, m[1])
 }
+
+// ParseSince interprets a window argument as a start time relative to now.
+//
+// It accepts an absolute RFC3339 timestamp ("2026-09-28T12:00:00Z") or a duration.
+// The duration form additionally understands "d" and "w", because Go's
+// time.ParseDuration does not: it stops at hours, so the natural thing to type —
+// and the thing a query's own default value is written as — would be rejected with
+// "unknown unit \"d\"". An operator should not have to know which units the standard
+// library happens to support in order to ask for a week of history.
+//
+// A negative result is an error rather than a silently clamped zero, so a typo
+// cannot quietly turn into "the whole retention window".
+func ParseSince(raw string, now time.Time) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, nil
+	}
+	d, err := parseWindow(raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if d < 0 {
+		return time.Time{}, fmt.Errorf("journal: negative window %q", raw)
+	}
+	return now.Add(-d), nil
+}
+
+// parseWindow extends time.ParseDuration with day and week units.
+//
+// Only a trailing d or w is rewritten, so "7d" and "2w" work and "36h" passes
+// through untouched. A mixed form like "1d12h" is not rewritten: the trailing unit
+// is what carries the multiplier, and "1d12h" falls through to time.ParseDuration,
+// which rejects it. That is deliberate — silently reinterpreting a compound
+// duration would be a worse surprise than a clear error.
+func parseWindow(raw string) (time.Duration, error) {
+	var mult int
+	num := raw
+	switch {
+	case strings.HasSuffix(raw, "w"):
+		mult, num = 7*24, strings.TrimSuffix(raw, "w")
+	case strings.HasSuffix(raw, "d"):
+		mult, num = 24, strings.TrimSuffix(raw, "d")
+	}
+	if mult == 0 {
+		return time.ParseDuration(raw)
+	}
+	// What is left is a bare number, so it needs a unit of its own before
+	// time.ParseDuration will look at it; hours is the unit the multiplier is in.
+	d, err := time.ParseDuration(num + "h")
+	if err != nil {
+		return 0, err
+	}
+	return d * time.Duration(mult), nil
+}

@@ -35,6 +35,7 @@ import (
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/routes"
+	"llm-api-gateway/internal/sched"
 	"llm-api-gateway/internal/store"
 )
 
@@ -110,6 +111,17 @@ type TraceStore interface {
 }
 
 var _ TraceStore = (*routes.TraceStore)(nil)
+
+// JobHistoryStore is the task run history (FR-13.5, FR-7.6), the third history
+// behind the interface layer.
+type JobHistoryStore interface {
+	Record(sched.Run) error
+	Query(sched.HistoryFilter) (sched.HistoryResult, error)
+	Flush() error
+	Close() error
+}
+
+var _ JobHistoryStore = (*sched.HistoryStore)(nil)
 
 // Files is the default, file-backed implementation of every interface here. It
 // is the only implementation today and the reference for any future backend: a

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 )
@@ -46,6 +47,10 @@ type Scheduler struct {
 	histCap int
 	log     *slog.Logger
 
+	// store, when set, receives the runs worth persisting (see persistable).
+	// Guarded by mu so a late Attach cannot race a job already executing.
+	store *HistoryStore
+
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
 }
@@ -81,6 +86,24 @@ func (s *Scheduler) Add(j Job) error {
 	defer s.mu.Unlock()
 	s.jobs[j.Name] = j
 	return nil
+}
+
+// AttachHistory makes the scheduler persist the runs worth keeping, so run
+// history survives a restart (FR-7.6, FR-13.5).
+//
+// It is separate from New so a scheduler that only wants in-memory history — the
+// tests, and any caller that does not want a file written — keeps working.
+func (s *Scheduler) AttachHistory(h *HistoryStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.store = h
+}
+
+// HistoryStore returns the attached store, or nil.
+func (s *Scheduler) HistoryStore() *HistoryStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.store
 }
 
 // Jobs returns the registered jobs.
@@ -196,6 +219,72 @@ func (s *Scheduler) execute(ctx context.Context, j Job) Run {
 	if len(s.history) > s.histCap {
 		s.history = s.history[:s.histCap]
 	}
+	store := s.store
 	s.mu.Unlock()
+
+	// Persisted outside the lock, and a failure to write must not turn a
+	// successful job into a failed one: the run already happened, and the
+	// in-memory history already has it.
+	if store != nil && persistable(j, run) {
+		if err := store.Record(run); err != nil {
+			s.log.Warn("could not persist the job run", "job", j.Name, "err", err)
+		}
+	}
 	return run
+}
+
+// WarmHistory seeds the in-memory history from persisted runs, newest first, so a
+// restart does not erase the record of what the jobs were doing before it.
+//
+// Only entries newer than the oldest one already held are added: a warm-up racing
+// live jobs must not replace a current record with an older one. The return value
+// is how many restored runs are actually *retained* after the cap is applied, not
+// how many were appended — a caller logging this number would otherwise claim to
+// have restored a hundred records into a fifty-entry history.
+func (s *Scheduler) WarmHistory(runs []Run) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var oldest time.Time
+	for _, r := range s.history {
+		if oldest.IsZero() || r.StartedAt.Before(oldest) {
+			oldest = r.StartedAt
+		}
+	}
+	// Tagged so the survivors can be counted after sorting and truncating.
+	merged := make([]taggedRun, 0, len(s.history)+len(runs))
+	for _, r := range s.history {
+		merged = append(merged, taggedRun{run: r})
+	}
+	for _, r := range runs {
+		if r.Job == "" {
+			continue
+		}
+		if !oldest.IsZero() && !r.StartedAt.After(oldest) {
+			continue
+		}
+		merged = append(merged, taggedRun{run: r, restored: true})
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		return merged[i].run.StartedAt.After(merged[j].run.StartedAt)
+	})
+	if len(merged) > s.histCap {
+		merged = merged[:s.histCap]
+	}
+
+	kept := 0
+	s.history = make([]Run, 0, len(merged))
+	for _, m := range merged {
+		s.history = append(s.history, m.run)
+		if m.restored {
+			kept++
+		}
+	}
+	return kept
+}
+
+// taggedRun marks a history entry as having come from disk, so WarmHistory can
+// report how many restored runs survived the cap.
+type taggedRun struct {
+	run      Run
+	restored bool
 }

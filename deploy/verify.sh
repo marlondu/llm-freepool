@@ -317,7 +317,7 @@ fi
 
 echo
 echo "== state =="
-for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl admin-token; do
+for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl tasks.jsonl admin-token; do
   if [[ -e "$STATE/$f" ]]; then
     pass "state/$f" "$(stat -c '%a %U:%G' "$STATE/$f")"
   else
@@ -347,6 +347,18 @@ if [[ -e "$STATE/events.jsonl" ]]; then
     bad "events no secrets" "a body/credential-shaped field appears in the audit stream (FR-10.3)"
   else
     pass "events no secrets" "$(cat "$STATE"/events*.jsonl 2>/dev/null | wc -l) event(s), no body or credential fields"
+  fi
+fi
+# Task run history (FR-13.5, FR-7.6). The failure-count line is the one an
+# operator reads: an empty history and a history nobody is writing both look like
+# "nothing failed", so the store has to be shown as live.
+if [[ -e "$STATE/tasks.jsonl" ]]; then
+  if sudo -u llm-gateway test -w "$STATE/tasks.jsonl" 2>/dev/null \
+     || [[ -w "$STATE/tasks.jsonl" ]]; then
+    failed=$(sudo grep -c '"error":' "$STATE"/tasks*.jsonl 2>/dev/null | awk -F: '{s+=$NF} END {print s+0}')
+    pass "tasks writable" "$failed recorded failure(s) so far; the service can append"
+  else
+    bad "tasks writable" "$STATE/tasks.jsonl is not writable by llm-gateway: job failures will not be recorded"
   fi
 fi
 # The request trace (FR-13.4). The same two properties as the audit stream, plus

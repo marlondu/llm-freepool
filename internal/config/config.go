@@ -264,6 +264,17 @@ type Security struct {
 	// TraceMaxBytes is the size at which the trace log rotates. Zero means the
 	// package default (8 MiB).
 	TraceMaxBytes int64 `json:"trace_max_bytes"`
+
+	// JobRetentionDays is how long task run history is kept (FR-7.6, FR-13.5).
+	// Zero means the package default (7 days); a negative value keeps it forever.
+	//
+	// Note this is a floor, not a ceiling on what is stored: failures are always
+	// kept for the whole window regardless of frequency, while a successful
+	// per-second housekeeping job is not stored at all.
+	JobRetentionDays int `json:"job_retention_days"`
+	// JobMaxBytes is the size at which the job history rotates. Zero means the
+	// package default (8 MiB).
+	JobMaxBytes int64 `json:"job_max_bytes"`
 }
 
 // EventRetention returns how long rotated event files are kept. A negative
@@ -283,6 +294,14 @@ func (s Security) TraceRetention() time.Duration {
 
 // TraceRotateBytes returns the size at which the trace log rotates.
 func (s Security) TraceRotateBytes() int64 { return s.TraceMaxBytes }
+
+// JobHistoryRetention returns how long task run history is kept (FR-7.6).
+func (s Security) JobHistoryRetention() time.Duration {
+	return time.Duration(s.JobRetentionDays) * 24 * time.Hour
+}
+
+// JobHistoryRotateBytes returns the size at which the job history rotates.
+func (s Security) JobHistoryRotateBytes() int64 { return s.JobMaxBytes }
 
 // ClientKeysRequired reports the effective client-key policy (default true).
 func (s Security) ClientKeysRequired() bool {
@@ -334,6 +353,10 @@ func Default() Config {
 			// it still matters; audit answers "who changed what", which is not.
 			TraceRetentionDays: 7,
 			TraceMaxBytes:      8 << 20,
+			// 7 days of task history: enough to cover a weekend and catch a
+			// failure nobody was watching for.
+			JobRetentionDays: 7,
+			JobMaxBytes:      8 << 20,
 		},
 		Sources: []Source{{
 			ID:        "openrouter",
@@ -449,6 +472,12 @@ func (c *Config) applyDefaults() {
 	if c.Security.TraceMaxBytes == 0 {
 		c.Security.TraceMaxBytes = def.Security.TraceMaxBytes
 	}
+	if c.Security.JobRetentionDays == 0 {
+		c.Security.JobRetentionDays = def.Security.JobRetentionDays
+	}
+	if c.Security.JobMaxBytes == 0 {
+		c.Security.JobMaxBytes = def.Security.JobMaxBytes
+	}
 	if c.Security.RouteLogSize == 0 {
 		c.Security.RouteLogSize = def.Security.RouteLogSize
 	}
@@ -556,6 +585,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Security.TraceMaxBytes < 0 {
 		problems = append(problems, "security.trace_max_bytes cannot be negative (0 selects the default)")
+	}
+	if c.Security.JobMaxBytes < 0 {
+		problems = append(problems, "security.job_max_bytes cannot be negative (0 selects the default)")
 	}
 	if c.Security.RouteLogSize < 0 {
 		problems = append(problems, "security.route_log_size cannot be negative")

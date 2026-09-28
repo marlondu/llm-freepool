@@ -107,6 +107,8 @@
     "event_retention_days": 30,
     "event_max_bytes": 8388608,
     "trace_retention_days": 7,
-    "trace_max_bytes": 8388608
+    "trace_max_bytes": 8388608,
+    "job_retention_days": 7,
+    "job_max_bytes": 8388608
   }
 }

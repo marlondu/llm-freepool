@@ -8,6 +8,7 @@
 //	gateway pool            list the model pool
 //	gateway events          read the management audit stream
 //	gateway requests        search the persisted request trace
+//	gateway tasks          task run history (what failed while you were away)
 //	gateway check-key       report upstream quota for each source
 //	gateway init            write a sample config.json
 //
@@ -42,6 +43,7 @@ import (
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/eventlog"
 	"llm-api-gateway/internal/gateway"
+	"llm-api-gateway/internal/journal"
 	"llm-api-gateway/internal/metrics"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
@@ -64,6 +66,7 @@ commands:
   pool         list the model pool
   events       read the management audit stream (who changed what, when)
   requests     search the request trace (which request, which model, what status)
+  tasks        task run history, including failures from before a restart
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|update|revoke|delete)
@@ -136,6 +139,8 @@ func run(args []string) error {
 		return cmdEvents(args)
 	case "requests":
 		return cmdRequests(args)
+	case "tasks":
+		return cmdTasks(args)
 	case "check-key":
 		return cmdCheckKey(args)
 	case "check-config":
@@ -869,13 +874,11 @@ func cmdEvents(args []string) error {
 		}
 		filter.To = t
 	case *since != "":
-		if t, derr := time.Parse(time.RFC3339, *since); derr == nil {
-			filter.From = t
-		} else if d, derr := time.ParseDuration(*since); derr == nil {
-			filter.From = now.Add(-d)
-		} else {
-			return fmt.Errorf("since must be RFC3339 or a duration like 24h: %w", derr)
+		t, derr := journal.ParseSince(*since, now)
+		if derr != nil {
+			return fmt.Errorf("since must be RFC3339 or a duration like 24h or 7d: %w", derr)
 		}
+		filter.From = t
 	}
 
 	result, err := events.Query(filter)
@@ -963,13 +966,11 @@ func cmdRequests(args []string) error {
 		}
 		filter.To = t
 	case *since != "":
-		if t, derr := time.Parse(time.RFC3339, *since); derr == nil {
-			filter.From = t
-		} else if d, derr := time.ParseDuration(*since); derr == nil {
-			filter.From = now.Add(-d)
-		} else {
-			return fmt.Errorf("since must be RFC3339 or a duration like 24h: %w", derr)
+		t, derr := journal.ParseSince(*since, now)
+		if derr != nil {
+			return fmt.Errorf("since must be RFC3339 or a duration like 24h or 7d: %w", derr)
 		}
+		filter.From = t
 	}
 
 	result, err := trace.Query(filter)
@@ -1025,6 +1026,99 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// --- task run history ---
+
+// cmdTasks prints the persisted job run history (FR-7.6, FR-13.5).
+//
+// The default view is the failures, which is the reason the history is persisted
+// at all: "-failed" answers "did anything break while I was away" even across a
+// restart, when the in-memory history is empty.
+func cmdTasks(args []string) error {
+	fs := flag.NewFlagSet("tasks", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	since := fs.String("since", "7d", "how far back to look: duration (168h) or RFC3339 timestamp")
+	until := fs.String("until", "", "stop before this RFC3339 timestamp (default now)")
+	jobName := fs.String("job", "", "only this job name")
+	failedOnly := fs.Bool("failed", false, "only runs that reported an error")
+	limit := fs.Int("limit", 20, "maximum runs, newest first")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+
+	store, err := sched.OpenHistory(sched.HistoryOptions{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.JobHistoryRetention(),
+		MaxBytes:  cfg.Security.JobHistoryRotateBytes(),
+	})
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	now := time.Now()
+	filter := sched.HistoryFilter{Job: *jobName, FailedOnly: *failedOnly, Limit: *limit, To: now}
+	switch {
+	case *until != "":
+		t, perr := time.Parse(time.RFC3339, *until)
+		if perr != nil {
+			return fmt.Errorf("until must be RFC3339: %w", perr)
+		}
+		filter.To = t
+	case *since != "":
+		t, derr := journal.ParseSince(*since, now)
+		if derr != nil {
+			return fmt.Errorf("since must be RFC3339 or a duration like 24h or 7d: %w", derr)
+		}
+		filter.From = t
+	}
+
+	result, err := store.Query(filter)
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		data, _ := json.MarshalIndent(map[string]any{
+			"count": len(result.Runs), "files_read": result.FilesRead,
+			"skipped": result.Skipped, "runs": result.Runs,
+		}, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	if len(result.Runs) == 0 {
+		if *failedOnly {
+			fmt.Printf("no failed runs since %s\n", filter.From.UTC().Format(time.RFC3339))
+		} else {
+			fmt.Printf("no runs since %s\n", filter.From.UTC().Format(time.RFC3339))
+		}
+		return nil
+	}
+	fmt.Printf("%-20s %-10s %-9s %s\n", "STARTED", "JOB", "DURATION", "RESULT")
+	for _, r := range result.Runs {
+		outcome := "ok"
+		if r.Err != "" {
+			outcome = "FAILED: " + r.Err
+		} else if r.Summary != "" {
+			outcome = r.Summary
+		}
+		fmt.Printf("%-20s %-10s %-9s %s\n",
+			r.StartedAt.UTC().Format("2006-01-02T15:04:05Z"),
+			truncate(r.Job, 10), r.Duration.Round(time.Millisecond), truncate(outcome, 90))
+	}
+	if result.Skipped > 0 {
+		fmt.Printf("\nwarning: %d unreadable line(s) skipped across %d file(s) "+
+			"(a crash mid-append leaves a partial record)\n", result.Skipped, result.FilesRead)
+	}
+	return nil
 }
 
 // --- key check ---
@@ -1358,6 +1452,34 @@ func cmdServe(args []string) error {
 	}
 
 	scheduler := sched.New(log, 50)
+
+	// Task run history on disk (FR-7.6, FR-13.5). Fatal on failure for the same
+	// reason the other two histories are: a history that silently records nothing
+	// leaves an operator with an empty list that looks exactly like "nothing
+	// failed", which is the one conclusion it must never support.
+	jobHistory, err := sched.OpenHistory(sched.HistoryOptions{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.JobHistoryRetention(),
+		MaxBytes:  cfg.Security.JobHistoryRotateBytes(),
+	})
+	if err != nil {
+		return fmt.Errorf("open job history: %w", err)
+	}
+	defer func() {
+		if cerr := jobHistory.Close(); cerr != nil {
+			log.Warn("closing the job history failed", "err", cerr)
+		}
+	}()
+	scheduler.AttachHistory(jobHistory)
+	if restored, err := jobHistory.Restore(50); err != nil {
+		log.Warn("could not restore the job run history", "err", err)
+	} else if n := scheduler.WarmHistory(restored); n > 0 {
+		log.Info("job run history restored", "runs", n, "path", sched.HistoryPath(cfg.StateDir))
+	}
+	log.Info("job run history ready",
+		"path", sched.HistoryPath(cfg.StateDir),
+		"retention_days", cfg.Security.JobRetentionDays,
+		"rotate_bytes", cfg.Security.JobHistoryRotateBytes())
 	if err := scheduler.Add(sched.Job{
 		Name: "discover", Interval: currentCfg.DiscoveryInterval(), RunOnStart: false,
 		Run: func(ctx context.Context) error { return seed(ctx) },

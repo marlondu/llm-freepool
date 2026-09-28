@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"llm-api-gateway/internal/eventlog"
+	"llm-api-gateway/internal/journal"
 )
 
 // handleEvents serves the management audit stream (FR-14.11).
@@ -107,26 +108,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // parseEventTime accepts either an absolute RFC3339 timestamp or a duration
-// relative to now ("24h", "90m", "168h").
+// relative to now ("24h", "7d", "2w").
 //
 // The duration form is what an operator actually types when asking "what did
 // anyone change today", and it keeps the console from having to format dates.
+// The parsing itself lives in internal/journal so the three history endpoints and
+// their CLI counterparts agree on exactly which spellings are accepted.
 func parseEventTime(raw string, now time.Time) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if d < 0 {
-		return time.Time{}, errNegativeWindow
-	}
-	return now.Add(-d), nil
+	return journal.ParseSince(raw, now)
 }
-
-type windowError string
-
-func (e windowError) Error() string { return string(e) }
-
-const errNegativeWindow = windowError("negative duration")

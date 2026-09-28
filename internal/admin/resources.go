@@ -15,6 +15,7 @@ import (
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/routes"
+	"llm-api-gateway/internal/sched"
 )
 
 // --- sources (FR-8.1) ---
@@ -754,9 +755,23 @@ func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
 
 // --- tasks (FR-8.6) ---
 
+// handleTasks serves the job list and run history (FR-7.4, FR-13.5).
+//
+// Query parameters:
+//
+//	limit    newest N runs; default 50
+//	since    duration ("7d") or RFC3339; default 7d
+//	until    RFC3339; default now
+//	job      exact job name
+//	failed   "true" keeps only runs that reported an error
+//	source   "live" (in-memory) or "trace" (persisted); default "auto"
+//
+// "?failed=true&since=7d" is the query this endpoint exists for: what broke while
+// nobody was watching. It is answered from disk, so it still works after a
+// restart that cleared the in-memory history.
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	if s.Scheduler == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"jobs": []any{}, "history": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []any{}, "history": []any{}, "count": 0})
 		return
 	}
 	jobs := []map[string]any{}
@@ -767,7 +782,69 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	sort.Slice(jobs, func(i, j int) bool { return jobs[i]["name"].(string) < jobs[j]["name"].(string) })
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs, "history": s.Scheduler.History()})
+
+	q := r.URL.Query()
+	limit := atoiDefault(q.Get("limit"), 50)
+	if limit <= 0 {
+		limit = 50
+	}
+	failedOnly := q.Get("failed") == "true"
+	jobName := q.Get("job")
+
+	// A bare listing is what the console polls; the in-memory history answers it
+	// without touching the disk.
+	wantsRecent := jobName == "" && !failedOnly && q.Get("since") == "" && q.Get("until") == ""
+	store := s.Scheduler.HistoryStore()
+	source := q.Get("source")
+	if store == nil {
+		source = "live"
+	}
+
+	var (
+		history []sched.Run
+		out     = map[string]any{"jobs": jobs, "source": "live"}
+	)
+	if source == "trace" || (source != "live" && !wantsRecent && store != nil) {
+		now := s.clock()
+		filter := sched.HistoryFilter{Job: jobName, FailedOnly: failedOnly, Limit: limit, To: now}
+		if raw := q.Get("since"); raw != "" {
+			t, err := parseEventTime(raw, now)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request",
+					"since must be RFC3339 or a duration like 168h")
+				return
+			}
+			filter.From = t
+		} else {
+			filter.From = now.Add(-7 * 24 * time.Hour)
+		}
+		if raw := q.Get("until"); raw != "" {
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", "until must be RFC3339")
+				return
+			}
+			filter.To = t
+		}
+		result, err := store.Query(filter)
+		if err != nil {
+			s.logger().Error("job history query failed", "err", err)
+			writeError(w, http.StatusInternalServerError, "query_failed", "could not read the job history")
+			return
+		}
+		history = result.Runs
+		out["source"] = "trace"
+		out["files_read"] = result.FilesRead
+		out["skipped"] = result.Skipped
+	} else {
+		history = s.Scheduler.History()
+		if limit > 0 && len(history) > limit {
+			history = history[:limit]
+		}
+	}
+	out["history"] = history
+	out["count"] = len(history)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleTaskRun(w http.ResponseWriter, r *http.Request) {
