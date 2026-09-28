@@ -51,9 +51,13 @@ func openTest(t *testing.T, opt Options) *Log {
 	return l
 }
 
-func event(l *Log, actor, method, route string, status int) Event {
+// event builds a record stamped with the test clock. The clock is passed in
+// rather than read off the Log: the log's own clock now lives in the journal
+// underneath, and a test that reached into it would be asserting on the
+// implementation instead of the behaviour.
+func event(now func() time.Time, actor, method, route string, status int) Event {
 	return Event{
-		At: l.opt.now(), Actor: actor, Method: method, Route: route,
+		At: now(), Actor: actor, Method: method, Route: route,
 		Path: route, Status: status,
 	}
 }
@@ -78,9 +82,9 @@ func TestAppendAndQuery(t *testing.T) {
 	l := openTest(t, Options{})
 
 	want := []Event{
-		event(l, "token", "POST", "/admin/api/sources", 200),
-		event(l, "session", "PATCH", "/admin/api/keys/key_1", 200),
-		event(l, "anonymous", "POST", "/admin/api/keys", 401),
+		event(l.now, "token", "POST", "/admin/api/sources", 200),
+		event(l.now, "session", "PATCH", "/admin/api/keys/key_1", 200),
+		event(l.now, "anonymous", "POST", "/admin/api/keys", 401),
 	}
 	for _, e := range want {
 		if err := l.Append(e); err != nil {
@@ -174,7 +178,7 @@ func TestRetentionExpiresRotatedFiles(t *testing.T) {
 	l := openTest(t, Options{Dir: dir, MaxBytes: 200, Retention: 24 * time.Hour, Now: clk.Now})
 
 	for i := 0; i < 20; i++ {
-		if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+		if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 			t.Fatalf("append: %v", err)
 		}
 		clk.advance(time.Minute)
@@ -187,7 +191,7 @@ func TestRetentionExpiresRotatedFiles(t *testing.T) {
 	// A rotation after the window has passed must clean up as it goes, so the
 	// log cannot accumulate expired files indefinitely.
 	clk.advance(48 * time.Hour)
-	if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+	if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 		t.Fatalf("append after expiry: %v", err)
 	}
 
@@ -208,7 +212,7 @@ func TestRetentionExpiresOnOpen(t *testing.T) {
 	clk := newClock()
 	l := openTest(t, Options{Dir: dir, MaxBytes: 200, Retention: time.Hour, Now: clk.Now})
 	for i := 0; i < 10; i++ {
-		if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+		if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 			t.Fatalf("append: %v", err)
 		}
 		clk.advance(time.Minute)
@@ -243,7 +247,7 @@ func TestMaxFilesBoundsDisk(t *testing.T) {
 	l := openTest(t, Options{Dir: dir, MaxBytes: 150, MaxFiles: 3, Retention: -1, Now: clk.Now})
 
 	for i := 0; i < 30; i++ {
-		if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+		if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 			t.Fatalf("append: %v", err)
 		}
 		clk.advance(time.Second)
@@ -261,7 +265,7 @@ func TestTornLineIsSkippedAndCounted(t *testing.T) {
 	l := openTest(t, Options{Dir: dir})
 
 	for i := 0; i < 3; i++ {
-		if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+		if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 			t.Fatalf("append: %v", err)
 		}
 	}
@@ -415,7 +419,7 @@ func TestAppendAfterCloseFails(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err == nil {
+	if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err == nil {
 		t.Error("append after close succeeded; it must fail instead of reopening")
 	}
 	if err := l.Close(); err != nil {
@@ -437,7 +441,7 @@ func TestOpenRequiresDir(t *testing.T) {
 func TestFilePermissionsAreRestrictive(t *testing.T) {
 	dir := t.TempDir()
 	l := openTest(t, Options{Dir: dir})
-	if err := l.Append(event(l, "token", "POST", "/admin/api/keys", 200)); err != nil {
+	if err := l.Append(event(l.now, "token", "POST", "/admin/api/keys", 200)); err != nil {
 		t.Fatalf("append: %v", err)
 	}
 	info, err := os.Stat(filepath.Join(dir, FileName))

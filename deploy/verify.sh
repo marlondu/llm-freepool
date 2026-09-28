@@ -317,7 +317,7 @@ fi
 
 echo
 echo "== state =="
-for f in pool.json stats.json keys.json budget.json events.jsonl admin-token; do
+for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl admin-token; do
   if [[ -e "$STATE/$f" ]]; then
     pass "state/$f" "$(stat -c '%a %U:%G' "$STATE/$f")"
   else
@@ -347,6 +347,24 @@ if [[ -e "$STATE/events.jsonl" ]]; then
     bad "events no secrets" "a body/credential-shaped field appears in the audit stream (FR-10.3)"
   else
     pass "events no secrets" "$(cat "$STATE"/events*.jsonl 2>/dev/null | wc -l) event(s), no body or credential fields"
+  fi
+fi
+# The request trace (FR-13.4). The same two properties as the audit stream, plus
+# the one that matters most for a trace: no request or response content on disk.
+if [[ -e "$STATE/requests.jsonl" ]]; then
+  if sudo -u llm-gateway test -w "$STATE/requests.jsonl" 2>/dev/null \
+     || [[ -w "$STATE/requests.jsonl" ]]; then
+    pass "trace writable" "the service can append to the request trace"
+  else
+    bad "trace writable" "$STATE/requests.jsonl is not writable by llm-gateway: requests will be served but never traced"
+  fi
+  if grep -qE '"(body|messages|prompt|content|request|response|headers|authorization)"' \
+       "$STATE"/requests*.jsonl 2>/dev/null; then
+    bad "trace no bodies" "a request/response-shaped field appears in the request trace (FR-10.3)"
+  else
+    tr_records=$(cat "$STATE"/requests*.jsonl 2>/dev/null | wc -l)
+    tr_bytes=$(cat "$STATE"/requests*.jsonl 2>/dev/null | wc -c)
+    pass "trace no bodies" "$tr_records record(s), ${tr_bytes} B, no request or response content"
   fi
 fi
 if [[ -d "$STATE" ]]; then

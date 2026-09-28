@@ -255,6 +255,15 @@ type Security struct {
 	// EventMaxBytes is the size at which the event log rotates into a new file.
 	// Zero means the package default (8 MiB).
 	EventMaxBytes int64 `json:"event_max_bytes"`
+
+	// TraceRetentionDays is how long request traces are kept (FR-13.4, D11).
+	// Zero means the package default (7 days); a negative value keeps them
+	// forever, which is a deliberate choice to make rather than an accident to
+	// fall into.
+	TraceRetentionDays int `json:"trace_retention_days"`
+	// TraceMaxBytes is the size at which the trace log rotates. Zero means the
+	// package default (8 MiB).
+	TraceMaxBytes int64 `json:"trace_max_bytes"`
 }
 
 // EventRetention returns how long rotated event files are kept. A negative
@@ -266,6 +275,14 @@ func (s Security) EventRetention() time.Duration {
 
 // EventRotateBytes returns the size at which the event log rotates.
 func (s Security) EventRotateBytes() int64 { return s.EventMaxBytes }
+
+// TraceRetention returns how long rotated request-trace files are kept (D11).
+func (s Security) TraceRetention() time.Duration {
+	return time.Duration(s.TraceRetentionDays) * 24 * time.Hour
+}
+
+// TraceRotateBytes returns the size at which the trace log rotates.
+func (s Security) TraceRotateBytes() int64 { return s.TraceMaxBytes }
 
 // ClientKeysRequired reports the effective client-key policy (default true).
 func (s Security) ClientKeysRequired() bool {
@@ -312,6 +329,11 @@ func Default() Config {
 			// not be a tunable someone can raise by accident.
 			EventRetentionDays: 30,
 			EventMaxBytes:      8 << 20,
+			// 7 days for request traces (D11), against 30 for the audit stream:
+			// a trace answers "why was this request wrong", which is asked while
+			// it still matters; audit answers "who changed what", which is not.
+			TraceRetentionDays: 7,
+			TraceMaxBytes:      8 << 20,
 		},
 		Sources: []Source{{
 			ID:        "openrouter",
@@ -421,6 +443,12 @@ func (c *Config) applyDefaults() {
 	if c.Security.EventMaxBytes == 0 {
 		c.Security.EventMaxBytes = def.Security.EventMaxBytes
 	}
+	if c.Security.TraceRetentionDays == 0 {
+		c.Security.TraceRetentionDays = def.Security.TraceRetentionDays
+	}
+	if c.Security.TraceMaxBytes == 0 {
+		c.Security.TraceMaxBytes = def.Security.TraceMaxBytes
+	}
 	if c.Security.RouteLogSize == 0 {
 		c.Security.RouteLogSize = def.Security.RouteLogSize
 	}
@@ -525,6 +553,9 @@ func (c *Config) Validate() error {
 		// bound, and a negative value would disable it. Unlike the retention
 		// setting, "never rotate" has no legitimate reading.
 		problems = append(problems, "security.event_max_bytes cannot be negative (0 selects the default)")
+	}
+	if c.Security.TraceMaxBytes < 0 {
+		problems = append(problems, "security.trace_max_bytes cannot be negative (0 selects the default)")
 	}
 	if c.Security.RouteLogSize < 0 {
 		problems = append(problems, "security.route_log_size cannot be negative")

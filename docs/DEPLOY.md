@@ -36,7 +36,8 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
     env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
 /var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
-    pool.json  stats.json  keys.json  budget.json  events.jsonl  gateway.lock  backups/
+    pool.json  stats.json  keys.json  budget.json  events.jsonl  requests.jsonl
+    gateway.lock  backups/
 /etc/systemd/system/llm-api-gateway.service
 用户 llm-gateway                 # --system --shell /usr/sbin/nologin
 ```
@@ -313,6 +314,48 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
   是为了让其余记录在正需要的时候仍然可用。
 - 保留期与阈值在 `config.json` 的 `security.event_retention_days` /
   `security.event_max_bytes` 调整。
+
+### 6.2 请求轨迹（requests.jsonl）
+
+每服务一个请求，追加一条**路由元数据**到 `requests.jsonl`：请求 id、请求的模型名、
+最终选中的模型、候选打分、每次尝试及其结果、延迟、TTFT、调用密钥、状态码。
+
+查询方式：
+
+```bash
+# 客户端报错时给的 id 是什么
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -id req_1756363210123456789
+# 某个模型最近怎么样（含失败）
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 24h -model gpt-4o
+# 只看 502
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 7d -status 502
+sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 168h -json
+
+# 管理 API（与 CLI 同一批文件）
+curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
+  "http://127.0.0.1:8787/admin/api/requests?since=24h&status=502"
+curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
+  "http://127.0.0.1:8787/admin/api/requests/req_1756363210123456789"
+```
+
+运维须知：
+
+- **`X-Request-Id` 就是这里的 `request_id`**。客户端在响应头里拿到它，运维把它当成
+  投诉凭据来查即可——**重启后仍然查得到**，因为网关启动时会把最近的记录读回内存环。
+- **正文不落盘**（FR-10.3）。字段全是路由元数据；`grep '"messages"' requests*.jsonl`
+  无命中，`deploy/verify.sh` 的 "trace no bodies" 一项会持续检查这一点。
+- **落盘是缓冲的，不是每条 fsync**。已接收的记录立刻进 page cache（进程崩溃不丢），
+  由 persist 定时任务（默认 30 秒）落盘。**只有机器断电可能丢最后一个间隔**；正常
+  `systemctl restart` 会先 flush，什么都不丢。这是为了不在每个请求前放一次磁盘往返
+  （NFR-1）。
+- 输出里的 `warning: N unreadable line(s) skipped` 表示某次崩溃把一行写坏了——是告诉你
+  **轨迹有缺口**，不是要修的故障。
+- 保留期 **7 天**（D11，与审计流的 30 天不同），按大小轮转（默认 8 MiB）+ 文件数上限
+  （32）。实测 **990 B/条**：线上真实速率下 7 天约 160 KB，1000 请求/天约 6.9 MB。
+- 阈值在 `config.json` 的 `security.trace_retention_days` /
+  `security.trace_max_bytes` 调整。
+- 内存环（`security.route_log_size`，默认 200）**重启即清空**，但它只是快路径：查询
+  会自动回落到磁盘，所以"内存里没有"不再等于"没有这条请求"。
 
 ---
 

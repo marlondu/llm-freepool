@@ -14,6 +14,7 @@ import (
 	"llm-api-gateway/internal/config"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/routes"
 )
 
 // --- sources (FR-8.1) ---
@@ -791,15 +792,100 @@ func (s *Server) handleTaskRun(w http.ResponseWriter, r *http.Request) {
 
 // --- request tracing (FR-11.4) ---
 
+// handleRequestsList serves the request trace (FR-13.4).
+//
+// Query parameters:
+//
+//	limit      newest N decisions; default 50
+//	since      duration ("24h") or RFC3339; default 24h
+//	until      RFC3339; default now
+//	id         exact request id
+//	model      substring of the requested or chosen model
+//	status     exact HTTP status
+//	key        exact calling key id
+//	source     "live" (in-memory ring) or "trace" (persisted); default "auto"
+//
+// "auto" reads the ring when it already holds enough matches, and falls back to
+// the persisted trace otherwise. That is what makes a restart a non-event: the
+// console keeps working, and a window wider than the ring still answers from
+// disk instead of silently reporting a short history.
 func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 	if s.RouteLog == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"requests": []any{}})
 		return
 	}
-	limit := atoiDefault(r.URL.Query().Get("limit"), 50)
+	q := r.URL.Query()
+	limit := atoiDefault(q.Get("limit"), 50)
+	if limit <= 0 {
+		limit = 50
+	}
+
+	trace := s.RouteLog.Trace()
+	source := q.Get("source")
+	now := s.clock()
+	filter := routes.TraceFilter{
+		From:      now.Add(-24 * time.Hour),
+		Limit:     limit,
+		RequestID: q.Get("id"),
+		Model:     q.Get("model"),
+		KeyID:     q.Get("key"),
+	}
+	if raw := q.Get("since"); raw != "" {
+		t, err := parseEventTime(raw, now)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request",
+				"since must be RFC3339 or a duration like 24h")
+			return
+		}
+		filter.From = t
+	}
+	if raw := q.Get("until"); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "until must be RFC3339")
+			return
+		}
+		filter.To = t
+	}
+	if raw := q.Get("status"); raw != "" {
+		code, err := strconv.Atoi(raw)
+		if err != nil || code < 100 || code > 599 {
+			writeError(w, http.StatusBadRequest, "bad_request", "status must be an HTTP status code")
+			return
+		}
+		filter.Status = code
+	}
+
+	// A pure "give me the newest N" query is what the console polls, and the ring
+	// answers it without touching the disk.
+	wantsRecent := filter.RequestID == "" && filter.Model == "" && filter.Status == 0 &&
+		filter.KeyID == "" && q.Get("since") == "" && q.Get("until") == ""
+	if source != "trace" && trace == nil {
+		source = "live"
+	}
+	if source == "live" || (source != "trace" && wantsRecent) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"requests": s.RouteLog.Recent(limit),
+			"retained": s.RouteLog.Len(),
+			"source":   "live",
+		})
+		return
+	}
+
+	result, err := trace.Query(filter)
+	if err != nil {
+		s.logger().Error("request trace query failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "query_failed", "could not read the request trace")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"requests": s.RouteLog.Recent(limit),
+		"requests": result.Decisions,
 		"retained": s.RouteLog.Len(),
+		"source":   "trace",
+		// skipped surfaces lines that could not be decoded, so an operator can
+		// tell a short history from a damaged one.
+		"files_read": result.FilesRead,
+		"skipped":    result.Skipped,
 	})
 }
 
@@ -808,8 +894,20 @@ func (s *Server) handleRequestGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "routes_unavailable", "no route log")
 		return
 	}
-	decision, ok := s.RouteLog.Get(r.PathValue("id"))
+	id := r.PathValue("id")
+	decision, ok := s.RouteLog.Get(id)
 	if !ok {
+		// The id came from an X-Request-Id response header, so a client can hold
+		// one from before a restart. Falling back to the persisted trace is what
+		// makes the trace worth having: the ring is the fast path, the disk is
+		// the answer.
+		if trace := s.RouteLog.Trace(); trace != nil {
+			if found, err := trace.Query(routes.TraceFilter{RequestID: id, Limit: 1}); err == nil &&
+				len(found.Decisions) == 1 {
+				writeJSON(w, http.StatusOK, found.Decisions[0])
+				return
+			}
+		}
 		writeError(w, http.StatusNotFound, "unknown_request", "no decision recorded for that id")
 		return
 	}

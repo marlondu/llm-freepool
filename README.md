@@ -87,6 +87,7 @@ gateway discover       抓取目录并刷新池
 gateway probe          探测池中模型、更新状态
 gateway pool           列出模型池
 gateway events         管理写操作审计流（谁、什么时候、改了什么、结果如何）
+gateway requests       检索请求轨迹（按 request_id / 模型 / 状态 / 时间）
 gateway check-key      查询每源配额（不消耗推理额度）
 gateway init           生成示例 config.json
 ```
@@ -159,7 +160,7 @@ candidate ──pass──► available ──fail×1──► degraded ──fa
 ## 目录结构
 
 ```
-cmd/gateway/          服务与 CLI：serve / discover / probe / pool / events / keys / check-key / init
+cmd/gateway/          服务与 CLI：serve / discover / probe / pool / events / requests / keys / check-key / init
 cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练）
 internal/anthropic/   Anthropic Messages 协议的 wire 类型、解析与校验
 internal/translate/   OpenAI ↔ Anthropic 双向翻译（请求/响应/SSE/工具调用/错误）

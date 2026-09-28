@@ -34,6 +34,7 @@ import (
 	"llm-api-gateway/internal/eventlog"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
+	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/store"
 )
 
@@ -95,6 +96,20 @@ type EventStore interface {
 
 // The file log is the default implementation of the audit seam.
 var _ EventStore = (*eventlog.Log)(nil)
+
+// TraceStore is the request trace (FR-13.4), the second history behind the
+// interface layer. Like EventStore it is implemented by its own package rather
+// than by Files, because the request trace has a different durability profile
+// from a state file: it is written on the request path, so it is buffered and
+// flushed by the persist schedule instead of being rewritten atomically.
+type TraceStore interface {
+	Record(routes.Decision) error
+	Query(routes.TraceFilter) (routes.TraceResult, error)
+	Flush() error
+	Close() error
+}
+
+var _ TraceStore = (*routes.TraceStore)(nil)
 
 // Files is the default, file-backed implementation of every interface here. It
 // is the only implementation today and the reference for any future backend: a

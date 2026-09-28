@@ -7,6 +7,7 @@
 //	gateway probe           verify pooled models and update their state
 //	gateway pool            list the model pool
 //	gateway events          read the management audit stream
+//	gateway requests        search the persisted request trace
 //	gateway check-key       report upstream quota for each source
 //	gateway init            write a sample config.json
 //
@@ -62,6 +63,7 @@ commands:
   probe        probe pooled models and update their state
   pool         list the model pool
   events       read the management audit stream (who changed what, when)
+  requests     search the request trace (which request, which model, what status)
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|update|revoke|delete)
@@ -132,6 +134,8 @@ func run(args []string) error {
 		return cmdPool(args)
 	case "events":
 		return cmdEvents(args)
+	case "requests":
+		return cmdRequests(args)
 	case "check-key":
 		return cmdCheckKey(args)
 	case "check-config":
@@ -908,6 +912,121 @@ func cmdEvents(args []string) error {
 	return nil
 }
 
+// --- request trace ---
+
+// cmdRequests searches the persisted request trace (FR-13.4).
+//
+// It reads the same files the running server appends to, so an operator can
+// answer "what happened to the request the client complained about" over ssh
+// without an HTTP client. Reading never writes: opening the log only expires
+// files past their retention.
+func cmdRequests(args []string) error {
+	fs := flag.NewFlagSet("requests", flag.ExitOnError)
+	var cf commonFlags
+	addCommon(fs, &cf, false)
+	since := fs.String("since", "24h", "how far back to look: duration (24h) or RFC3339 timestamp")
+	until := fs.String("until", "", "stop before this RFC3339 timestamp (default now)")
+	id := fs.String("id", "", "exact request id (the X-Request-Id the client was given)")
+	model := fs.String("model", "", "substring of the requested or chosen model")
+	status := fs.Int("status", 0, "exact HTTP status")
+	keyID := fs.String("key", "", "exact calling key id")
+	limit := fs.Int("limit", 20, "maximum rows, newest first")
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	fs.Parse(args)
+
+	log := newLogger(cf.logFormat)
+	cfg, err := loadConfig(cf, log)
+	if err != nil {
+		return err
+	}
+
+	trace, err := routes.OpenTrace(routes.TraceOptions{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.TraceRetention(),
+		MaxBytes:  cfg.Security.TraceRotateBytes(),
+	})
+	if err != nil {
+		return err
+	}
+	defer trace.Close()
+
+	now := time.Now()
+	filter := routes.TraceFilter{
+		RequestID: *id, Model: *model, Status: *status, KeyID: *keyID,
+		Limit: *limit, To: now,
+	}
+	switch {
+	case *until != "":
+		t, perr := time.Parse(time.RFC3339, *until)
+		if perr != nil {
+			return fmt.Errorf("until must be RFC3339: %w", perr)
+		}
+		filter.To = t
+	case *since != "":
+		if t, derr := time.Parse(time.RFC3339, *since); derr == nil {
+			filter.From = t
+		} else if d, derr := time.ParseDuration(*since); derr == nil {
+			filter.From = now.Add(-d)
+		} else {
+			return fmt.Errorf("since must be RFC3339 or a duration like 24h: %w", derr)
+		}
+	}
+
+	result, err := trace.Query(filter)
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		data, _ := json.MarshalIndent(map[string]any{
+			"count": len(result.Decisions), "files_read": result.FilesRead,
+			"skipped": result.Skipped, "requests": result.Decisions,
+		}, "", "  ")
+		fmt.Println(string(data))
+		return nil
+	}
+
+	if len(result.Decisions) == 0 {
+		fmt.Printf("no matching requests since %s\n", filter.From.UTC().Format(time.RFC3339))
+	} else {
+		fmt.Printf("%-20s %-6s %-8s %-34s %s\n", "WHEN", "STATUS", "MS", "REQUESTED", "CHOSEN")
+		for _, d := range result.Decisions {
+			chosen := d.Chosen
+			if chosen == "" {
+				chosen = "(none)"
+			}
+			fmt.Printf("%-20s %-6d %-8d %-34s %s\n",
+				d.At.UTC().Format("2006-01-02T15:04:05Z"),
+				d.Status, d.LatencyMS,
+				truncate(orDash(d.RequestedModel), 34),
+				truncate(chosen, 40))
+			// The id is printed because it is what a client quotes back, and
+			// searching by it is the whole point of persisting the trace.
+			fmt.Printf("    %s  %s", d.ID, d.Source)
+			if d.Stream {
+				fmt.Printf("  stream")
+			}
+			if d.TTFTMS > 0 {
+				fmt.Printf("  ttft=%dms", d.TTFTMS)
+			}
+			fmt.Println()
+		}
+	}
+	if result.Skipped > 0 {
+		fmt.Printf("\nwarning: %d unreadable line(s) skipped across %d file(s) "+
+			"(a crash mid-flush can leave a partial record)\n", result.Skipped, result.FilesRead)
+	}
+	return nil
+}
+
+// orDash renders an empty string as a dash, for table output.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
 // --- key check ---
 
 func cmdCheckKey(args []string) error {
@@ -1126,6 +1245,40 @@ func cmdServe(args []string) error {
 	)
 	routeLog := routes.New(cfg.Security.RouteLogSize)
 
+	// The durable request trace (FR-13.4). Opening it is fatal on failure for the
+	// same reason the audit log is: a trace that silently records nothing leaves
+	// an operator with an empty history that looks exactly like "no requests
+	// happened", which is the one conclusion the trace must never support.
+	traceStore, err := routes.OpenTrace(routes.TraceOptions{
+		Dir:       cfg.StateDir,
+		Retention: cfg.Security.TraceRetention(),
+		MaxBytes:  cfg.Security.TraceRotateBytes(),
+	})
+	if err != nil {
+		return fmt.Errorf("open request trace: %w", err)
+	}
+	defer func() {
+		// Close flushes, so a clean shutdown loses nothing. A machine-level power
+		// cut can lose at most one persist interval, which is the deliberate
+		// trade for not putting an fsync on the request path.
+		if cerr := traceStore.Close(); cerr != nil {
+			log.Warn("closing the request trace failed", "err", cerr)
+		}
+	}()
+	routeLog.AttachTrace(traceStore)
+
+	// Repopulate the ring from disk, so a request id a client was given before a
+	// restart still resolves through GET /admin/api/requests/{id}.
+	if restored, err := traceStore.Restore(cfg.Security.RouteLogSize); err != nil {
+		log.Warn("could not restore the request trace ring", "err", err)
+	} else if n := routeLog.Warm(restored); n > 0 {
+		log.Info("request trace restored", "decisions", n, "path", routes.TracePath(cfg.StateDir))
+	}
+	log.Info("request trace ready",
+		"path", routes.TracePath(cfg.StateDir),
+		"retention_days", cfg.Security.TraceRetentionDays,
+		"rotate_bytes", cfg.Security.TraceRotateBytes())
+
 	adminToken := resolveAdminToken(cfg, log)
 	adminAuth := auth.NewAdminAuth(adminToken)
 	if !adminAuth.Enabled() {
@@ -1249,6 +1402,12 @@ func cmdServe(args []string) error {
 		Run: func(ctx context.Context) error {
 			persistState(paths, p, budget, &lastRev, log, false)
 			persistKeys(keysStore)
+			// The trace is buffered rather than fsynced per request, so this is
+			// where it reaches the disk. Bounding the loss window to one persist
+			// interval is what makes that trade acceptable.
+			if err := traceStore.Flush(); err != nil {
+				log.Warn("flushing the request trace failed", "err", err)
+			}
 			return nil
 		},
 	}); err != nil {

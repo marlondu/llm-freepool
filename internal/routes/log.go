@@ -46,6 +46,10 @@ type Decision struct {
 }
 
 // Log is a fixed-size ring of decisions indexable by request id.
+//
+// When a TraceStore is attached, every recorded decision is also appended to the
+// durable trace, so the request path has a single call site and cannot end up
+// recording to one and not the other (FR-13.4).
 type Log struct {
 	mu    sync.RWMutex
 	size  int
@@ -53,6 +57,10 @@ type Log struct {
 	next  int
 	count int
 	index map[string]int
+
+	// trace is the durable sink, set by AttachTrace. Guarded by mu so a late
+	// Attach cannot race a request already in Record.
+	trace *TraceStore
 }
 
 // New returns a log retaining the last size decisions.
@@ -63,11 +71,69 @@ func New(size int) *Log {
 	return &Log{size: size, ring: make([]Decision, size), index: map[string]int{}}
 }
 
-// Record stores a decision, replacing any earlier entry with the same id.
+// AttachTrace makes every subsequent Record also append to the durable trace.
+//
+// It is separate from New so the ring stays usable on its own — the gateway's
+// tests and the mock upstream do not want a file written per request.
+func (l *Log) AttachTrace(t *TraceStore) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.trace = t
+}
+
+// Trace returns the attached durable store, or nil.
+func (l *Log) Trace() *TraceStore {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.trace
+}
+
+// Warm repopulates the ring from persisted decisions, newest first, so ids a
+// client was given before a restart still resolve (FR-13.4).
+//
+// Only ids the ring does not already have are added: a warm-up racing live
+// traffic must not overwrite a decision that is still current.
+func (l *Log) Warm(decisions []Decision) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	added := 0
+	for _, d := range decisions {
+		if d.ID == "" {
+			continue
+		}
+		if _, exists := l.index[d.ID]; exists {
+			continue
+		}
+		if old := l.ring[l.next]; old.ID != "" {
+			delete(l.index, old.ID)
+		}
+		l.ring[l.next] = d
+		l.index[d.ID] = l.next
+		l.next = (l.next + 1) % l.size
+		if l.count < l.size {
+			l.count++
+		}
+		added++
+	}
+	return added
+}
+
+// Record stores a decision, replacing any earlier entry with the same id, and
+// appends it to the durable trace when one is attached.
 func (l *Log) Record(d Decision) {
 	if d.ID == "" {
 		return
 	}
+	l.record(d)
+	// The durable append happens outside the ring's lock and is deliberately not
+	// allowed to fail the request: a trace that cannot be written is a lost
+	// diagnostic, not a reason to refuse a completion.
+	if trace := l.Trace(); trace != nil {
+		_ = trace.Record(d)
+	}
+}
+
+func (l *Log) record(d Decision) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
