@@ -166,7 +166,7 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 
 默认只听 127.0.0.1。三种可用路径，按推荐顺序：
 
-**当前这台机器用方式 2**（nginx + TLS，公网 IP），方式 1 保留给管理面。
+**当前这台机器用方式 2**（nginx，公网 IP，明文 HTTP），方式 1 保留作为应急通道。
 
 1. **SSH 隧道**（管理面专用，无需开放端口）
 
@@ -189,14 +189,34 @@ sudo ./deploy/nginx/issue-cert.sh 112.126.66.21         # 先 staging 再生产
 
 | 项 | 值 |
 |---|---|
-| 对外地址 | `https://112.126.66.21/v1` |
-| 证书 | Let's Encrypt **IP 地址证书**（2026-01 起正式支持），`shortlived` 档案，**有效期 6 天** |
-| 续期 | certbot 的 snap timer（每日两次）+ `--deploy-hook systemctl reload nginx` |
-| 暴露路径 | `/v1/*`、`/healthz`、`/readyz`、`/metrics` |
-| **不暴露** | `/admin/*` → 403（控制台走 SSH 隧道）；其余路径 → 404 |
-| 限流 | 每 IP `30r/s`、`burst=20`、超限 **429**（非 nginx 默认的 503） |
-| 审计日志 | `/var/log/nginx/llm-api-gateway.access.log` 含 `model` / `src` / `attempts` / `rid`（取自 `X-Gateway-*` 响应头） |
-| 防火墙 | ufw 已启用：默认 deny incoming，仅放行 22 / 80 / 443 |
+| 对外地址 | `http://112.126.66.21/v1`（**明文 HTTP，未启用 TLS**） |
+| 暴露路径 | `/v1/*`、`/admin/*`、`/healthz`、`/readyz`、`/metrics` |
+| 未暴露 | 其余路径 → 404（防止网关新增端点时被顺手发布） |
+| 鉴权 | `/v1/*` 需客户端密钥；`/admin/*` 需 `GW_ADMIN_TOKEN` + CSRF 头 |
+| 限流 | 推理每 IP `30r/s` burst 20；管理面 `5r/s` burst 10；超限 **429** |
+| 审计日志 | `/var/log/nginx/llm-api-gateway.access.log` 含 `model` / `src` / `attempts` / `rid` |
+| 防火墙 | ufw：默认 deny incoming，仅 22 / 80 |
+| 证书 | 磁盘上仍留有一张 6 天的 Let's Encrypt IP 证书（未启用），见下 |
+
+**当前是明文 HTTP，这是运维方的选择，不是疏漏。** 代价写在配置注释里，这里再列一次：
+
+- 客户端 API key 明文过公网 → 链路上的任何一跳（ISP、开放 Wi-Fi、中间盒子）都能抓走并
+  消费你的上游额度；
+- `/admin/*` 已公开，管理令牌同样明文 → 拿到即可接管控制台与配置；
+- 强制 TLS 的客户端（Claude Code 对公网地址直接拒 `http://`，且没有跳过校验的开关）
+  连不上。
+
+可接受的前提是流量可信（专线 / VPN / 内网），或者这把密钥视为一次性、可随时轮换。
+
+**要恢复 TLS**（证书还在，10-04 前有效，两步）：
+
+```bash
+# 1. 把 deploy/nginx/tls-server-block.conf 里的 server{} 追加到站点配置
+# 2. 把 :80 的 location / 改成跳转：location / { return 301 https://$host$request_uri; }
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+`/v1/models` 等路径在 HTTPS 下同样可用，无需改动网关。
 
 **为什么必须用 IP 证书而不是自签**：本生态的客户端会拒绝不受信任的证书（Claude Code
 对非回环地址直接拒绝 http://，也没有跳过 TLS 校验的开关）。自签等于必须关掉客户端
@@ -262,7 +282,8 @@ sudo systemctl restart llm-api-gateway
 | `store: temp file: open /etc/.../config.json.tmp-XXXX: read-only file system` | 单元的 `ProtectSystem=strict` 让 /etc 对进程只读，而管理面改配置要原子写。控制台"路由策略"页因此**每次保存都失败** | **已修复**：配置移到 `/var/lib/llm-api-gateway/config.json`（状态目录本就可写），`/etc` 只留 `env`。`sudo deploy/verify.sh` 的 "config persistence" 一节会持续检查这一点 |
 | `Permission denied`（在 /etc 下 touch） | `/etc/llm-api-gateway` 是 0750 root:llm-gateway，服务账户无写位 | **这是期望的隔离**：凭据目录必须只读。需要改配置请用状态目录里的那份 |
 | `unknown log format "gateway"` / `unknown directive "http2"` | `log_format` 未定义；`http2 on;` 是 nginx 1.25.1+ 的写法，Ubuntu 24.04 的 1.24 不认 | 用 `listen 443 ssl http2;` 旧式写法；`log_format` 必须在 `http` 块内声明。两者都由 `nginx -t` 在 `reload` 前拦下
-| 一周后客户端突然全部连不上 | 6 天 IP 证书续期失败：80 端口的 ACME 路径被改成纯跳转，或 certbot timer 停了 | `sudo deploy/verify.sh` 会报 certificate 项；检查 `systemctl list-timers | grep certbot` 与 80 端口的 challenge 响应
+| 一周后客户端突然全部连不上（仅在启用 TLS 时） | 6 天 IP 证书续期失败：80 端口的 ACME 路径被改成纯跳转，或 certbot timer 停了 | `sudo deploy/verify.sh` 的 certificate / acme 项会报；检查 `systemctl list-timers | grep certbot` |
+| `verify.sh` 报 `admin console ... config says blocked but /admin/ answered HTTP 200` | 站点配置里的 `verify: admin-console=` 标记与实际行为不符 | 标记是这套检查的依据；改行为就改标记（或删掉对应 location） |
 | `verify.sh` 报 `https healthz -> HTTP 000, ssl_verify=1` 且地址是 `172.17.x` | 公网 IP 是 EIP/NAT，本机唯一接口地址是 Docker 网桥；证书签给公网 IP，连网桥会名称不匹配 | verify.sh 现在会校验"是否为公网地址"并依次尝试多个回显服务；必要时 `PUBIP=x.x.x.x sudo deploy/verify.sh`
 | `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-api-gateway/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-api-gateway/env` 后再跑 |
 | `./deploy/install.sh: 8: set: Illegal option -o pipefail` | 该脚本是仓库里唯一没有 shebang 的脚本，裸执行时落到 `sh`(dash) | **已修复**（`3203c78`）：补 shebang，并加 `make check-scripts` 挂进 `make test` 防回归 |

@@ -238,45 +238,77 @@ if command -v nginx >/dev/null && systemctl is-active --quiet nginx; then
   if [[ -z "$PUBIP" ]]; then
     bad "public address" "could not determine it; re-run with PUBIP=<address>"
   else
-    # TLS must verify against the system trust store. A self-signed or expired
-    # certificate fails here, which is exactly the condition that would break
-    # every client (Claude Code has no way to skip TLS verification).
-    tls=$(curl -sS -m 15 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$PUBIP/healthz" 2>/dev/null || echo "000 1")
-    code=${tls%% *}; verify=${tls##* }
-    if [[ "$code" == 200 && "$verify" == 0 ]]; then
-      pass "https healthz" "https://$PUBIP/healthz -> 200, certificate trusted"
+    siteconf=/etc/nginx/sites-available/llm-api-gateway.conf
+    tls_on=no
+    grep -qE '^\s*listen .*443' "$siteconf" 2>/dev/null && tls_on=yes
+
+    code=$(curl -sS -m 15 -o /dev/null -w '%{http_code}' "http://$PUBIP/healthz" 2>/dev/null || echo 000)
+    if [[ "$code" == 200 ]]; then
+      pass "http healthz" "http://$PUBIP/healthz -> 200"
     else
-      bad "https healthz" "https://$PUBIP/healthz -> HTTP $code, ssl_verify=$verify (0 = trusted)"
+      bad "http healthz" "http://$PUBIP/healthz -> HTTP $code"
     fi
 
-    # A 6-day IP certificate silently expiring is a full outage, so its
-    # remaining life is reported rather than assumed.
-    if openssl s_client -connect "$PUBIP:443" -servername "$PUBIP" </dev/null 2>/dev/null \
-        | openssl x509 -noout -enddate >/tmp/gw-cert.$$ 2>/dev/null; then
-      enddate=$(sed 's/notAfter=//' /tmp/gw-cert.$$)
-      days=$(( ( $(date -d "$enddate" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
-      if [[ "$days" -gt 1 ]]; then
-        pass "certificate" "$days day(s) left (expires $enddate)"
+    if [[ "$tls_on" == yes ]]; then
+      # TLS must verify against the system trust store: a self-signed or expired
+      # certificate fails here, which is the condition that breaks every client
+      # (Claude Code has no way to skip TLS verification).
+      tls=$(curl -sS -m 15 -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://$PUBIP/healthz" 2>/dev/null || echo "000 1")
+      hcode=${tls%% *}; verify=${tls##* }
+      if [[ "$hcode" == 200 && "$verify" == 0 ]]; then
+        pass "https healthz" "-> 200, certificate trusted"
       else
-        bad "certificate" "only ${days} day(s) left (expires $enddate) — check the certbot timer"
+        bad "https healthz" "-> HTTP $hcode, ssl_verify=$verify (0 = trusted)"
       fi
-    fi
-    rm -f /tmp/gw-cert.$$
 
-    # Port 80 must keep answering the ACME challenge, or renewal fails and the
-    # short-lived certificate dies on schedule.
-    if curl -sS -m 10 -o /dev/null "http://$PUBIP/.well-known/acme-challenge/nonexistent" 2>/dev/null; then
-      pass "acme http-01" "port 80 answers the challenge path"
+      # A 6-day IP certificate silently expiring is a full outage, so its
+      # remaining life is reported rather than assumed.
+      if openssl s_client -connect "$PUBIP:443" -servername "$PUBIP" </dev/null 2>/dev/null \
+          | openssl x509 -noout -enddate >/tmp/gw-cert.$$ 2>/dev/null; then
+        enddate=$(sed 's/notAfter=//' /tmp/gw-cert.$$)
+        days=$(( ( $(date -d "$enddate" +%s 2>/dev/null || echo 0) - $(date +%s) ) / 86400 ))
+        if [[ "$days" -gt 1 ]]; then
+          pass "certificate" "$days day(s) left (expires $enddate)"
+        else
+          bad "certificate" "only ${days} day(s) left (expires $enddate) — check the certbot timer"
+        fi
+      fi
+      rm -f /tmp/gw-cert.$$
+
+      # Port 80 must keep answering the ACME challenge, or renewal fails and the
+      # short-lived certificate dies on schedule.
+      if curl -sS -m 10 -o /dev/null "http://$PUBIP/.well-known/acme-challenge/nonexistent" 2>/dev/null; then
+        pass "acme http-01" "port 80 answers the challenge path"
+      else
+        bad "acme http-01" "port 80 does not answer /.well-known/acme-challenge/: renewal will fail"
+      fi
     else
-      bad "acme http-01" "port 80 does not answer /.well-known/acme-challenge/: renewal will fail"
+      # No TLS server block: the endpoint is plaintext by choice. Reported, not
+      # failed — but never silently, because a credential crosses the wire in
+      # cleartext and that deserves to be visible in every verification run.
+      note "tls" "not configured: serving plaintext HTTP (client keys cross the wire in the clear)"
     fi
 
-    # The admin console must not be reachable from outside.
-    admin=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "https://$PUBIP/admin/" 2>/dev/null || echo 000)
-    if [[ "$admin" == 403 || "$admin" == 401 ]]; then
-      pass "admin not public" "https://$PUBIP/admin/ -> HTTP $admin"
+    # Is the admin console published? The expectation is read from a marker in
+    # the site config rather than hardcoded here, so flipping the policy is one
+    # edit and this check follows it. It also catches the case where the config
+    # says one thing and nginx does another.
+    want=$(sed -n 's/.*verify: admin-console=\([a-z]*\).*/\1/p' "$siteconf" 2>/dev/null | head -1)
+    got=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "http://$PUBIP/admin/" 2>/dev/null || echo 000)
+    if [[ -z "$want" ]]; then
+      note "admin console" "no marker in the site config; observed HTTP $got"
+    elif [[ "$want" == public ]]; then
+      if [[ "$got" == 200 ]]; then
+        pass "admin console" "public as configured (HTTP $got); protected by GW_ADMIN_TOKEN only"
+      else
+        bad "admin console" "config says public but /admin/ answered HTTP $got"
+      fi
     else
-      bad "admin not public" "https://$PUBIP/admin/ -> HTTP $admin (expected 403/401)"
+      if [[ "$got" == 403 || "$got" == 401 ]]; then
+        pass "admin console" "blocked as configured (HTTP $got)"
+      else
+        bad "admin console" "config says blocked but /admin/ answered HTTP $got — it is reachable from the internet"
+      fi
     fi
   fi
 else

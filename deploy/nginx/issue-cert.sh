@@ -96,25 +96,30 @@ echo "==> production certificate (6-day, auto-renewed by certbot's timer)"
   --deploy-hook "systemctl reload nginx" \
   --force-renewal
 
-echo "==> final config (TLS + ACME webroot kept on port 80)"
-# The final config keeps the http-01 location on port 80 precisely so renewal
-# keeps working; replacing it with a bare redirect is what silently breaks 6-day
-# certificates a week later.
+echo "==> live config"
+# The certificate is issued but not wired up: the live configuration serves
+# plain HTTP on purpose. The block needed to enable TLS lives in
+# tls-server-block.conf, so enabling it is a copy-paste rather than a rebuild, and
+# the ACME challenge location stays in place either way so renewal keeps working.
 install -m 0644 "$SRC/llm-api-gateway.conf" "$NGINX_AVAIL/llm-api-gateway.conf"
-# The committed config carries a placeholder so one file serves any host.
-sed -i "s#__CERT_NAME__#$IP#g" "$NGINX_AVAIL/llm-api-gateway.conf"
-if grep -q '__CERT_NAME__' "$NGINX_AVAIL/llm-api-gateway.conf"; then
-  echo "certificate placeholder was not substituted" >&2
-  exit 1
-fi
 nginx -t
 systemctl reload nginx
 
 echo
-echo "installed. checks:"
-echo "  sudo openssl s_client -connect $IP:443 -servername $IP </dev/null | openssl x509 -noout -dates -subject"
-echo "  curl -sS https://$IP/healthz"
+echo "installed. current state:"
+echo "  serving    http://<ip>/v1   (HTTP only, no TLS)"
+echo "  certificate on disk: /etc/letsencrypt/live/$IP/  (valid 6 days, not in use)"
+echo
+echo "to enable TLS (see tls-server-block.conf):"
+echo "  1. append its server{} block to $NGINX_AVAIL/llm-api-gateway.conf"
+echo "  2. make the :80 server redirect instead of proxying:"
+echo "       location / { return 301 https://\$host\$request_uri; }"
+echo "  then: sudo nginx -t && sudo systemctl reload nginx"
+echo
+echo "checks:"
+echo "  curl -sS http://$IP/healthz"
 echo "  sudo certbot renew --dry-run"
 echo
-echo "expiry is 6 days out; certbot's timer renews automatically. Watch it with:"
-echo "  systemctl list-timers | grep certbot"
+echo "the certificate expires 6 days out. While it is unused the certbot timer"
+echo "keeps renewing it, which is harmless; stop it with:"
+echo "  sudo systemctl disable --now snap.certbot.renew.timer"
