@@ -35,7 +35,7 @@ internal/anthropic/   Anthropic Messages 协议：wire 类型、解析、校验�
 internal/translate/   OpenAI ↔ Anthropic 双向翻译：请求/响应/SSE/工具调用/用量
 internal/catalog/     目录抓取、免费判定 R1–R5、端点统计、配额查询
 internal/config/      config.json 加载、默认值、校验、环境变量覆盖
-internal/pool/        池条目、状态机、请求统计、熔断、探测队列排序、快照/恢复
+internal/pool/        池条目、状态机、请求统计、熔断、探测队列排序、列表查询（过滤/排序/分页，FR-13.6）、快照/恢复
 internal/router/      候选打分与排序（FR-5.1）、源级熔断规避
 internal/probe/       探测分级 L0/L1/L2、判定、逆退、每日预算
 internal/upstream/    出站客户端：多 key 轮换、每源速率上限、不转发客户端凭证

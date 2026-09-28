@@ -738,6 +738,11 @@ func cmdPool(args []string) error {
 	stateFilter := fs.String("state", "", "filter by state (available|candidate|degraded|quarantined|disabled)")
 	sourceFilter := fs.String("source", "", "filter by source id")
 	freeOnly := fs.Bool("free", false, "only free models")
+	sortBy := fs.String("sort", pool.SortState,
+		"order by: state|created|success|latency|calls|id")
+	desc := fs.Bool("desc", false, "reverse the sort order")
+	limit := fs.Int("limit", 0, "show at most N rows (0 = all matches)")
+	offset := fs.Int("offset", 0, "skip the first N matches")
 	jsonOut := fs.Bool("json", false, "emit JSON")
 	fs.Parse(args)
 
@@ -754,31 +759,32 @@ func cmdPool(args []string) error {
 		return err
 	}
 
-	entries := p.All()
-	kept := entries[:0]
-	for _, e := range entries {
-		if *stateFilter != "" && string(e.State) != *stateFilter {
-			continue
-		}
-		if *sourceFilter != "" && e.Source.ID != *sourceFilter {
-			continue
-		}
-		if *freeOnly && !e.IsFree {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	entries = kept
+	// The same query the admin API runs, so the CLI and the console cannot
+	// drift apart on ordering, filtering or paging (FR-13.6). It used to be a
+	// second copy of this filter loop.
+	page := p.List(pool.ListOptions{
+		State:    pool.State(*stateFilter),
+		SourceID: *sourceFilter,
+		FreeOnly: *freeOnly,
+		Sort:     *sortBy,
+		Desc:     *desc,
+		Limit:    *limit,
+		Offset:   *offset,
+	})
+	entries := page.Entries
 
 	if *jsonOut {
 		data, _ := json.MarshalIndent(map[string]any{
-			"count": len(entries), "by_state": p.CountByState(), "entries": entries,
+			"count": len(entries), "total": page.Total, "by_state": p.CountByState(), "entries": entries,
 		}, "", "  ")
 		fmt.Println(string(data))
 		return nil
 	}
 
-	fmt.Printf("%d of %d entries (states: %s)\n", len(entries), p.Len(), formatCounts(p.CountByState()))
+	// total, not the pool size: with a filter or a page, "12 of 2000 entries"
+	// is the number an operator can act on.
+	fmt.Printf("%d of %d matches, %d in pool (states: %s)\n",
+		len(entries), page.Total, p.Len(), formatCounts(p.CountByState()))
 	fmt.Printf("%-46s %-12s %-22s %-8s %-6s %-6s %-6s %s\n",
 		"MODEL", "STATE", "FREE EVIDENCE", "CTX", "CALLS", "OK%", "p50", "NEXT PROBE")
 	for _, e := range entries {

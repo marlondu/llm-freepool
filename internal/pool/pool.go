@@ -400,19 +400,7 @@ func (p *Pool) CountByState() map[State]int {
 
 // All returns a snapshot of every entry, ordered by state then id.
 func (p *Pool) All() []Entry {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	out := make([]Entry, 0, len(p.entries))
-	for _, e := range p.entries {
-		out = append(out, *e)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].State != out[j].State {
-			return out[i].State < out[j].State
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out
+	return p.List(ListOptions{}).Entries
 }
 
 // Outcome is what a prober reports about one entry.

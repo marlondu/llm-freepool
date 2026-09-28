@@ -223,26 +223,22 @@ func (s *Server) handleModelsList(w http.ResponseWriter, r *http.Request) {
 	freeOnly := q.Get("free") == "true"
 	limit := atoiDefault(q.Get("limit"), 0)
 
-	entries := s.Pool.All()
-	kept := make([]pool.Entry, 0, len(entries))
-	for _, e := range entries {
-		if state != "" && string(e.State) != state {
-			continue
-		}
-		if source != "" && e.Source.ID != source {
-			continue
-		}
-		if freeOnly && !e.IsFree {
-			continue
-		}
-		kept = append(kept, e)
-	}
-	if limit > 0 && len(kept) > limit {
-		kept = kept[:limit]
-	}
+	// Filtering, ordering and paging happen in the pool, not here (FR-13.6).
+	// The handler used to copy the whole pool, filter in Go, and only then
+	// truncate — so a 50-row page cost the same as a full dump.
+	page := s.Pool.List(pool.ListOptions{
+		State:    pool.State(state),
+		SourceID: source,
+		FreeOnly: freeOnly,
+		Contains: q.Get("q"),
+		Sort:     q.Get("sort"),
+		Desc:     q.Get("order") == "desc",
+		Limit:    limit,
+		Offset:   atoiDefault(q.Get("offset"), 0),
+	})
 
-	views := make([]map[string]any, 0, len(kept))
-	for _, e := range kept {
+	views := make([]map[string]any, 0, len(page.Entries))
+	for _, e := range page.Entries {
 		views = append(views, modelView(e))
 	}
 	counts := s.Pool.CountByState()
@@ -252,6 +248,10 @@ func (s *Server) handleModelsList(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"models": views, "count": len(views), "pool_size": s.Pool.Len(), "by_state": byState,
+		// total is the match count before paging; count is how many rows this
+		// response carries. A console needs both to tell "showing 50 of 2000"
+		// from "there is nothing left to show".
+		"total": page.Total, "limit": limit, "offset": atoiDefault(q.Get("offset"), 0),
 	})
 }
 
@@ -880,13 +880,7 @@ func (s *Server) upsertSource(req sourceRequest) error {
 }
 
 func countModels(p *pool.Pool, sourceID string) int {
-	n := 0
-	for _, e := range p.All() {
-		if e.Source.ID == sourceID {
-			n++
-		}
-	}
-	return n
+	return p.List(pool.ListOptions{SourceID: sourceID}).Total
 }
 
 func idsOf(p *pool.Pool) []string {
