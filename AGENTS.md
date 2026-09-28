@@ -44,6 +44,8 @@ internal/sched/       周期任务：互斥、手动触发、运行历史
 internal/store/       原子写 + 备份轮转 + 损坏回退
 internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
+docs/requirements-20260928.md
+                       存储后端选型与账户模块调研（FR-13/FR-14 草案，待确认）
 docs/tech-spike.md    M0 技术验证报告与关键发现
 docs/SOURCES.md       接入新中转站指南（含 ModelScope 实测记录与适配器改动清单）
 docs/DEPLOY.md        远程部署方案（交叉编译 + systemd、验证、运维、故障排查、加固）
