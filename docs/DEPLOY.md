@@ -433,6 +433,19 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 - `stats.json` 的时间戳**经常比 `pool.json` 新**（安静 tick 只写热面）。这不是异常。
 - `stats.json` 也可能**比 `pool.json` 旧**（冷面写完、热面写失败或中途崩溃）。
 
+线上实测的两种形态，可以用来判断"是哪种 tick"：
+
+```
+# 冷面 tick：两个面连着写，时间戳相差几毫秒
+pool.json   2026-09-28 17:31:25.649628704 +0800
+stats.json  2026-09-28 17:31:25.655628913 +0800    ← 6 ms，典型的冷面 tick
+
+# 热面 tick：只有 stats.json 动，pool.json 保持上一次冷面写入的时间
+```
+
+相差几毫秒 = 一次冷面 tick（发现/探测/状态迁移/运维操作）；相差几分钟 = 中间全是只有统计
+变动的请求。
+
 ### 7.3 崩溃点 → 可能出现的组合 → 会怎样
 
 | # | 崩溃点 | 磁盘上的组合 | 后果 | 自愈 / 需要人做 |
@@ -466,17 +479,25 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 sudo bash ~/deploy/llm-gateway/deploy/verify.sh
 
 # 落盘是否在动：两个面的时间戳不同是正常的（一次只写一个面）
-sudo stat -c '%n  %y' /var/lib/llm-api-gateway/{pool,stats}.json
+sudo stat -c '%n  %y' /var/lib/llm-api-gateway/pool.json /var/lib/llm-api-gateway/stats.json
 
 # 有没有从备份恢复过（store.Load 回退成功时也会打这条）
 sudo journalctl -u llm-api-gateway --since today --no-pager \
   | grep -E 'recovered from|unreadable|continuing without'
 
 # 三个历史文件里有多少行读不出来（崩溃缺口）
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events   -since 24h
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 24h
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks    -failed -since 168h
+G=/opt/llm-api-gateway/bin/gateway
+C=/var/lib/llm-api-gateway/config.json
+sudo -u llm-gateway $G events   -config $C -since 24h
+sudo -u llm-gateway $G requests -config $C -since 24h
+sudo -u llm-gateway $G tasks    -config $C -failed -since 168h
 ```
+
+**注意 `-config` 不能省**。CLI 找不到配置文件时会**静默使用一个合成的单源配置**
+（`no config file; using synthetic single-source config`），状态目录也就落到当前工作目录
+而不是 `/var/lib/llm-api-gateway`——命令仍然"成功"，但查的是另一份数据。凡是在
+`/var/lib/llm-api-gateway` 之外的工作目录里跑，都必须显式给 `-config`（`-state-dir`
+同理，缺省取配置里的 `state_dir`）。
 
 ## 8. 故障排查（本次实测踩到的真实故障）
 
