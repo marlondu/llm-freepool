@@ -317,13 +317,20 @@ fi
 
 echo
 echo "== state =="
-for f in pool.json keys.json budget.json admin-token; do
+for f in pool.json stats.json keys.json budget.json admin-token; do
   if [[ -e "$STATE/$f" ]]; then
     pass "state/$f" "$(stat -c '%a %U:%G' "$STATE/$f")"
   else
     note "state/$f" "absent (created on first use)"
   fi
 done
+# The hot plane is the request-statistics half of the pool (FR-13.2). A missing
+# stats.json is not fatal — the pool still routes — but it means every restart
+# resets the call counters and latency percentiles, so it is worth reporting
+# rather than passing over.
+if [[ -e "$STATE/stats.json" ]] && [[ ! -e "$STATE/pool.json" ]]; then
+  bad "state planes" "stats.json exists but pool.json does not"
+fi
 if [[ -d "$STATE" ]]; then
   mode=$(stat -c '%a' "$STATE")
   if [[ "$mode" == 700 ]]; then pass "state perms" "0700"; else bad "state perms" "$mode (want 700)"; fi

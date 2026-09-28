@@ -220,6 +220,17 @@ type Pool struct {
 	policy  Policy
 	breaker BreakerPolicy
 	rev     uint64
+	// metaRev counts only the mutations that change an entry's identity,
+	// capabilities, health or state — not the ones that only move its request
+	// statistics.
+	//
+	// Why a second counter: the request path is by far the most frequent
+	// mutator (every request outcome), and it only ever touches Stats and
+	// Breaker. Persistence splits the entry into a cold plane and a hot plane
+	// (see internal/state), so the persister needs to know whether the cold
+	// plane moved. Deriving that by comparing snapshots on every tick would cost
+	// a full copy of the pool per tick to answer a single question.
+	metaRev uint64
 }
 
 // Revision increments on every mutation. Callers use it to persist only when
@@ -228,6 +239,18 @@ func (p *Pool) Revision() uint64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.rev
+}
+
+// MetaRevision increments on every mutation outside the request-statistics path:
+// discovery, probing, state transitions, operator actions and source changes.
+//
+// A persister that writes the two planes separately uses this to decide whether
+// the cold plane needs rewriting at all. It is not a public knob: callers should
+// treat "Revision changed but MetaRevision did not" as "only statistics moved".
+func (p *Pool) MetaRevision() uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.metaRev
 }
 
 // New returns an empty pool using DefaultPolicy.
@@ -268,6 +291,7 @@ func (p *Pool) Upsert(e Entry) (inserted bool) {
 
 func (p *Pool) upsertLocked(e Entry, now time.Time) bool {
 	p.rev++
+	p.metaRev++
 	if e.State == "" {
 		e.State = StateCandidate
 	}
@@ -349,6 +373,7 @@ func (p *Pool) SetState(id string, state State, reason string) bool {
 		return false
 	}
 	p.rev++
+	p.metaRev++
 	e.State = state
 	e.StateReason = reason
 	e.UpdatedAt = time.Now()
@@ -426,6 +451,7 @@ func (p *Pool) ApplyProbe(id string, o Outcome) (Effect, bool) {
 		return Effect{}, false
 	}
 	p.rev++
+	p.metaRev++
 	now := o.At
 	if now.IsZero() {
 		now = time.Now()
@@ -559,6 +585,7 @@ func (p *Pool) Delete(id string) bool {
 	}
 	delete(p.entries, id)
 	p.rev++
+	p.metaRev++
 	return true
 }
 
@@ -576,6 +603,7 @@ func (p *Pool) RemoveSource(sourceID string) int {
 	}
 	if removed > 0 {
 		p.rev++
+		p.metaRev++
 	}
 	return removed
 }
@@ -591,6 +619,7 @@ func (p *Pool) SetManual(id string, mutate func(*Manual)) bool {
 	mutate(&e.Manual)
 	e.UpdatedAt = time.Now()
 	p.rev++
+	p.metaRev++
 	return true
 }
 
@@ -612,6 +641,7 @@ func (p *Pool) SetSourceEnabled(sourceID string, enabled bool) int {
 	}
 	if changed > 0 {
 		p.rev++
+		p.metaRev++
 	}
 	return changed
 }

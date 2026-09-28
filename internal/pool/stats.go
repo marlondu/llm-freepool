@@ -299,6 +299,7 @@ func (p *Pool) CloseBreaker(id string) bool {
 	}
 	e.Breaker = Breaker{}
 	p.rev++
+	p.metaRev++
 	return true
 }
 

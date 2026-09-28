@@ -44,6 +44,12 @@ type PoolStore interface {
 	// serving after a pool problem (NFR-2) rather than refusing to start.
 	LoadPool() (pool.StateData, error)
 	SavePool(pool.StateData) error
+	// SavePoolStats writes only the hot plane (request statistics and breaker
+	// state). It exists so that a request — the most frequent mutator in the
+	// gateway — costs a few kilobytes instead of rewriting the whole pool
+	// (FR-13.2). It is sound only because every change outside the request path
+	// also bumps pool.MetaRevision, so the cold plane cannot go stale unnoticed.
+	SavePoolStats(pool.StateData) error
 }
 
 // BudgetStore persists the probe budget, which caps how much upstream quota
@@ -131,15 +137,60 @@ var (
 	_ KeyStore    = (*auth.Store)(nil)
 )
 
+// LoadPool reads the cold plane and overlays the hot plane.
+//
+// Backward compatibility is deliberate and total: a state directory written
+// before the split has its statistics inline in pool.json and no stats.json.
+// That is indistinguishable from "stats.json is missing", so both are read the
+// same way — take the statistics the cold file carries. Nothing migrates, and an
+// old state directory is read correctly by a new binary.
 func (f *Files) LoadPool() (pool.StateData, error) {
-	var data pool.StateData
-	err := store.Load(f.Path(FilePool), &data)
-	return data, err
+	var cold pool.StateData
+	if err := store.Load(f.Path(FilePool), &cold); err != nil {
+		return cold, err
+	}
+
+	var hot hotFile
+	switch err := store.Load(f.Path(FileStats), &hot); {
+	case err == nil:
+		return mergePlanes(cold, hot), nil
+	case IsNotFound(err):
+		// Either the pre-split layout, or the hot plane has not been written yet
+		// (a crash between the two writes of the very first save). In both cases
+		// the cold file's own statistics are the best answer available.
+		return cold, nil
+	default:
+		// A damaged hot plane must not cost us the pool: report it so the caller
+		// warns, and serve the cold plane with statistics reset. The pool's state
+		// and health — the parts that decide what gets routed — stay intact.
+		return cold, fmt.Errorf("pool statistics unreadable, continuing without them: %w", err)
+	}
 }
 
+// SavePool writes both planes.
+//
+// The order is not arbitrary: the cold plane goes first. A crash between the two
+// writes then costs statistics — which are estimates, rebuilt by the next
+// requests — rather than the pool's state and health, which is the part that
+// decides what gets routed.
 func (f *Files) SavePool(data pool.StateData) error {
-	if err := store.Save(f.Path(FilePool), data, store.DefaultBackups); err != nil {
+	cold, hot := splitPlanes(data)
+	if err := store.Save(f.Path(FilePool), cold, store.DefaultBackups); err != nil {
 		return fmt.Errorf("save pool: %w", err)
+	}
+	return f.saveHot(hot)
+}
+
+// SavePoolStats writes only the hot plane. See the interface comment for when
+// this is safe to use instead of SavePool.
+func (f *Files) SavePoolStats(data pool.StateData) error {
+	_, hot := splitPlanes(data)
+	return f.saveHot(hot)
+}
+
+func (f *Files) saveHot(hot hotFile) error {
+	if err := store.Save(f.Path(FileStats), hot, store.DefaultBackups); err != nil {
+		return fmt.Errorf("save pool statistics: %w", err)
 	}
 	return nil
 }

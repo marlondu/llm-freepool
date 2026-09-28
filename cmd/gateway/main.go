@@ -314,24 +314,54 @@ func restoreState(st stateStore, p *pool.Pool, budget *probe.Budget, log logger)
 	return nil
 }
 
+// persistedRevs is what the last successful write covered. Both counters are
+// needed: Revision answers "did anything change at all", MetaRevision answers
+// "did anything outside the request-statistics path change".
+type persistedRevs struct {
+	all  uint64
+	meta uint64
+}
+
 // persistState writes pool and budget state, skipping unchanged pools.
 //
-// The revision check is the reason this is cheap today: on a quiet gateway most
-// ticks write nothing at all, which is why the full-file rewrite has never been
-// the bottleneck (see docs/requirements-20260928.md §2.1).
-func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, lastRev *uint64, log logger, force bool) uint64 {
-	rev := p.Revision()
-	if !force && rev == *lastRev {
+// The revision check is the reason this is cheap on a quiet gateway: most ticks
+// write nothing at all (see docs/requirements-20260928.md §2.1).
+//
+// When something did change, it writes as little as it can (FR-13.2). The split
+// is driven by MetaRevision rather than by guessing from the data:
+//
+//   - only request statistics moved -> write the hot plane alone, which is a few
+//     kilobytes instead of the whole pool;
+//   - anything else moved (discovery, probing, a state transition, an operator
+//     action) -> write both, because the cold plane is what decides routing.
+//
+// force is the shutdown path and always writes everything, so a clean stop
+// leaves a fully compacted state directory.
+func persistState(st stateStore, p *pool.Pool, budget *probe.Budget, last *persistedRevs, log logger, force bool) uint64 {
+	rev, meta := p.Revision(), p.MetaRevision()
+	if !force && rev == last.all {
 		return rev
 	}
-	if err := st.Pool.SavePool(p.Snapshot()); err != nil {
+
+	coldStale := force || meta != last.meta
+	snapshot := p.Snapshot()
+
+	var err error
+	if coldStale {
+		err = st.Pool.SavePool(snapshot)
+	} else {
+		err = st.Pool.SavePoolStats(snapshot)
+	}
+	if err != nil {
 		log.Error("failed to persist pool", "err", err)
 		return rev
 	}
+	// The budget is a handful of counters (167 bytes measured), so it is written
+	// whenever anything at all changed rather than tracked separately.
 	if err := st.Budget.SaveBudget(budget.Snapshot()); err != nil {
 		log.Error("failed to persist probe budget", "err", err)
 	}
-	*lastRev = rev
+	last.all, last.meta = rev, meta
 	return rev
 }
 
@@ -545,8 +575,7 @@ func cmdDiscover(args []string) error {
 		results = append(results, r)
 	}
 
-	var rev uint64
-	persistState(paths, p, budget, &rev, log, true)
+	persistState(paths, p, budget, &persistedRevs{}, log, true)
 
 	counts := p.CountByState()
 	if *jsonOut {
@@ -667,8 +696,7 @@ func cmdProbe(args []string) error {
 
 	report := pr.Run(ctx, probe.Options{Force: *force, Max: *max, SourceID: *sourceID})
 
-	var rev uint64
-	persistState(paths, p, budget, &rev, log, true)
+	persistState(paths, p, budget, &persistedRevs{}, log, true)
 
 	if *jsonOut {
 		data, _ := json.MarshalIndent(report, "", "  ")
@@ -999,7 +1027,7 @@ func cmdServe(args []string) error {
 	configPath := configFile(cf)
 	currentCfg := getConfig()
 
-	var lastRev uint64
+	var lastRev persistedRevs
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
