@@ -13,8 +13,8 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.
 LDFLAGS := -X llm-api-gateway/internal/buildinfo.Version=$(VERSION)
 
 
-.PHONY: help build loadgen check-scripts test race vet fmt tidy demo acceptance loadtest docker \
-        init check-config discover probe pool check-key keys serve mock run sdk-smoke clean
+.PHONY: help build loadgen check-scripts test-accounts test race vet fmt tidy demo acceptance loadtest docker \
+        init check-config discover probe pool check-key keys accounts serve mock run sdk-smoke clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -36,6 +36,9 @@ check-scripts: ## Verify every shell script has a shebang and parses under bash
 	done; \
 	if [ $$fail -ne 0 ]; then echo "check-scripts: FAILED"; exit 1; fi; \
 	echo "check-scripts: OK"
+
+test-accounts: ## Test the account checks in deploy/verify.sh (T15)
+	@./deploy/test-accounts.sh
 
 loadgen: ## Build the load generator used by scripts/loadtest.sh
 	@mkdir -p $(BIN)
@@ -86,6 +89,9 @@ pool: ## List the model pool
 
 keys: ## List client API keys (secrets are never shown)
 	$(GO) run $(ENTRY) keys -config $(CONFIG) -action list
+
+accounts: ## Show the account directory: roles, state, issued passwords
+	$(GO) run $(ENTRY) accounts -config $(CONFIG)
 
 check-key: ## Report upstream quota per source (no inference quota)
 	$(GO) run $(ENTRY) check-key -config $(CONFIG)

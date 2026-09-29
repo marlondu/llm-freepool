@@ -71,6 +71,7 @@ commands:
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|update|revoke|delete)
+  accounts     show the account directory (read-only; -tsv for scripts)
   init         write a sample config.json
   version      print the build identity (release, commit, go version)
 
@@ -183,6 +184,8 @@ func run(args []string) error {
 		return cmdCheckConfig(args)
 	case "keys":
 		return cmdKeys(args)
+	case "accounts":
+		return cmdAccounts(args)
 	case "init":
 		return cmdInit(args)
 	case "help", "-h", "--help":

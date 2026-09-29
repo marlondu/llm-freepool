@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"io"
 	"log/slog"
 	"os"
 	"sort"
@@ -22,12 +23,18 @@ func newFlagSet(name string, args []string) *flag.FlagSet {
 	return fs
 }
 
-func newLogger(format string) *slog.Logger {
+func newLogger(format string) *slog.Logger { return newLoggerTo(os.Stdout, format) }
+
+// newLoggerTo builds a logger writing to w. A command whose stdout is machine
+// readable sends its diagnostics to stderr instead, which is the convention that
+// makes `gateway accounts -tsv | ...` work without the consumer having to filter
+// timestamps out of the data it is reading.
+func newLoggerTo(w io.Writer, format string) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
 	if format == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+		return slog.New(slog.NewJSONHandler(w, opts))
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+	return slog.New(slog.NewTextHandler(w, opts))
 }
 
 // formatCounts renders pool composition as "available=25 candidate=3".

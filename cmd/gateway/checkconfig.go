@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
 )
@@ -73,11 +75,98 @@ func cmdCheckConfig(args []string) error {
 	checkPolicy(&report, cfg)
 	checkAdmin(&report, cfg)
 	checkProbe(&report, cfg)
+	checkLoginBackoff(&report, cfg)
 	if *checkListen {
 		checkListenAddr(&report, cfg)
 	}
 
 	return emitCheckReport(report, *quiet, *jsonOut)
+}
+
+// Backoff floors, chosen against the measured 24 ms PBKDF2 derivation cost and the
+// fact that /admin is reachable from the internet in some deployments (FR-14.5).
+//
+// They are floors rather than "the defaults" on purpose: an operator may legitimately
+// make the backoff *harsher* (a lower threshold, a longer delay), and this check must
+// not report that as a problem. What it refuses is a configuration in which the
+// protection has effectively been switched off.
+const (
+	// maxAccountFailures is the highest per-(username, IP) failure count that still
+	// makes guessing pointless. Five is the default; twenty is roughly where a
+	// 24 ms derivation turns a 20-request budget into a plausible search.
+	maxAccountFailures = 20
+	// maxIPFailures is the same reasoning for the per-address limit, which exists to
+	// close the password-spray hole (one account's limit alone gives each sprayed
+	// username a fresh budget).
+	maxIPFailures = 100
+)
+
+// checkLoginBackoff reports the login throttling that will actually be in force, and
+// refuses one that is effectively disabled (T15, FR-14.5).
+//
+// It lives here rather than in deploy/verify.sh for one reason: the configured values
+// are mostly zero, and zero means "the package default". Computing the effective
+// numbers in shell would be a second implementation of those defaulting rules, and the
+// two would eventually disagree — at which point the check reports a problem that does
+// not exist, which is how a verification script loses the trust it exists to earn.
+//
+// The effective values are printed even when they pass, because the raw configuration
+// is all zeros in a default deployment and "0" reads like "no protection" to anybody
+// reading the output.
+func checkLoginBackoff(r *checkReport, cfg config.Config) {
+	p := cfg.Security.LoginThrottlePolicy()
+
+	accountFailures := p.AccountFailures
+	if accountFailures <= 0 {
+		accountFailures = account.DefaultAccountFailures
+	}
+	firstDelay := p.AccountBase
+	if firstDelay <= 0 {
+		firstDelay = account.DefaultAccountBase
+	}
+	ipFailures := p.IPFailures
+	if ipFailures <= 0 {
+		ipFailures = account.DefaultIPFailures
+	}
+	decay := p.Decay
+	if decay <= 0 {
+		decay = account.DefaultDecay
+	}
+
+	summary := fmt.Sprintf("%d failures per account, first delay %s, %d per address, "+
+		"failures forgotten after %s",
+		accountFailures, firstDelay.Round(time.Second), ipFailures, decay.Round(time.Second))
+
+	// One finding per problem, and a single ok when there are none, so the output
+	// says what is in force rather than only what is wrong.
+	var problems []string
+	if accountFailures > maxAccountFailures {
+		problems = append(problems, fmt.Sprintf(
+			"login_failures is %d; above %d the per-account backoff no longer slows a "+
+				"guess down (a derivation costs 24ms)", accountFailures, maxAccountFailures))
+	}
+	// There is deliberately no floor on the first delay. login_backoff_seconds is an
+	// integer number of seconds and zero means "use the default", so the smallest
+	// value an operator can express is 1s — which is already the shortest delay worth
+	// having. A check for "shorter than that" could never fire, and a check that can
+	// never fire is worse than no check: it reads as coverage. If the field ever
+	// becomes a duration string, this is where the floor belongs.
+	if ipFailures > maxIPFailures {
+		problems = append(problems, fmt.Sprintf(
+			"login_ip_failures is %d; above %d a password spray gets a fresh budget per "+
+				"username for long enough to matter", ipFailures, maxIPFailures))
+	}
+	if decay <= 0 {
+		problems = append(problems, "login_backoff_decay_seconds leaves failures "+
+			"remembered forever, so one bad afternoon locks an account until it is reset by hand")
+	}
+	if len(problems) > 0 {
+		for _, p := range problems {
+			r.fail("login_backoff", p)
+		}
+		return
+	}
+	r.ok("login_backoff", summary)
 }
 
 // checkStateDir verifies the state directory exists and is writable, because

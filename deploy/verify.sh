@@ -316,6 +316,75 @@ else
 fi
 
 echo
+echo "== accounts =="
+# The account directory is the only way in once the token is out of reach, so its
+# state is worth a section of its own rather than one more line under "state".
+#
+# What is deliberately NOT checked here: an actual login attempt with `root/root`.
+# It would be the most direct check available, and it is the wrong one — every run
+# would add a failure to the throttle counters for (root, 127.0.0.1), and after a
+# handful of verifications the operator's own logins from this box would be slowed
+# by a check that was supposed to help. The equivalent fact is observable without
+# authenticating: an account still flagged must_change_password is one whose
+# generated password was never replaced, and that is the only form a known
+# credential can take in this build. The `root/root` case itself is refused at
+# creation time (account.CheckDefaultPassword), and a hand-edited users.json cannot
+# produce a matching hash.
+# The counts come from the binary rather than from parsing users.json here. Two
+# reasons, both of which have bitten this script before: shell parsing of a file whose
+# layout the program is free to change reports zeroes instead of failing, and a second
+# implementation of rules the binary already owns is a second thing to keep correct.
+if [[ ! -e "$STATE/users.json" ]]; then
+  bad "accounts" "users.json is absent; the account system never initialised"
+  accounts_reportable=0
+elif ! accounts_tsv=$(sudo -u llm-gateway "$BIN" accounts -config "$CONF" \
+    -state-dir "$STATE" -tsv 2>&1 |
+      awk -F'\t' 'NF == 2 && $1 ~ /^[a-z_]+$/ { print $1 "\t" $2 }'); then
+  # awk keeps only "key<TAB>value" lines, so a log line or an error on stderr cannot be
+  # mistaken for a count: a log line has no tab at all, and anything that is not
+  # exactly two fields is dropped. A run that produced no data lines leaves the checks
+  # below to fail rather than pass.
+  bad "accounts" "could not read the account directory: $accounts_tsv"
+  accounts_reportable=0
+else
+  accounts_reportable=1
+fi
+
+if [[ "$accounts_reportable" == "1" ]]; then
+  # Read back by key so a line the command did not print is an empty string the
+  # checks below have to notice, rather than a silent zero meaning "no accounts".
+  acct() { sed -n "s/^$1\t//p" <<<"$accounts_tsv"; }
+  total=$(acct total);     total=${total:-}
+  admins=$(acct admins);   admins=${admins:-}
+  active=$(acct active);   active=${active:-}
+  disabled=$(acct disabled); disabled=${disabled:-}
+  pending=$(acct pending); pending=${pending:-}
+  names=$(acct names)
+
+  if [[ -z "$total" ]]; then
+    bad "account roster" "the accounts command reported no counts; refusing to guess"
+  elif [[ "$total" == "0" ]]; then
+    bad "account roster" "no accounts exist; the management surface is reachable only by token"
+  elif [[ "$admins" == "0" ]]; then
+    bad "account roster" "no active administrator among $total account(s); an account-based operator cannot get in at all"
+  else
+    pass "account roster" "$total account(s), $admins admin, $active active, $disabled disabled"
+    [[ -n "$names" ]] && note "" "$names"
+  fi
+
+  # The default-credential check, in the only form this build can have it: an account
+  # still flagged for a password change is one whose issued password was never
+  # replaced, and a printed password that is still in use is a known credential.
+  if [[ -z "$pending" ]]; then
+    bad "default password" "the accounts command reported no pending count; refusing to pass"
+  elif [[ "$pending" != "0" ]]; then
+    bad "default password" "$pending account(s) still use the issued password; log in and change it"
+  else
+    pass "default password" "no account is on its issued password"
+  fi
+fi
+
+echo
 echo "== state =="
 for f in pool.json stats.json keys.json budget.json events.jsonl requests.jsonl tasks.jsonl users.json admin-token; do
   if [[ -e "$STATE/$f" ]]; then
