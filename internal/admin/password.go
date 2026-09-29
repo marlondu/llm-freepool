@@ -2,7 +2,9 @@ package admin
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/auth"
@@ -135,4 +137,31 @@ func (s *Server) gateForcedChange(p auth.Principal, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// throttleAllowed reports whether a login attempt may proceed, and answers 429 when
+// it may not (FR-14.5).
+//
+// The response is 429 with a Retry-After, not 401. That is the honest HTTP semantic
+// — the request was understood and refused for a reason the client can act on — and
+// it leaks nothing: the message says the attempts are being slowed, not whether the
+// account exists, and the same answer comes back for every username.
+func (s *Server) throttleAllowed(w http.ResponseWriter, r *http.Request, username, clientIP string) bool {
+	if s.Throttle == nil {
+		return true
+	}
+	allowed, wait := s.Throttle.Check(username, clientIP)
+	if allowed {
+		return true
+	}
+	seconds := int(wait.Round(time.Second) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	s.logger().Info("login attempt throttled",
+		"remote", clientIP, "wait", wait.Round(time.Millisecond))
+	writeError(w, http.StatusTooManyRequests, "login_throttled",
+		"too many failed login attempts; try again later")
+	return false
 }

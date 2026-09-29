@@ -81,10 +81,26 @@ func (s *Server) loginWithToken(w http.ResponseWriter, r *http.Request, adminAut
 // answers all of them with one error and spends the same CPU on each; this function
 // must not add a distinction back.
 func (s *Server) loginWithPassword(w http.ResponseWriter, r *http.Request, adminAuth *auth.AdminAuth, username, password string) {
+	clientIP := clientIP(r)
+
+	// The backoff check comes *before* the credential is verified (FR-14.5). That
+	// ordering is the whole point: a verification costs a 210,000-iteration
+	// derivation, about 24 ms measured here, so a limiter that ran afterwards would
+	// limit nothing that costs anything — it would only add a response.
+	if !s.throttleAllowed(w, r, username, clientIP) {
+		return
+	}
+
 	reject := func() {
 		// The log records that a login failed, and deliberately not with what: a
 		// username would turn the journal into a list of names to attack.
-		s.logger().Warn("failed console login", "remote", r.RemoteAddr, "channel", "password")
+		s.logger().Warn("failed console login", "remote", clientIP, "channel", "password")
+		// Count the failure. What the next attempt has to wait for is logged once
+		// the backoff actually starts, so the journal shows the escalation rather
+		// than every attempt.
+		if wait := s.Throttle.Fail(username, clientIP); wait > 0 {
+			s.logger().Warn("login throttled", "remote", clientIP, "wait", wait.Round(time.Millisecond))
+		}
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
 	}
 
@@ -101,6 +117,10 @@ func (s *Server) loginWithPassword(w http.ResponseWriter, r *http.Request, admin
 		reject()
 		return
 	}
+	// A success clears this account's counter, so a person who mistyped a few times
+	// and then got it right does not leave a live countdown behind.
+	s.Throttle.Success(user.Username, clientIP)
+
 	if err := s.Accounts.MarkLogin(user.Username); err != nil {
 		// A failure to record the login time is not a reason to refuse a login the
 		// credentials just proved: the alternative is locking a legitimate user out
@@ -132,7 +152,7 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, adminAuth 
 		SameSite: http.SameSiteStrictMode,
 		Expires:  s.clock().Add(adminAuth.Sessions.TTL()),
 	})
-	fields := []any{"remote", r.RemoteAddr, "channel", channel}
+	fields := []any{"remote", clientIP(r), "channel", channel}
 	if p.UserID != "" {
 		// The audit stream records the label, so a login is attributable to a
 		// person rather than to whoever held the token.

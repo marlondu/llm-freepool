@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/catalog"
 	"llm-api-gateway/internal/store"
 	"llm-api-gateway/internal/upstream"
@@ -275,6 +276,45 @@ type Security struct {
 	// JobMaxBytes is the size at which the job history rotates. Zero means the
 	// package default (8 MiB).
 	JobMaxBytes int64 `json:"job_max_bytes"`
+
+	// LoginFailures is how many failed password attempts against one (username, IP)
+	// pair are tolerated before backoff starts (FR-14.5). Zero means the package
+	// default (5). Set it high to disable account backoff; the per-address limit
+	// below still applies.
+	LoginFailures int `json:"login_failures"`
+	// LoginBackoffSeconds is the first delay after the threshold, in seconds; each
+	// further failure doubles it. Zero means the package default (2s).
+	//
+	// Seconds rather than a duration string, matching the rest of this file
+	// (timeout_ms, interval_seconds): the values are small, and a plain integer needs
+	// no parsing rules to explain.
+	LoginBackoffSeconds int `json:"login_backoff_seconds"`
+	// LoginBackoffMaxSeconds caps one account's backoff. Zero means 900 (15m).
+	LoginBackoffMaxSeconds int `json:"login_backoff_max_seconds"`
+	// LoginIPFailures is how many failures from one source address are tolerated
+	// across all usernames. Zero means 20.
+	//
+	// It is separate from LoginFailures because a single-account limit alone leaves a
+	// password-spray open: an attacker rotating usernames gets a fresh budget for
+	// each one. Higher than the per-account number because a shared NAT address
+	// legitimately serves several people.
+	LoginIPFailures int `json:"login_ip_failures"`
+	// LoginBackoffDecaySeconds is how long a failure is remembered without an
+	// attempt. Zero means 1800 (30m). This is what makes a lockout end on its own.
+	LoginBackoffDecaySeconds int `json:"login_backoff_decay_seconds"`
+}
+
+// LoginThrottlePolicy projects the security settings onto the account package's
+// policy type, so the admin layer does not repeat the defaulting.
+func (s Security) LoginThrottlePolicy() account.ThrottlePolicy {
+	return account.ThrottlePolicy{
+		AccountFailures: s.LoginFailures,
+		AccountBase:     time.Duration(s.LoginBackoffSeconds) * time.Second,
+		AccountMax:      time.Duration(s.LoginBackoffMaxSeconds) * time.Second,
+		IPFailures:      s.LoginIPFailures,
+		IPMax:           time.Duration(s.LoginBackoffMaxSeconds) * time.Second,
+		Decay:           time.Duration(s.LoginBackoffDecaySeconds) * time.Second,
+	}
 }
 
 // EventRetention returns how long rotated event files are kept. A negative
@@ -357,6 +397,14 @@ func Default() Config {
 			// failure nobody was watching for.
 			JobRetentionDays: 7,
 			JobMaxBytes:      8 << 20,
+			// Login backoff (FR-14.5). /admin is public over plaintext HTTP, so
+			// without this the console is a password-guessing target with only
+			// nginx's 5r/s ceiling in the way.
+			LoginFailures:            5,
+			LoginBackoffSeconds:      2,
+			LoginBackoffMaxSeconds:   900,
+			LoginIPFailures:          20,
+			LoginBackoffDecaySeconds: 1800,
 		},
 		Sources: []Source{{
 			ID:        "openrouter",
@@ -585,6 +633,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Security.TraceMaxBytes < 0 {
 		problems = append(problems, "security.trace_max_bytes cannot be negative (0 selects the default)")
+	}
+	if c.Security.LoginFailures < 0 {
+		problems = append(problems, "security.login_failures cannot be negative")
+	}
+	if c.Security.LoginIPFailures < 0 {
+		problems = append(problems, "security.login_ip_failures cannot be negative")
+	}
+	if c.Security.LoginBackoffSeconds < 0 || c.Security.LoginBackoffMaxSeconds < 0 {
+		problems = append(problems, "security.login_backoff_seconds and login_backoff_max_seconds cannot be negative")
 	}
 	if c.Security.JobMaxBytes < 0 {
 		problems = append(problems, "security.job_max_bytes cannot be negative (0 selects the default)")

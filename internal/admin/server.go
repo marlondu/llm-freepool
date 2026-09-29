@@ -90,6 +90,11 @@ type Server struct {
 	// Registry exposes redacted upstream key state (FR-8.2).
 	Registry *upstream.Registry
 
+	// Throttle limits repeated login attempts (FR-14.5). Nil disables it, which is
+	// only appropriate for tests and for a single-user deployment behind something
+	// that already limits attempts.
+	Throttle *account.Throttle
+
 	// Accounts is the user directory (FR-14.1). T6 wires it; T7 adds the
 	// bootstrap and T8 the login, so nothing reads it over HTTP yet. It is a field
 	// rather than a constructor argument because the admin surface is assembled in

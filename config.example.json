@@ -109,6 +109,11 @@
     "trace_retention_days": 7,
     "trace_max_bytes": 8388608,
     "job_retention_days": 7,
-    "job_max_bytes": 8388608
+    "job_max_bytes": 8388608,
+    "login_failures": 5,
+    "login_backoff_seconds": 2,
+    "login_backoff_max_seconds": 900,
+    "login_ip_failures": 20,
+    "login_backoff_decay_seconds": 1800
   }
 }

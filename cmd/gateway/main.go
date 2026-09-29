@@ -1379,6 +1379,17 @@ func cmdServe(args []string) error {
 			"path", account.DefaultPath(cfg.StateDir))
 	}
 
+	// Login backoff (FR-14.5). The state is in memory on purpose: a restart is a
+	// legitimate way to clear a lockout, and a persisted failure count would make a
+	// lockout survive the very restart an operator reaches for.
+	throttle := account.NewThrottle(cfg.Security.LoginThrottlePolicy())
+	log.Info("login backoff ready",
+		"account_failures", throttle.Policy.AccountFailures,
+		"base", throttle.Policy.AccountBase,
+		"max", throttle.Policy.AccountMax,
+		"ip_failures", throttle.Policy.IPFailures,
+		"decay", throttle.Policy.Decay)
+
 	// Mint the first administrator if there is none (FR-14.3). Idempotent: a
 	// directory that already has an active admin is left alone, which is what makes
 	// it safe to run on every start.
@@ -1718,6 +1729,7 @@ func cmdServe(args []string) error {
 
 	adminSrv = &admin.Server{
 		Accounts:     accounts,
+		Throttle:     throttle,
 		GetConfig:    getConfig,
 		UpdateConfig: updateConfig,
 		Ops:          ops,
