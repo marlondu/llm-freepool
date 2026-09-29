@@ -13,17 +13,44 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.
 LDFLAGS := -X llm-api-gateway/internal/buildinfo.Version=$(VERSION)
 
 
-.PHONY: help build loadgen check-scripts test-accounts test race vet fmt tidy demo acceptance loadtest docker \
-        init check-config discover probe pool check-key keys accounts serve mock run sdk-smoke clean
+NPM     ?= npm
+
+.PHONY: help web web-deps build loadgen check-scripts test-accounts test race vet fmt tidy demo acceptance \
+        loadtest docker init check-config discover probe pool check-key keys accounts serve mock run sdk-smoke clean \
+        force-web
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
 
-build: ## Build the gateway and the mock relay into bin/
+web-deps: ## Install the console's node dependencies (needs network)
+	cd web && $(NPM) ci
+
+web: ## Build the Vue console into internal/web/dist (needs node)
+	cd web && $(NPM) run build
+
+# The console is compiled into the binary by go:embed, so internal/web/dist has to
+# exist before the Go compiler runs. The dependency below rebuilds it when a source
+# is newer than the last build, so an ordinary Go-only change does not pay for a Vite
+# run while a console change cannot silently ship a stale bundle.
+CONSOLE_SOURCES := $(shell find web/src web/index.html web/package.json -newer internal/web/dist/index.html 2>/dev/null)
+
+build: $(BIN)/.console-stamp
 	@mkdir -p $(BIN)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/gateway $(ENTRY)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
+
+$(BIN)/.console-stamp: $(CONSOLE_SOURCES)
+	@if [ -z "$(CONSOLE_SOURCES)" ] && [ -f internal/web/dist/index.html ]; then \
+		touch $@; \
+	else \
+		echo "==> building the console (internal/web/dist)"; \
+		$(MAKE) web; \
+		touch $@; \
+	fi
+
+force-web: ## Rebuild the console unconditionally
+	@$(MAKE) web
 
 check-scripts: ## Verify every shell script has a shebang and parses under bash
 	@fail=0; for f in deploy/*.sh deploy/nginx/*.sh scripts/*.sh; do \
@@ -44,7 +71,7 @@ loadgen: ## Build the load generator used by scripts/loadtest.sh
 	@mkdir -p $(BIN)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/loadgen ./cmd/loadgen
 
-test: check-scripts ## Run unit tests
+test: check-scripts $(BIN)/.console-stamp ## Run unit tests
 	$(GO) test $(PKG)
 
 race: ## Run tests with the race detector

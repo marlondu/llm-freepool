@@ -1,0 +1,36 @@
+{
+  "$comment": [
+    "能力声明的唯一来源（D16）。Vue 运行时读它渲染导航与控件，",
+    "internal/admin 的测试读它做交叉检查：每个 cap 值必须在服务端的能力词表里真实存在。",
+    "改了这里，两边同时变；把能力名写进组件的 v-if 则这条不变量立刻失效。",
+    "cap 为 null 表示两个角色都能用，why 必须写明理由——否则它就成一个没人审过的例外。",
+    "路由用 hash 模式（#/keys）：实测 internal/web 的 handler 对 /admin/ 下的未知路径",
+    "返回裸 404，history 模式要改服务端，而 hash 模式服务端零改动。"
+  ],
+  "tabs": [
+    { "key": "dashboard", "label": "总览",     "cap": "pool:read",    "route": "/" },
+    { "key": "sources",   "label": "抓取源",   "cap": "sources:read", "route": "/sources" },
+    { "key": "models",    "label": "模型池",   "cap": "pool:read",    "route": "/models" },
+    { "key": "keys",      "label": "API Keys", "cap": "keys:own",     "route": "/keys" },
+    { "key": "policy",    "label": "路由策略", "cap": "pool:read",    "route": "/policy" },
+    { "key": "tasks",     "label": "任务",     "cap": "tasks:read",   "route": "/tasks" },
+    { "key": "requests",  "label": "请求追溯", "cap": "requests:own", "route": "/requests" },
+    { "key": "users",     "label": "用户",     "cap": "users:read",   "route": "/users" }
+  ],
+  "actions": [
+    { "id": "source-form",     "cap": "sources:edit",  "kind": "form",   "label": "新增 / 更新源" },
+    { "id": "model-form",      "cap": "pool:edit",     "kind": "form",   "label": "手动添加模型" },
+    { "id": "model-import",    "cap": "pool:edit",     "kind": "form",   "label": "批量导入模型" },
+    { "id": "model-probe-all", "cap": "pool:edit",     "kind": "button", "label": "立即探测全池" },
+    { "id": "policy-form",     "cap": "policy:edit",   "kind": "form",   "label": "路由策略编辑" },
+    { "id": "user-form",       "cap": "users:manage",  "kind": "form",   "label": "新建用户" },
+    { "id": "key-form",        "cap": null,            "kind": "form",   "label": "新建密钥",
+      "why": "矩阵给两个角色都能创建并管理自己的密钥；归属由服务端记为创建者自己" },
+    { "id": "request-form",    "cap": null,            "kind": "form",   "label": "按请求 id 查询",
+      "why": "只读调用，且服务端只返回该调用者自己密钥的记录" },
+    { "id": "login-form",      "cap": null,            "kind": "form",   "label": "登录",
+      "why": "它是会话产生的方式，那时还没有 principal 可供判定" },
+    { "id": "must-change-form","cap": null,            "kind": "form",   "label": "修改口令",
+      "why": "待改密账户唯一被允许做的事，服务端 allowedDuringForcedChange 里只有四条路径" }
+  ]
+}

@@ -324,7 +324,7 @@ FR-15.8），且 `web/dist` 可以随时回退到上一版提交。
 
 | 任务 | 内容 | 触及 | 验收证据 | 依赖 | 大小 |
 |---|---|---|---|---|---|
-| **T19** | web 项目骨架 + 构建流水线：`web/` 独立工程、vite/vue/router 打通、`make web`、**`go:embed` 切到 `dist`**、`.gitignore` / `AGENTS.md` 更新（D18） | 新增 `web/`；`internal/web/web.go`；`Makefile` | **最小可用控制台上线**：能登录、能登出、能显示 `/session` 的身份；`make build` 在 dist 已存在时**不碰 node** 也能过；`go build` 目录缺失时的行为按 D17 明确（提交 dist 则不触发）；**二进制含 dist 且 `/admin/assets/*` 200**；旧 `assets/` 删除后**全量测试通过** | — | **L** |
+| **T19** | web 项目骨架 + 构建流水线：`web/` 独立工程、vite/vue/router 打通、`make web`、**`go:embed` 切到 `dist`**、`.gitignore` / `AGENTS.md` 更新（D18） | 新增 `web/`；`internal/web/web.go`；`Makefile` | **已达成**：Vue 3.5.43 + Vite 6.4.3 + vue-router 4.5.1，`npm install` 8s / `vite build` 0.5s / `dist` **120 KB（gzip 38.5 KB）**；`go:embed all:dist`（`all:` 是必须的，见实现说明）；**浏览器实测**（chrome-devtools MCP，隔离上下文）：登录 → 横幅显示"以 admin token 登录（无账户身份）"→ **8 个 tab 全渲染** → 点 tab 变 `/#/models`（hash 路由，服务端零改动）→ 登出回登录卡；`make build` 在 dist 最新时**跳过 Vite**（1.3s）、`touch web/src/App.vue` 后**必定重建**；旧 `assets/` 已删，全量测试通过 | — | **L** |
 | **T20** | 设计系统：`tokens.css`（颜色/间距/字阶/圆角）+ 基础组件（Button / Input / Select / Table / Card / Badge / Toast / Dialog） | `web/src/` | 组件在 T19 的壳上可用；**8 个 tab 的容器与表格已用新组件**；键盘可达、焦点可见；窄屏（375px）不塌 | T19 | **M** |
 | **T21** | 会话层与能力门：`api.js` 唯一 fetch 封装（CSRF、错误信封、401 降级）、`stores/session.js`、`gateway-access.json`、三态切换、**`gateway-access.json` 消费者** | `web/src/` | 未登录只见登录卡；**必须改密时只剩改密卡**（与 T14 的服务端闸门一致）；能力清单驱动导航，**`src/` 内无 `session.role` 分支**（`grep` 断言） | T19 | **M** |
 | **T22** | 导航外壳 + 总览页 | `web/src/pages/`、`web/src/components/` | 8 个 tab 按能力渲染；**`user` 登录时看不到"用户"页**（截图证据）；池状态卡片、源健康表、今日探测配额 | T20、T21 | **M** |
@@ -335,7 +335,51 @@ FR-15.8），且 `web/dist` 可以随时回退到上一版提交。
 | **T27** | 测试迁移：8 条不变量改读 `web/src/gateway-access.json`；`internal/web/web_test.go` 重写指向 `web/dist`；`AGENTS.md` 加"能力声明只在数据文件里"约定 | `internal/web/web_test.go`、`internal/admin/session_info_test.go`、`AGENTS.md` | §1.2 表中 7 条**逐条**有对应测试且通过；**能力名交叉检查仍然有效**（故意写错一个能力名，测试必须失败）；"消亡"的那条在文档里记明，**不用别的测试假装覆盖** | T21 | **M** |
 | **T28** | 部署与线上验证 | `deploy/`、bundle 流程 | 部署到 `admin@112.126.66.21`；`verify.sh` 全绿（**含新增的控制台可达性与资源 Content-Type 检查**）；**两个角色各自的界面截图**（`chrome-devtools` MCP 落盘，不进上下文）；**每个页面一条"控制台无报错 + 网络请求无失败"**的检查记录；`/v1/models` 数据面不受影响；回退演练：换回上一版 `web/dist` 提交即可恢复 | T23~T27 | **M** |
 
-### 8.1 明确不在本次范围内
+#### T19 实现说明：三个"静默失败"是这一批真正的主题
+
+**1. `//go:embed dist` 会静默跳过点开头的条目。** 实测：`//go:embed dist` 产出
+`[dist/assets/a.js dist/index.html]`，而 `//go:embed all:dist` 才有
+`[dist/.vite/manifest.json dist/assets/a.js dist/index.html]`。Vite 把 manifest 放在
+`dist/.vite/`，所以**写成普通 `dist` 的话构建是绿的、二进制里就是没有那个文件**。
+现在用的是 `all:dist`，并有测试比对"磁盘上的 dist"与"嵌入的集合"——陈旧构建和
+漏嵌入两种情况都会被抓到。
+
+**2. `go:embed` 够不到包目录外的文件，所以产物必须落在 `internal/web/dist`。**
+另一种做法是在构建后把 `web/dist` 复制过去，而那是**一个静默的陈旧产物陷阱**：
+忘了复制时二进制嵌的是上一版，构建**不报错**、测试也全绿。让 Vite 直接输出到 embed
+源头上，这个失败模式就不存在了。代价是构建产物落在 Go 源码树里，用注释和 AGENTS.md
+第 16 条讲清楚。
+
+**3. 能力交叉检查不能有窗口期。** 原来两个交叉检查读 `index.html` 的 `data-cap`，
+SPA 化后那些属性不存在了——最省事的是删掉，T27 再加回来。但那是**三个任务的无保护
+窗口**，而 §8.3 把"能力门散落回组件"列为高概率失效。所以 T19 就建出
+`gateway-access.json` 并把测试**指着它**（而不是删），并补了一条
+`TestUngatedActionsAreJustified`：无闸动作必须写明理由，且只允许那四个合法例外
+（登录 / 改密 / 建自己的密钥 / 只读查询）。
+
+**T19 移除了 7 条前端不变量**（读静态标记的那些：tab 声明能力、表单被闸或写明理由、
+禁止按角色分支、归属过滤不在前端做、靠 /session 学强制改密、脚本引用的 id 存在、
+`render()` 派发有对应函数），它们在 `web_test.go` 的文件头注释里**逐条列明**迁往 T27
+的哪一处。**其中"脚本引用的 id 存在"这一条随 SPA 消亡且无对应物**，没有用别的测试
+假装覆盖。剩下 6 条由 T27 读 `web/src/**` 恢复。
+
+**顺带做对的一件小事**：带内容哈希的资源给 `max-age=31536000, immutable`，而
+`index.html` 是 `no-store`。前者安全（文件名带哈希，改了就是新 URL），后者必须如此——
+它是指向当前哈希资源的那一环，缓存它正是"部署后浏览器还加载旧 bundle"的成因。
+只有文件名里确实带哈希的资源才配长缓存，`isHashedAsset` 就是为此。
+
+**实测发现，记给 T28**：应用启动时 `loadSession()` 会探一次 `/session`，未登录时得到
+**401**，浏览器会把它记成一条 console error。行为是对的（随后回落到登录卡），但
+**T28 的"控制台无报错"判据必须把这条 401 计入白名单**，否则每次验收都会假失败。
+
+**构建流水线**：`make build` 依赖 `$(BIN)/.console-stamp`，后者只在
+`web/src`、`web/index.html`、`web/package.json` 里存在比 `internal/web/dist/index.html`
+更新的文件时才跑 Vite。两个方向都实测过：dist 最新 → 1.3s 跳过；`touch` 一个组件 →
+必定重建。`make force-web` 无条件重建。`make test` 同样依赖它，因为 dist 缺失时
+`go test` 会在 embed 处失败。`internal/web/dist` **提交进 git**（D17），
+`web/node_modules` 不提交。
+
+#### T19 实现说明：三个"静默失败"是这一批真正的主题### 8.1 明确不在本次范围内
 
 | 项 | 原因 |
 |---|---|

@@ -9,8 +9,8 @@
 | 项 | 值 |
 |---|---|
 | 语言 | **Go 1.27.1**（`go.mod` 声明 `go 1.27.1`） |
-| 依赖 | **零第三方依赖**（仅标准库）——引入依赖需有明确理由 |
-| 部署形态 | 单进程、单二进制（`bin/gateway`） |
+| 依赖 | **Go 侧零第三方依赖**（仅标准库）——引入依赖需有明确理由。**例外（D18）**：管理控制台是独立的 `web/` 工程，**构建它需要 Node**；`go.mod` 仍然一行不加 |
+| 部署形态 | 单进程、单二进制（`bin/gateway`），控制台经 `go:embed` 编入其中，目标机无需 Go 也无需 Node |
 | 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
 | 状态 | **M0–M5 全部完成**（见 `docs/M5.md`）；剩余为可选增强：控制台细节、P2 协议特性 |
 
@@ -139,9 +139,16 @@ make serve      # 起服务
 15. **改动控制台（`internal/web`）后要过浏览器验证**，不只是 HTTP 冒烟：渲染是否正常、
     控制台有无报错、网络请求有无失败。机器怎么接浏览器见**全局** `~/.config/opencode/AGENTS.md`
     （那是环境事实，不写进本文件）。
-16. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+16. **改前端先 `make web`**：控制台产物编进二进制，忘了重建就等于改了没生效。
+    `make build` 只在 `web/src` 比 `internal/web/dist/index.html` 新时才跑 Vite，
+    所以 `touch web/src/App.vue` 后 `make build` 一定会重建，而 Go-only 改动不会付出
+    Vite 的代价。要强制重建用 `make force-web`。
+17. **能力声明只写在 `web/src/gateway-access.json`**：Vue 运行时与
+    `internal/admin` 的测试读同一份。把能力名写进组件的 `v-if` 就等于把 §3.2 的权限
+    矩阵抄一份到前端，而没人会在矩阵变化时去改它。
+18. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-17. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+19. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

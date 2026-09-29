@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -16,17 +15,60 @@ import (
 	"llm-api-gateway/internal/pool"
 )
 
-// The console hides what the caller may not do, using capability names written into
-// the markup. Nothing in the Go build checks those names against the ones the guard
-// actually consults, so a typo — or a capability renamed here and forgotten there —
-// would hide a control from everybody, including an administrator, and the only
-// symptom would be a button that is not there.
+// The console hides what the caller may not do, using capability names declared in
+// web/src/gateway-access.json. Nothing in the Go build checks those names against the
+// ones the guard actually consults, so a typo — or a capability renamed here and
+// forgotten there — would hide a control from everybody, including an administrator,
+// and the only symptom would be a button that is not there.
 //
-// The check lives here rather than in internal/web because only this package knows
-// the real vocabulary.
+// These tests are the cross-check, and they live in this package because only this
+// package knows the real vocabulary. In T19 the declarations moved out of static HTML
+// (data-cap attributes) into that JSON file, and these tests were repointed at it
+// rather than deleted: the invariant is worth more than the markup it used to live
+// in, and leaving a three-task window without it is exactly the failure §8.3 of
+// docs/requirements-20260929.md rates as likely.
+//
+// The invariants that need the Vue sources rather than the declaration file — no
+// branching on the caller's role, no ownership filtering in the browser, the
+// forced-change flow — arrive in T27.
 
-// dataCapRe finds every capability named in the console markup.
-var dataCapRe = regexp.MustCompile(`data-cap="([^"]+)"`)
+// accessDecl is the shape of web/src/gateway-access.json, read as loosely as
+// possible: the point is to check the declarations, so a field the test does not care
+// about must not make the test fail.
+type accessDecl struct {
+	Tabs []struct {
+		Key   string `json:"key"`
+		Label string `json:"label"`
+		Cap   string `json:"cap"`
+		Route string `json:"route"`
+	} `json:"tabs"`
+	Actions []struct {
+		ID   string  `json:"id"`
+		Cap  *string `json:"cap"`
+		Kind string  `json:"kind"`
+		Why  string  `json:"why"`
+	} `json:"actions"`
+}
+
+func readAccessDecl(t *testing.T) accessDecl {
+	t.Helper()
+	path := filepath.Join("..", "..", "web", "src", "gateway-access.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var out accessDecl
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	if len(out.Tabs) == 0 {
+		t.Fatalf("%s declares no tabs; the console would have no navigation at all", path)
+	}
+	if len(out.Actions) == 0 {
+		t.Fatalf("%s declares no actions", path)
+	}
+	return out
+}
 
 // declaredCapabilities is the whole vocabulary, written out rather than reflected so
 // that a capability nobody uses anywhere still has to be justified here.
@@ -50,25 +92,69 @@ var declaredCapabilities = map[Capability]string{
 
 // TestEveryCapabilityNamedInTheConsoleExists is the cross-check described above.
 func TestEveryCapabilityNamedInTheConsoleExists(t *testing.T) {
-	html := readConsoleAsset(t, "index.html")
+	decl := readAccessDecl(t)
 	used := map[Capability]bool{}
-	for _, m := range dataCapRe.FindAllStringSubmatch(html, -1) {
-		used[Capability(m[1])] = true
+	for _, tab := range decl.Tabs {
+		used[Capability(tab.Cap)] = true
 	}
-	if len(used) == 0 {
-		t.Fatal("no data-cap attributes in index.html; the console is not gating anything")
-	}
-	names := make([]string, 0, len(used))
-	for c := range used {
-		if _, ok := declaredCapabilities[c]; !ok {
-			names = append(names, string(c))
+	for _, action := range decl.Actions {
+		if action.Cap != nil {
+			used[Capability(*action.Cap)] = true
 		}
 	}
-	if len(names) > 0 {
-		sort.Strings(names)
+	if len(used) == 0 {
+		t.Fatal("no capability named in gateway-access.json; the console is not gating anything")
+	}
+	unknown := make([]string, 0, len(used))
+	for c := range used {
+		if _, ok := declaredCapabilities[c]; !ok {
+			unknown = append(unknown, string(c))
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
 		t.Errorf("the console gates on capabilities the server does not declare: %v.\n"+
 			"Those controls are invisible to every role, which looks like a broken "+
-			"console rather than a typo", names)
+			"console rather than a typo", unknown)
+	}
+}
+
+// TestUngatedActionsAreJustified: cap 为 null 的动作对两个角色都可见，所以每个都必须
+// 写明理由。没有理由的例外就是没人审过的例外。
+func TestUngatedActionsAreJustified(t *testing.T) {
+	decl := readAccessDecl(t)
+	ungated := map[string]bool{}
+	for _, action := range decl.Actions {
+		if action.Cap == nil || *action.Cap == "" {
+			ungated[action.ID] = true
+			if action.Why == "" {
+				t.Errorf("action %q declares no capability and gives no reason; an "+
+					"action visible to every role needs one", action.ID)
+			}
+		}
+	}
+	// The four that are legitimately ungated, each for a different reason:
+	//
+	//   login-form / must-change-form — they are how a session comes into being, so
+	//     there is no principal to have judged a capability yet; must-change is
+	//     moreover the only thing a forced-change account may do at all.
+	//   key-form — the matrix grants both roles the ability to create and manage
+	//     their own keys, so gating it would hide a capability the user has.
+	//   request-form — a read, and the server already scopes it: an ordinary account
+	//     only ever receives its own keys' requests.
+	//
+	// Anything else that is ungated is a capability the console decided to skip.
+	for _, want := range []string{
+		"login-form", "must-change-form", "key-form", "request-form",
+	} {
+		if !ungated[want] {
+			t.Errorf("action %q should be ungated with a written reason; it is one of "+
+				"the four cases justified in the comment above", want)
+		}
+		delete(ungated, want)
+	}
+	for id := range ungated {
+		t.Errorf("action %q is ungated and is not one of the four justified cases", id)
 	}
 }
 
@@ -80,43 +166,35 @@ func TestEveryCapabilityIsReachableFromSomeRole(t *testing.T) {
 			t.Errorf("capability %q is declared but an administrator does not hold it", c)
 		}
 	}
-	// The map and the written-out list must agree, so a new capability is added in
-	// both places rather than one of them quietly going stale.
+	// The list and the matrix must agree, so a new capability is added in both places
+	// rather than one of them quietly going stale.
 	if len(declaredCapabilities) != len(roleCapabilities[account.RoleAdmin]) {
 		t.Errorf("declaredCapabilities lists %d capabilities but the matrix grants "+
 			"administrators %d", len(declaredCapabilities), len(roleCapabilities[account.RoleAdmin]))
 	}
 }
 
-// TestEveryNavTabIsReachableAndRolesDiffer checks the shape of the nav against the
-// matrix, in the two directions that actually matter.
+// TestConsoleTabsAreReachableAndRolesDiffer checks the nav against the matrix.
 //
-// The first is reachability: a tab gated by a capability no role holds is a page
+// The first half is reachability: a tab gated by a capability no role holds is a page
 // nobody can open, which looks like a broken console rather than a typo.
 //
 // The second is that the two roles' interfaces genuinely differ. Most tabs are
-// readable by both roles on purpose — a `user` is supposed to see the pool, the
-// source health, the job list and its own keys — and the write controls inside those
-// tabs are gated individually. So the test does not demand that every tab be
+// readable by both roles on purpose — a user is supposed to see the pool, the source
+// health, the job list and its own keys — and the write controls inside those tabs
+// are declared separately in "actions". So the test does not demand that every tab be
 // admin-only; it demands that something is, because "the interface is the same for
 // everyone" would mean the matrix is not reaching the console at all.
-func TestEveryNavTabIsReachableAndRolesDiffer(t *testing.T) {
-	html := readConsoleAsset(t, "index.html")
-	nav := html[strings.Index(html, `<nav id="nav"`):]
-	nav = nav[:strings.Index(nav, "</nav>")]
-	tabs := regexp.MustCompile(`<button[^>]*data-tab="([^"]+)"[^>]*data-cap="([^"]+)"[^>]*>`).
-		FindAllStringSubmatch(nav, -1)
-	if len(tabs) == 0 {
-		t.Fatal("no gated tabs found in the nav block")
-	}
+func TestConsoleTabsAreReachableAndRolesDiffer(t *testing.T) {
+	decl := readAccessDecl(t)
 	adminOnly := 0
-	for _, tab := range tabs {
-		name, cap := tab[1], Capability(tab[2])
+	for _, tab := range decl.Tabs {
+		cap := Capability(tab.Cap)
 		admin := roleCapabilities[account.RoleAdmin][cap]
 		user := roleCapabilities[account.RoleUser][cap]
 		if !admin {
 			t.Errorf("tab %q is gated by %q, which no role holds — it is unreachable "+
-				"for everybody", name, cap)
+				"for everybody", tab.Key, cap)
 			continue
 		}
 		if admin && !user {
@@ -127,16 +205,6 @@ func TestEveryNavTabIsReachableAndRolesDiffer(t *testing.T) {
 		t.Error("no tab is hidden from an ordinary account, so the console shows the " +
 			"same interface to both roles and the permission matrix is not reaching it")
 	}
-}
-
-func readConsoleAsset(t *testing.T, name string) string {
-	t.Helper()
-	path := filepath.Join("..", "web", "assets", name)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	return string(data)
 }
 
 // TestSessionReportsTheCallersIdentity is the endpoint the whole console is built
@@ -176,7 +244,7 @@ func TestSessionReportsTheCallersIdentity(t *testing.T) {
 	if strings.Join(out.Capabilities, ",") != strings.Join(want, ",") {
 		t.Errorf("capabilities = %v, want the matrix row %v", out.Capabilities, want)
 	}
-	// The three the console needs to gate its tabs, present and no more.
+	// The ones the console needs to gate its tabs, present and no more.
 	for _, c := range []string{"keys:own", "requests:own", "pool:read"} {
 		if !containsString(out.Capabilities, c) {
 			t.Errorf("a user role should have %q, got %v", c, out.Capabilities)

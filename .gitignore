@@ -1,6 +1,12 @@
 # Build artifacts
 /bin/
 /tmp/
+
+# Console (web/). node_modules is not committed; internal/web/dist IS, because
+# go:embed fails the Go build when the directory is missing, and committing the
+# output keeps "only Go is installed" true for contributors and CI (D17).
+/web/node_modules/
+/web/.vite/
 # `go build ./cmd/gateway` without -o drops the binary in the repo root
 /gateway
 /mockupstream
