@@ -126,12 +126,19 @@ make serve      # 起服务
 12. **新增管理路由必须声明能力**：`read(能力, h)` / `write(能力, h)` 的第一个参数是
     编译期强制的（FR-14.6），且必须同时在 `internal/admin/capability_test.go` 的矩阵表
     里加一行——`go/parser` 会双向比对源码里的注册与那张表。**并且先问一句"这个能力现在
-    真能执行吗"**：矩阵里"管理**自己的**密钥"依赖 T11 的密钥归属，在归属落地之前
-    **不许**给 `user`，给了但无法执行就是漏洞。
-13. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-14. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+    真能执行吗"**：给了但无法执行的能力就是漏洞。
+13. **能力分 own / all 两组，视图宽度由矩阵决定**：路由声明 own 能力（两个角色都有），
+    处理器用 `s.seesEveryKey` / `s.seesEveryRequest` 决定列全部还是只列自己的。
+    "能不能看全部"要留在 `roleCapabilities` 里，不要在处理器里写 `if role == admin`。
+    越权一律 **404 且与"不存在"同一个 code**（403 会确认 id 存在）。
+    **过滤必须下推，不能事后过滤**：`limit` 先 applied，事后过滤会给出残缺的页——
+    自信的错误比明显不完整的更糟。环（`RecentWhere`）与磁盘（`Trace.Query`）共用
+    `TraceFilter.Matches` 这一个谓词；`KeyIDs` 的 **nil（不限）与空（谁都不匹配）
+    之分是承重的**，返回切片时永远用 `make([]string, 0, n)`。
+14. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
+15. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-15. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+16. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

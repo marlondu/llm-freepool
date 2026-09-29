@@ -166,15 +166,31 @@ func (l *Log) Get(id string) (Decision, bool) {
 
 // Recent returns the newest decisions first.
 func (l *Log) Recent(limit int) []Decision {
+	return l.RecentWhere(limit, nil)
+}
+
+// RecentWhere returns the newest decisions that match, capped at limit.
+//
+// The predicate is applied while walking the ring, before the limit, and that
+// ordering is the whole reason this method exists. Filtering the result of Recent
+// would apply the limit first, so an account whose traffic is mostly other
+// people's would be handed a short page and conclude it had been idle — a
+// confidently wrong answer, which is worse than an obviously incomplete one.
+func (l *Log) RecentWhere(limit int, keep func(Decision) bool) []Decision {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
 	out := make([]Decision, 0, l.count)
 	for i := 0; i < l.count; i++ {
 		pos := (l.next - 1 - i + l.size*2) % l.size
-		if l.ring[pos].ID != "" {
-			out = append(out, l.ring[pos])
+		d := l.ring[pos]
+		if d.ID == "" {
+			continue
 		}
+		if keep != nil && !keep(d) {
+			continue
+		}
+		out = append(out, d)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
 	if limit > 0 && len(out) > limit {

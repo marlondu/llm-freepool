@@ -194,8 +194,72 @@ type TraceFilter struct {
 	Status int
 	// KeyID matches the calling key exactly.
 	KeyID string
+	// KeyIDs matches a set of keys: the decisions made with *any* of them. It is
+	// how "everything this account's keys did" is expressed, which is the question
+	// the admin API has to answer for an ordinary account (FR-14.7).
+	//
+	// A non-nil but empty KeyIDs matches nothing, deliberately. nil means "no
+	// restriction", and treating an empty slice the same way would turn "this
+	// account owns no keys" into "show every request in the deployment" — the kind
+	// of bug that only appears for accounts nobody creates until the day somebody
+	// does. The distinction between nil and empty is load-bearing here, so callers
+	// must build the slice with make([]string, 0, n) rather than var ids []string
+	// followed by appends that happen not to run.
+	KeyIDs []string
 	// Limit caps the result, newest first. Zero means DefaultTraceQueryLimit.
 	Limit int
+}
+
+// Matches reports whether one decision satisfies the filter.
+//
+// The in-memory ring and the persisted trace answer the same question from the
+// same code, which is the point: the console's live view and its historical view
+// have to agree, and two hand-written predicates would eventually disagree about
+// one record and leave an operator unable to say which answer was right.
+func (f TraceFilter) Matches(d Decision) bool {
+	if !f.From.IsZero() && d.At.Before(f.From) {
+		return false
+	}
+	if !f.To.IsZero() && !d.At.Before(f.To) {
+		return false
+	}
+	if f.RequestID != "" && d.ID != f.RequestID {
+		return false
+	}
+	// KeyID and KeyIDs are independent restrictions and both apply, so a caller
+	// that knows an account's key set can narrow to one of its keys without the two
+	// filters having to be reconciled.
+	if f.KeyID != "" && d.KeyID != f.KeyID {
+		return false
+	}
+	if f.KeyIDs != nil && !containsString(f.KeyIDs, d.KeyID) {
+		return false
+	}
+	if f.Status != 0 && d.Status != f.Status {
+		return false
+	}
+	if f.Model != "" &&
+		!strings.Contains(d.RequestedModel, f.Model) &&
+		!strings.Contains(d.Chosen, f.Model) {
+		return false
+	}
+	return true
+}
+
+// Unrestricted reports whether the filter would accept every record, so a caller
+// can skip the work entirely.
+func (f TraceFilter) Unrestricted() bool {
+	return f.From.IsZero() && f.To.IsZero() && f.RequestID == "" && f.Model == "" &&
+		f.Status == 0 && f.KeyID == "" && f.KeyIDs == nil
+}
+
+func containsString(set []string, want string) bool {
+	for _, v := range set {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 // TraceResult is the answer to a trace query.
@@ -236,8 +300,7 @@ func (t *TraceStore) Query(f TraceFilter) (TraceResult, error) {
 // traceMatch returns the record-level predicate. The time bound is applied here
 // because the journal does not know where a decision's timestamp lives.
 func traceMatch(f TraceFilter) func(json.RawMessage) bool {
-	if f.From.IsZero() && f.To.IsZero() && f.RequestID == "" && f.Model == "" &&
-		f.Status == 0 && f.KeyID == "" {
+	if f.Unrestricted() {
 		return nil
 	}
 	return func(rec json.RawMessage) bool {
@@ -245,27 +308,7 @@ func traceMatch(f TraceFilter) func(json.RawMessage) bool {
 		if err := json.Unmarshal(rec, &d); err != nil {
 			return false
 		}
-		if !f.From.IsZero() && d.At.Before(f.From) {
-			return false
-		}
-		if !f.To.IsZero() && !d.At.Before(f.To) {
-			return false
-		}
-		if f.RequestID != "" && d.ID != f.RequestID {
-			return false
-		}
-		if f.KeyID != "" && d.KeyID != f.KeyID {
-			return false
-		}
-		if f.Status != 0 && d.Status != f.Status {
-			return false
-		}
-		if f.Model != "" &&
-			!strings.Contains(d.RequestedModel, f.Model) &&
-			!strings.Contains(d.Chosen, f.Model) {
-			return false
-		}
-		return true
+		return f.Matches(d)
 	}
 }
 

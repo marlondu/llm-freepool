@@ -329,15 +329,23 @@ func cmdKeys(args []string) error {
 			fmt.Println("no keys yet; create one with: gateway keys -action create -label laptop")
 			return nil
 		}
-		fmt.Printf("%-14s %-16s %-8s %-22s %-6s %-10s %s\n",
-			"ID", "LABEL", "ENABLED", "ALLOWLIST", "RPM", "DAILY CAP", "USAGE TODAY")
+		fmt.Printf("%-14s %-16s %-14s %-8s %-22s %-6s %-10s %s\n",
+			"ID", "LABEL", "OWNER", "ENABLED", "ALLOWLIST", "RPM", "DAILY CAP", "USAGE TODAY")
 		for _, k := range views {
 			allow := strings.Join(k.ModelAllowlist, ",")
 			if allow == "" {
 				allow = "(any)"
 			}
-			fmt.Printf("%-14s %-16s %-8v %-22s %-6d %-10d %d req / %d tok\n",
-				k.ID, truncate(k.Label, 16), k.Enabled, truncate(allow, 22), k.RPM, k.DailyTokenCap,
+			// The account id is long and meaningless to read, so show the tail —
+			// enough to tell two owners apart at a glance. "system" is a word
+			// rather than a blank so an unowned key cannot be mistaken for a column
+			// that failed to render.
+			owner := "system"
+			if k.OwnerID != "" {
+				owner = truncate(k.OwnerID, 14)
+			}
+			fmt.Printf("%-14s %-16s %-14s %-8v %-22s %-6d %-10d %d req / %d tok\n",
+				k.ID, truncate(k.Label, 16), owner, k.Enabled, truncate(allow, 22), k.RPM, k.DailyTokenCap,
 				k.Usage.Requests, k.Usage.Tokens)
 		}
 		return nil
@@ -375,6 +383,18 @@ func cmdKeys(args []string) error {
 		}
 		data, _ := json.Marshal(out)
 		fmt.Println(string(data))
+		// A CLI-created key is system-level: it has no owner, so it is visible to
+		// administrators and to no ordinary account. §3.4 calls this out, and the
+		// reason to print it is that the alternative is silent — an operator mints a
+		// key for a colleague, hands over the secret, and neither of them can see
+		// its usage or revoke it from the console.
+		//
+		// It goes to stderr so a script capturing the JSON secret on stdout is
+		// unaffected.
+		fmt.Fprintln(os.Stderr,
+			"note: this key is system-level (no account owns it); an administrator "+
+				"manages it from the console. Create keys in the console to have "+
+				"them owned by an account.")
 		return nil
 
 	case "update":

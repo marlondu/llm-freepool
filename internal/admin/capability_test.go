@@ -44,13 +44,21 @@ var matrix = []struct {
 
 	// --- reads only administrators have ---
 	{"GET", "/admin/api/events", false, "the audit trail names other people's actions"},
-	{"GET", "/admin/api/requests", false, "the trace shows every key's traffic; the matrix grants a user only *their own*, which needs T11 ownership to filter"},
-	{"GET", "/admin/api/requests/{id}", false, "same, for one request"},
-	{"GET", "/admin/api/keys", false, "查看他人密钥 is denied; *own* keys need T11 ownership to scope"},
-	{"POST", "/admin/api/keys", false, "same: creating is fine, but the list cannot yet be scoped, so the whole route waits for T11"},
-	{"PATCH", "/admin/api/keys/{id}", false, "cannot prove the key is yours without ownership"},
-	{"DELETE", "/admin/api/keys/{id}", false, "same"},
-	{"POST", "/admin/api/keys/delete", false, "same"},
+
+	// --- own/all split (T11, FR-14.7) ---
+	//
+	// These routes are reachable by an ordinary account; what changes is the width
+	// of the view, which is why the matrix test can only assert "not refused" here.
+	// The width is asserted by the ownership tests, which are the ones that would
+	// catch a leak. A row in this table says the *route* is available, not that it
+	// returns everything.
+	{"GET", "/admin/api/keys", true, "查看自己的密钥；他人密钥由处理器过滤掉"},
+	{"POST", "/admin/api/keys", true, "创建密钥：归属记为创建者自己"},
+	{"PATCH", "/admin/api/keys/{id}", true, "改自己的密钥；改别人的得 404"},
+	{"DELETE", "/admin/api/keys/{id}", true, "吊销自己的密钥"},
+	{"POST", "/admin/api/keys/delete", true, "删除自己的密钥"},
+	{"GET", "/admin/api/requests", true, "查看自己密钥的请求记录；轨迹按名下密钥下推过滤"},
+	{"GET", "/admin/api/requests/{id}", true, "按 id 取单条；不是自己的得 404"},
 
 	// --- writes only administrators have ---
 	{"POST", "/admin/api/sources", false, "源管理"},
@@ -286,6 +294,7 @@ func TestEveryCapabilityIsReachableInTheMatrix(t *testing.T) {
 	declared := map[Capability]bool{
 		CapSelfService: true, CapViewPool: true, CapViewSources: true, CapViewTasks: true,
 		CapViewEvents: true, CapViewRequests: true, CapManageKeys: true,
+		CapViewOwnRequests: true, CapManageOwnKeys: true,
 		CapEditSources: true, CapEditPool: true, CapEditPolicy: true, CapRunTasks: true,
 		CapViewUsers: true, CapManageUser: true,
 	}

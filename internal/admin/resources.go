@@ -520,8 +520,18 @@ func (s *Server) handleModelsImport(w http.ResponseWriter, r *http.Request) {
 
 // --- client keys (FR-8.2 / FR-10.1) ---
 
+// handleKeysList returns the keys the caller may see: everything for an
+// administrator, only its own for an ordinary account (FR-14.7).
+//
+// The filtering happens here rather than in the store's List because "who is
+// asking" is an admin-layer question; the store only knows owners.
 func (s *Server) handleKeysList(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"keys": s.Keys.List()})
+	p, _ := s.sessionPrincipal(r)
+	keys := s.Keys.List()
+	if !s.seesEveryKey(p) {
+		keys = s.Keys.ListByOwner(p.UserID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
 func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
@@ -537,12 +547,22 @@ func (s *Server) handleKeyCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
+	// A key created through the console belongs to whoever created it. The
+	// request has no owner field on purpose: letting a caller name another account
+	// would make "mint a credential for someone" a side effect of a label, and it
+	// is a decision T12 should make explicitly.
+	//
+	// A token session has no account identity, so its keys stay system-level —
+	// which is the same rule the CLI follows, and is why §3.4 calls the CLI's
+	// behaviour "the system-level semantic".
+	p, _ := s.sessionPrincipal(r)
 	secret, view, err := s.Keys.Create(auth.CreateOptions{
 		Label:          req.Label,
 		ModelAllowlist: req.ModelAllowlist,
 		RPM:            req.RPM,
 		DailyTokenCap:  req.DailyTokenCap,
 		TTL:            ttl,
+		OwnerID:        p.UserID,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "key_create_failed", err.Error())
@@ -571,6 +591,9 @@ func (s *Server) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	if !s.refuseForeignKey(w, r, id) {
 		return
 	}
 	view, err := s.Keys.Update(id, func(k *auth.Key) error {
@@ -611,6 +634,9 @@ func (s *Server) handleKeyUpdate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKeyRevoke(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if !s.refuseForeignKey(w, r, id) {
+		return
+	}
 	if err := s.Keys.Revoke(id); err != nil {
 		writeError(w, http.StatusNotFound, "unknown_key", err.Error())
 		return
@@ -644,6 +670,9 @@ func (s *Server) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "id is required")
+		return
+	}
+	if !s.refuseForeignKey(w, r, id) {
 		return
 	}
 	// Report what is being destroyed first, so the caller can see the usage that
@@ -907,6 +936,19 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 		Model:     q.Get("model"),
 		KeyID:     q.Get("key"),
 	}
+	// An ordinary account sees only the requests made with its own keys, and the
+	// restriction is pushed into the scan rather than applied to the page that came
+	// back. Filtering afterwards would be wrong in a way that is easy to miss: the
+	// limit is applied first, so an account whose traffic is mostly other people's
+	// would see a short page and conclude it had been idle (FR-14.7).
+	//
+	// The caller's own ?key= parameter is kept, not discarded. The two filters are
+	// independent and both apply, so asking for one of your keys narrows within your
+	// own set, and asking for somebody else's key narrows to the empty set — which
+	// is the correct answer and needs no special case.
+	if p, _ := s.sessionPrincipal(r); !s.seesEveryRequest(p) {
+		filter.KeyIDs = s.ownKeyIDs(p)
+	}
 	if raw := q.Get("since"); raw != "" {
 		t, err := parseEventTime(raw, now)
 		if err != nil {
@@ -935,13 +977,20 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 
 	// A pure "give me the newest N" query is what the console polls, and the ring
 	// answers it without touching the disk.
+	//
+	// KeyIDs is part of this test: an ownership restriction makes the query no
+	// longer "the newest N of everything", and answering it from the ring without
+	// applying that restriction would hand an ordinary account the whole live view
+	// of a deployment it is only supposed to see a slice of.
 	wantsRecent := filter.RequestID == "" && filter.Model == "" && filter.Status == 0 &&
-		filter.KeyID == "" && q.Get("since") == "" && q.Get("until") == ""
+		filter.KeyID == "" && filter.KeyIDs == nil && q.Get("since") == "" && q.Get("until") == ""
 	if source != "trace" && trace == nil {
 		source = "live"
 	}
 	if source == "live" || (source != "trace" && wantsRecent) {
-		recent := s.RouteLog.Recent(limit)
+		// The same predicate the disk query uses, so the live view and the
+		// historical view cannot disagree about one request.
+		recent := s.RouteLog.RecentWhere(limit, filter.Matches)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"requests": recent,
 			"count":    len(recent),
@@ -977,15 +1026,24 @@ func (s *Server) handleRequestGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	p, _ := s.sessionPrincipal(r)
 	decision, ok := s.RouteLog.Get(id)
 	if !ok {
 		// The id came from an X-Request-Id response header, so a client can hold
 		// one from before a restart. Falling back to the persisted trace is what
 		// makes the trace worth having: the ring is the fast path, the disk is
 		// the answer.
+		//
+		// The fallback query carries the caller's key restriction, so an ordinary
+		// account cannot reach another account's decision by id even on the disk
+		// path — the restriction has to be in the query, not only in the check
+		// below, or this branch would be the way around it.
+		filter := routes.TraceFilter{RequestID: id, Limit: 1}
+		if !s.seesEveryRequest(p) {
+			filter.KeyIDs = s.ownKeyIDs(p)
+		}
 		if trace := s.RouteLog.Trace(); trace != nil {
-			if found, err := trace.Query(routes.TraceFilter{RequestID: id, Limit: 1}); err == nil &&
-				len(found.Decisions) == 1 {
+			if found, err := trace.Query(filter); err == nil && len(found.Decisions) == 1 {
 				writeJSON(w, http.StatusOK, found.Decisions[0])
 				return
 			}
@@ -993,7 +1051,27 @@ func (s *Server) handleRequestGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_request", "no decision recorded for that id")
 		return
 	}
+	// The in-memory ring is not filtered, so ownership is checked here. A decision
+	// with no key on it cannot be attributed to this caller, which is the safe
+	// direction: an unattributed request is somebody's, just not provably ours.
+	if !s.maySeeDecision(p, decision.KeyID) {
+		writeError(w, http.StatusNotFound, "unknown_request", "no decision recorded for that id")
+		return
+	}
 	writeJSON(w, http.StatusOK, decision)
+}
+
+// maySeeDecision reports whether a caller may read the trace entry for a request
+// made with this key.
+func (s *Server) maySeeDecision(p auth.Principal, keyID string) bool {
+	if s.seesEveryRequest(p) {
+		return true
+	}
+	if keyID == "" || p.UserID == "" {
+		return false
+	}
+	owner, ok := s.Keys.OwnerOf(keyID)
+	return ok && owner == p.UserID
 }
 
 // --- effective policy values ---

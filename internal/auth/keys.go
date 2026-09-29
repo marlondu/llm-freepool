@@ -53,6 +53,20 @@ type Key struct {
 	Hash    string `json:"hash"`   // sha256 hex of the secret
 	Enabled bool   `json:"enabled"`
 
+	// OwnerID is the account that created this key, or "" for a system key.
+	//
+	// Empty is the pre-account state, and it is deliberately what a key.json
+	// written before accounts existed decodes to: the field is absent, so the
+	// zero value applies and the key is system-level. That is the whole migration
+	// (FR-14.7), and doing it this way is the point — assigning the existing keys
+	// to the bootstrap administrator instead would hand one account ownership of
+	// every credential in the deployment without anyone deciding to.
+	//
+	// A system key is visible and manageable by administrators only. It is never
+	// visible to an ordinary account, so "no owner" cannot become a hiding place
+	// for one account's keys.
+	OwnerID string `json:"owner_id,omitempty"`
+
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	LastUsed  time.Time  `json:"last_used_at,omitempty"`
@@ -86,6 +100,11 @@ type KeyView struct {
 	DailyTokenCap  int        `json:"daily_token_cap"`
 	Usage          Usage      `json:"usage"`
 	Revoked        bool       `json:"revoked"`
+	// OwnerID is the owning account, or "" for a system key. It is always
+	// emitted, including when empty, because the console has to be able to tell
+	// "mine" from "nobody's" — omitting it would make the system keys invisible
+	// as a category rather than merely unowned.
+	OwnerID string `json:"owner_id"`
 }
 
 // View renders the key without its hash.
@@ -94,8 +113,16 @@ func (k Key) View() KeyView {
 		ID: k.ID, Label: k.Label, Prefix: k.Prefix, Enabled: k.Enabled,
 		CreatedAt: k.CreatedAt, ExpiresAt: k.ExpiresAt, LastUsed: k.LastUsed,
 		ModelAllowlist: k.ModelAllowlist, RPM: k.RPM, DailyTokenCap: k.DailyTokenCap,
-		Usage: k.Usage, Revoked: !k.Enabled,
+		Usage: k.Usage, Revoked: !k.Enabled, OwnerID: k.OwnerID,
 	}
+}
+
+// OwnedBy reports whether this key belongs to the given account.
+//
+// A system key (no owner) belongs to nobody, which is what keeps it out of every
+// ordinary account's view without needing a special case at each call site.
+func (v KeyView) OwnedBy(userID string) bool {
+	return userID != "" && v.OwnerID == userID
 }
 
 // Store holds every client key, persisted to disk.
@@ -176,6 +203,15 @@ type CreateOptions struct {
 	RPM            int
 	DailyTokenCap  int
 	TTL            time.Duration
+	// OwnerID is the account the key is created for. Empty means a system key,
+	// which only administrators can see or manage.
+	//
+	// There is deliberately no way for the caller to name somebody else's account
+	// from here: the admin API sets this to the authenticated caller's own id, and
+	// the CLI leaves it empty. Minting a credential *for* another account is a
+	// decision that belongs to a future, explicit feature (T12), not a side effect
+	// of a label field.
+	OwnerID string
 }
 
 // GenerateSecret returns a high-entropy token, used for the admin bootstrap.
@@ -201,6 +237,7 @@ func (s *Store) Create(opts CreateOptions) (secret string, view KeyView, err err
 		Prefix:         secret[:len(KeyPrefix)+6],
 		Hash:           hashSecret(secret),
 		Enabled:        true,
+		OwnerID:        opts.OwnerID,
 		CreatedAt:      time.Now().UTC(),
 		ModelAllowlist: opts.ModelAllowlist,
 		RPM:            opts.RPM,
@@ -228,12 +265,51 @@ func hashSecret(secret string) string {
 func (s *Store) List() []KeyView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listLocked(func(KeyView) bool { return true })
+}
+
+// ListByOwner returns the keys belonging to one account, newest first.
+//
+// System keys are never included, for the same reason KeyView.OwnedBy excludes
+// them: "no owner" is not a wildcard. An account id is never empty in practice, so
+// the empty case cannot accidentally return the whole store — and it is written
+// that way deliberately rather than trusting the caller.
+func (s *Store) ListByOwner(ownerID string) []KeyView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if ownerID == "" {
+		return nil
+	}
+	return s.listLocked(func(v KeyView) bool { return v.OwnedBy(ownerID) })
+}
+
+// listLocked renders and orders the keys that match. The caller holds the lock.
+func (s *Store) listLocked(keep func(KeyView) bool) []KeyView {
 	out := make([]KeyView, 0, len(s.keys))
 	for _, k := range s.keys {
-		out = append(out, k.View())
+		v := k.View()
+		if keep(v) {
+			out = append(out, v)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
+}
+
+// OwnerOf reports which account a key belongs to. The boolean is false when the
+// key does not exist.
+//
+// It exists so the admin layer can answer "may this caller touch that key" without
+// rendering a whole view, and so the request trace can map a recorded key id back
+// to an owner after the fact.
+func (s *Store) OwnerOf(id string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k, ok := s.keys[id]
+	if !ok {
+		return "", false
+	}
+	return k.OwnerID, true
 }
 
 // Get returns one redacted key.

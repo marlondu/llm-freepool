@@ -182,6 +182,14 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 					return
 				}
 			}
+			// Hand the verified principal to the handler. The guard is the only
+			// place that authenticates, so a handler that re-derived the principal
+			// would be a second implementation of the same check — and the kind
+			// that eventually disagrees with the first one about what a token
+			// session is. This is also what lets the ownership-aware handlers
+			// (FR-14.7) answer "whose keys am I looking at" without the Server
+			// having to hold a reference to the auth wiring.
+			r = withPrincipal(r, p)
 			// The capability check comes after authentication and after the account
 			// state check, and before the handler: 403 means "you are who you say you
 			// are, you may not do this", which is a different thing from 401 and the
@@ -238,13 +246,13 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// The audit stream is a read: reading it must not itself generate events.
 	mux.HandleFunc("GET /admin/api/events", read(CapViewEvents, s.handleEvents))
 
-	mux.HandleFunc("GET /admin/api/keys", read(CapManageKeys, s.handleKeysList))
-	mux.HandleFunc("POST /admin/api/keys", write(CapManageKeys, s.handleKeyCreate))
-	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(CapManageKeys, s.handleKeyUpdate))
+	mux.HandleFunc("GET /admin/api/keys", read(CapManageOwnKeys, s.handleKeysList))
+	mux.HandleFunc("POST /admin/api/keys", write(CapManageOwnKeys, s.handleKeyCreate))
+	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(CapManageOwnKeys, s.handleKeyUpdate))
 	// DELETE revokes (disables) and keeps the record; POST .../delete removes it.
 	// See handleKeyDelete for why they are not the same endpoint.
-	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(CapManageKeys, s.handleKeyRevoke))
-	mux.HandleFunc("POST /admin/api/keys/delete", write(CapManageKeys, s.handleKeyDelete))
+	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(CapManageOwnKeys, s.handleKeyRevoke))
+	mux.HandleFunc("POST /admin/api/keys/delete", write(CapManageOwnKeys, s.handleKeyDelete))
 
 	// Reading the effective policy is a pool read, so `user` may see it: the matrix
 	// gives ordinary accounts the pool, and hiding the weights they are being routed
@@ -255,8 +263,8 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	mux.HandleFunc("GET /admin/api/tasks", read(CapViewTasks, s.handleTasks))
 	mux.HandleFunc("POST /admin/api/tasks/run", write(CapRunTasks, s.handleTaskRun))
 
-	mux.HandleFunc("GET /admin/api/requests", read(CapViewRequests, s.handleRequestsList))
-	mux.HandleFunc("GET /admin/api/requests/{id}", read(CapViewRequests, s.handleRequestGet))
+	mux.HandleFunc("GET /admin/api/requests", read(CapViewOwnRequests, s.handleRequestsList))
+	mux.HandleFunc("GET /admin/api/requests/{id}", read(CapViewOwnRequests, s.handleRequestGet))
 
 	return mux
 }
@@ -316,8 +324,22 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"only_free":          onlyFree,
 			"require_probe_pass": probeRequired,
 		},
-		"api_keys": s.Keys.Len(),
+		"api_keys": s.visibleKeyCount(r),
 	})
+}
+
+// visibleKeyCount reports how many keys this caller may see.
+//
+// It is not a cosmetic adjustment: "how many credentials exist in this
+// deployment" is exactly the kind of figure the matrix withholds from an ordinary
+// account, and it would otherwise leak through the one endpoint every role can
+// read.
+func (s *Server) visibleKeyCount(r *http.Request) int {
+	p, _ := s.sessionPrincipal(r)
+	if s.seesEveryKey(p) {
+		return s.Keys.Len()
+	}
+	return len(s.ownKeyIDs(p))
 }
 
 // --- helpers ---
