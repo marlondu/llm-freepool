@@ -1000,10 +1000,33 @@ func (s *Server) handleRequestGet(w http.ResponseWriter, r *http.Request) {
 
 // The defaults live in the router and the pool; the admin API reports them so
 // an operator sees what is actually in force rather than a null.
+//
+// The repair below is not a policy decision, it is a report of one. Both
+// consumption points already substitute a default for a non-positive value —
+// router.New repairs TargetLatencyMS and RecentFailWindow, pool.NewBreaker
+// repairs ProbeWindow — because zero is not a usable value for any of them. This
+// function applies the *same* substitution so GET reports the number that is
+// really in force. Reporting the stored zero instead would be a lie with
+// consequences: the console would render "0 ms" as the latency target, and
+// because the console PUTs back what it read, it would write that zero into
+// config.json and make the drift permanent.
+//
+// Only those three fields are repaired. The weight terms (Newest, Success,
+// Latency, ...) are left exactly as stored, because for them zero *is*
+// meaningful: a weight of zero switches that term off, which is a decision the
+// operator is entitled to make.
 
 func effectiveWeights(w *config.WeightsConfig) config.WeightsConfig {
 	if w != nil {
-		return *w
+		out := *w
+		d := router.DefaultWeights()
+		if out.TargetLatencyMS <= 0 {
+			out.TargetLatencyMS = d.TargetLatencyMS
+		}
+		if out.RecentFailWindowSeconds <= 0 {
+			out.RecentFailWindowSeconds = int(d.RecentFailWindow / time.Second)
+		}
+		return out
 	}
 	d := router.DefaultWeights()
 	return config.WeightsConfig{
@@ -1024,7 +1047,13 @@ func effectivePenalties(p *config.PenaltiesConfig) config.PenaltiesConfig {
 
 func effectiveBreaker(b *config.BreakerConfig) config.BreakerConfig {
 	if b != nil {
-		return *b
+		out := *b
+		// Repaired for the same reason as in effectiveWeights: the breaker already
+		// substitutes this default at construction, so a stored zero is not in force.
+		if out.ProbeWindowSeconds <= 0 {
+			out.ProbeWindowSeconds = int(pool.DefaultBreakerPolicy().ProbeWindow / time.Second)
+		}
+		return out
 	}
 	d := pool.DefaultBreakerPolicy()
 	return config.BreakerConfig{
