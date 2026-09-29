@@ -136,9 +136,12 @@ make serve      # 起服务
     `TraceFilter.Matches` 这一个谓词；`KeyIDs` 的 **nil（不限）与空（谁都不匹配）
     之分是承重的**，返回切片时永远用 `make([]string, 0, n)`。
 14. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-15. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+15. **改动控制台（`internal/web`）后要过浏览器验证**，不只是 HTTP 冒烟：渲染是否正常、
+    控制台有无报错、网络请求有无失败。机器怎么接浏览器见**全局** `~/.config/opencode/AGENTS.md`
+    （那是环境事实，不写进本文件）。
+16. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-16. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+17. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）
