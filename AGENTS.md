@@ -139,16 +139,19 @@ make serve      # 起服务
 15. **改动控制台（`internal/web`）后要过浏览器验证**，不只是 HTTP 冒烟：渲染是否正常、
     控制台有无报错、网络请求有无失败。机器怎么接浏览器见**全局** `~/.config/opencode/AGENTS.md`
     （那是环境事实，不写进本文件）。
-16. **改前端先 `make web`**：控制台产物编进二进制，忘了重建就等于改了没生效。
+16. **开发控制台用 `make web-dev`**，不要单独 `npm run dev`：后者只起 Vite，控制台
+    自己没有数据，于是每个 API 请求都会 ECONNREFUSED，而那条报错长得像前端 bug。
+    `web-dev` 一并拉起网关与 Vite，state 走临时目录，不消耗上游额度。
+17. **改前端先 `make web`**：控制台产物编进二进制，忘了重建就等于改了没生效。
     `make build` 只在 `web/src` 比 `internal/web/dist/index.html` 新时才跑 Vite，
     所以 `touch web/src/App.vue` 后 `make build` 一定会重建，而 Go-only 改动不会付出
     Vite 的代价。要强制重建用 `make force-web`。
-17. **能力声明只写在 `web/src/gateway-access.json`**：Vue 运行时与
+18. **能力声明只写在 `web/src/gateway-access.json`**：Vue 运行时与
     `internal/admin` 的测试读同一份。把能力名写进组件的 `v-if` 就等于把 §3.2 的权限
     矩阵抄一份到前端，而没人会在矩阵变化时去改它。
-18. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+19. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-19. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+20. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

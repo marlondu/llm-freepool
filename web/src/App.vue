@@ -29,6 +29,11 @@ const currentPassword = ref('')
 const newPassword = ref('')
 
 const tabs = computed(() => visibleTabs())
+
+// 未登录 / 待改密 / 还在查会话：这三种状态下屏幕上只有一张卡（或者一行字），
+// 没有导航也没有内容。它们用居中布局，而不是和应用一样的左对齐顶对齐——
+// 登录页只有一张卡却贴在左上角，看起来像内容没加载出来。
+const isAuthView = computed(() => session.state !== 'ready')
 const identity = computed(() => {
   if (!session.me) return ''
   // token 会话没有账户可命名，控制台如实说"以 token 登录"而不是显示一个空名字。
@@ -101,7 +106,7 @@ onMounted(loadSession)
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'shell--auth': isAuthView }">
     <header v-if="session.state === 'ready'" class="topbar">
       <strong class="brand">llm-api-gateway</strong>
       <span class="muted">{{ identity }}</span>
@@ -191,6 +196,30 @@ onMounted(loadSession)
 /* 布局用 tokens.js 里的间距与颜色；这里只有三处组件表达不了的布局。 */
 .shell { max-width: 1120px; margin: 0 auto; padding: var(--sp-5) var(--sp-4) var(--sp-6); }
 
+/* 登录 / 改密 / 加载中：整屏只有一张卡，所以整屏居中。
+   min-height 用 100vh 而不是 100dvh：后者在移动端浏览器上会因为地址栏收放而让内容
+   上下跳动，而这里没有需要滚动的长内容，不值得为它换来一次跳动。 */
+.shell--auth {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  /* 卡片在窄屏要贴边，居中的同时不能压到屏幕两边。 */
+  padding: var(--sp-4);
+  /* 光学居中：内容略微上移，而不是恰好落在几何中心。
+     人判断"居中"用的是视觉重心，而一张有标题和两个输入框的卡片，真正的视觉重心在
+     几何中心偏上一点——正好压在线上会显得偏低。做法是给容器加下内边距：flex 的
+     justify-content: center 把内容放在"内容框"的中心，而内容框被下内边距抬高了一截。
+     14vh 是试出来的，再多就明显偏上、失去"居中"的意思。 */
+  padding-bottom: 14vh;
+}
+/* 卡片自带 margin-bottom（列表页里它用来分隔相邻卡片），而 margin 不参与 flex
+   居中的计算——盒子带着 16px 下边距，整屏只有一张卡时它就比几何中心低 8px。
+   肉眼能看出来，所以登录态单独取消它。子组件的根元素会带上父作用域，这条选择器
+   不需要 :deep()。 */
+.shell--auth .narrow { margin-bottom: 0; }
+
 .topbar {
   display: flex;
   align-items: center;
@@ -202,7 +231,7 @@ onMounted(loadSession)
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin-top: var(--sp-3); }
 
-.narrow { max-width: 420px; }
+.narrow { width: 100%; max-width: 420px; }
 .form { display: flex; flex-direction: column; gap: var(--sp-3); align-items: stretch; }
 .form > :last-child { align-self: flex-start; }
 

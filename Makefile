@@ -15,7 +15,7 @@ LDFLAGS := -X llm-api-gateway/internal/buildinfo.Version=$(VERSION)
 
 NPM     ?= npm
 
-.PHONY: help web web-deps build loadgen check-scripts test-accounts test race vet fmt tidy demo acceptance \
+.PHONY: help web web-deps web-dev build loadgen check-scripts test-accounts test race vet fmt tidy demo acceptance \
         loadtest docker init check-config discover probe pool check-key keys accounts serve mock run sdk-smoke clean \
         force-web
 
@@ -28,6 +28,9 @@ web-deps: ## Install the console's node dependencies (needs network)
 
 web: ## Build the Vue console into internal/web/dist (needs node)
 	cd web && $(NPM) run build
+
+web-dev: ## Run the gateway and the console dev server together (Ctrl-C to stop)
+	@scripts/web-dev.sh
 
 # The console is compiled into the binary by go:embed, so internal/web/dist has to
 # exist before the Go compiler runs. The dependency below rebuilds it when a source
