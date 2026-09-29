@@ -8,6 +8,7 @@ import { createApp } from 'vue'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
 import access from './gateway-access.json'
+import { installTokens } from './tokens.js'
 
 import Overview from './pages/Overview.vue'
 import Sources from './pages/Sources.vue'
@@ -17,6 +18,7 @@ import Policy from './pages/Policy.vue'
 import Tasks from './pages/Tasks.vue'
 import Requests from './pages/Requests.vue'
 import Users from './pages/Users.vue'
+import Gallery from './pages/Gallery.vue'
 
 // 组件表按 gateway-access.json 的 key 建立，而不是各写各的路径。
 // 标签页的**可见性**由能力清单决定（App.vue 里按 can() 过滤），路由表只负责
@@ -30,15 +32,22 @@ const pages = {
   tasks: Tasks,
   requests: Requests,
   users: Users,
+  gallery: Gallery,
 }
 
 const router = createRouter({
   history: createWebHashHistory(),
-  routes: access.tabs.map((t) => ({
+  // tabs 与 pages 都注册：tabs 进导航且按能力过滤，pages 只作为可达路由。
+  // 两者都来自声明文件，所以「新增一个页面忘了声明」在测试里会失败。
+  routes: [...access.tabs, ...access.pages].map((t) => ({
     path: t.route,
     name: t.key,
     component: pages[t.key],
   })),
 })
+
+// 设计令牌必须在挂载前注入：组件的 scoped 样式在挂载时才生效，而它们引用的
+// CSS 变量需要在第一帧就存在，否则会闪一下无样式的页面。
+installTokens()
 
 createApp(App).use(router).mount('#app')

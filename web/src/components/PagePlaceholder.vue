@@ -8,6 +8,8 @@
 // 半吊子的权限——真正的强制在服务端，但控制台不该给出可发现的入口。
 
 <script setup>
+import BaseCard from './BaseCard.vue'
+
 defineProps({
   title: { type: String, required: true },
   planned: { type: String, required: true },
@@ -15,8 +17,13 @@ defineProps({
 </script>
 
 <template>
-  <section class="card">
-    <h2>{{ title }}</h2>
-    <p class="muted">本页在 M9 的 {{ planned }} 里实现。当前批次（T19）只交付登录、会话与导航骨架。</p>
-  </section>
+  <BaseCard :title="title">
+    <p class="muted">
+      本页在 M9 的 {{ planned }} 里实现。当前批次只交付骨架与设计系统。
+    </p>
+  </BaseCard>
 </template>
+
+<style scoped>
+.muted { color: var(--text-muted); font-size: var(--fs-sm); }
+</style>

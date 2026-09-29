@@ -10,6 +10,10 @@ import { onMounted, ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { session, can, visibleTabs, loadSession, login, logout, changePassword } from './session.js'
 import { setUnauthenticatedHandler } from './api.js'
+import BaseButton from './components/BaseButton.vue'
+import BaseInput from './components/BaseInput.vue'
+import BaseCard from './components/BaseCard.vue'
+import ToastHost from './components/ToastHost.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -101,50 +105,74 @@ onMounted(loadSession)
     <header v-if="session.state === 'ready'" class="topbar">
       <strong class="brand">llm-api-gateway</strong>
       <span class="muted">{{ identity }}</span>
-      <button class="ghost" @click="onLogout">退出</button>
+      <BaseButton variant="ghost" size="sm" @click="onLogout">退出</BaseButton>
     </header>
 
-    <!-- 未登录 -->
-    <section v-if="session.state === 'anonymous'" class="card">
-      <h1>登录</h1>
-      <div class="row">
-        <button :class="loginMode === 'password' ? 'active' : 'ghost'" @click="loginMode = 'password'">
-          账号登录
-        </button>
-        <button :class="loginMode === 'token' ? 'active' : 'ghost'" @click="loginMode = 'token'">
-          使用 admin token
-        </button>
-      </div>
-      <form @submit.prevent="onLogin">
+    <!-- 未登录：整个界面只有这一张卡 -->
+    <BaseCard v-if="session.state === 'anonymous'" class="narrow" title="登录">
+      <template #actions>
+        <BaseButton
+          size="sm"
+          :variant="loginMode === 'password' ? 'solid' : 'ghost'"
+          @click="loginMode = 'password'"
+        >账号登录</BaseButton>
+        <BaseButton
+          size="sm"
+          :variant="loginMode === 'token' ? 'solid' : 'ghost'"
+          @click="loginMode = 'token'"
+        >使用 admin token</BaseButton>
+      </template>
+
+      <form class="form" @submit.prevent="onLogin">
         <template v-if="loginMode === 'password'">
-          <input v-model="username" type="text" placeholder="用户名" autocomplete="username" />
-          <input v-model="password" type="password" placeholder="口令" autocomplete="current-password" />
+          <BaseInput id="login-username" v-model="username" label="用户名" autocomplete="username" />
+          <BaseInput id="login-password" v-model="password" label="口令" type="password" autocomplete="current-password" />
         </template>
-        <input v-else v-model="token" type="password" placeholder="admin token" autocomplete="off" />
-        <button type="submit" :disabled="busy">{{ busy ? '登录中…' : '登录' }}</button>
+        <BaseInput
+          v-else
+          id="login-token"
+          v-model="token"
+          label="admin token"
+          hint="GW_ADMIN_TOKEN，或首次启动时写入 state/admin-token 的值"
+          autocomplete="off"
+        />
+        <BaseButton type="submit" :disabled="busy">{{ busy ? '登录中…' : '登录' }}</BaseButton>
       </form>
       <p v-if="error" class="error">{{ error }}</p>
-      <p v-if="session.error" class="error">{{ session.error }}</p>
-    </section>
+      <p v-if="session.error && !error" class="error">{{ session.error }}</p>
+    </BaseCard>
 
-    <!-- 待改密：整个界面只剩这一张卡 -->
-    <section v-else-if="session.state === 'must-change'" class="card">
-      <h1>请先修改口令</h1>
+    <!-- 待改密：整个界面塌缩成这一张卡，而不是弹窗。
+         一个还没选过自己口令的账户不该被递上策略编辑器（FR-14.12）。 -->
+    <BaseCard v-else-if="session.state === 'must-change'" class="narrow" title="请先修改口令">
       <p class="muted">
         这个账户的口令是系统生成的，必须换成只有你知道的口令才能继续使用控制台。
       </p>
-      <form @submit.prevent="onChangePassword">
-        <input v-model="currentPassword" type="password" placeholder="当前口令" autocomplete="current-password" />
-        <input v-model="newPassword" type="password" placeholder="新口令" autocomplete="new-password" />
-        <button type="submit" :disabled="busy">{{ busy ? '提交中…' : '修改并继续' }}</button>
+      <form class="form" @submit.prevent="onChangePassword">
+        <BaseInput
+          id="cur-pw"
+          v-model="currentPassword"
+          label="当前口令"
+          type="password"
+          autocomplete="current-password"
+        />
+        <BaseInput
+          id="new-pw"
+          v-model="newPassword"
+          label="新口令"
+          type="password"
+          autocomplete="new-password"
+          hint="改完之后这个账户的其它会话会立即失效"
+        />
+        <BaseButton type="submit" :disabled="busy">{{ busy ? '提交中…' : '修改并继续' }}</BaseButton>
       </form>
       <p v-if="error" class="error">{{ error }}</p>
-    </section>
+    </BaseCard>
 
     <!-- 正常控制台 -->
     <template v-else-if="session.state === 'ready'">
-      <nav class="tabs">
-        <RouterLink v-for="t in tabs" :key="t.key" :to="t.route" class="tab">
+      <nav class="nav">
+        <RouterLink v-for="t in tabs" :key="t.key" :to="t.route" class="nav__item">
           {{ t.label }}
         </RouterLink>
       </nav>
@@ -154,39 +182,44 @@ onMounted(loadSession)
     </template>
 
     <p v-else class="muted">正在检查会话…</p>
+
+    <ToastHost />
   </div>
 </template>
 
-<style>
-/* 临时样式，T20 换成设计系统。只保证可读与不塌。 */
-:root { color-scheme: light; }
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Noto Sans CJK SC", sans-serif;
-  color: #1f2328;
-  background: #f6f7f9;
+<style scoped>
+/* 布局用 tokens.js 里的间距与颜色；这里只有三处组件表达不了的布局。 */
+.shell { max-width: 1120px; margin: 0 auto; padding: var(--sp-5) var(--sp-4) var(--sp-6); }
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--border);
 }
-.shell { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; }
-.topbar { display: flex; align-items: center; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid #e3e6ea; }
-.brand { font-size: 16px; }
-.muted { color: #6b7280; }
-.error { color: #b42318; }
-.card { background: #fff; border: 1px solid #e3e6ea; border-radius: 6px; padding: 20px; margin: 16px 0; }
-.row { display: flex; gap: 8px; margin-bottom: 12px; }
-.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0; }
-.tab {
-  padding: 6px 12px; border: 1px solid #e3e6ea; border-radius: 4px;
-  text-decoration: none; color: #1f2328; background: #fff;
+.brand { font-size: var(--fs-lg); }
+.muted { color: var(--text-muted); font-size: var(--fs-sm); }
+.error { color: var(--danger); font-size: var(--fs-sm); margin-top: var(--sp-3); }
+
+.narrow { max-width: 420px; }
+.form { display: flex; flex-direction: column; gap: var(--sp-3); align-items: stretch; }
+.form > :last-child { align-self: flex-start; }
+
+.nav { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: var(--sp-4) 0; }
+.nav__item {
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  text-decoration: none;
+  font-size: var(--fs-sm);
+  border: 1px solid transparent;
 }
-.tab.router-link-active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
-form { display: flex; flex-direction: column; gap: 8px; max-width: 380px; }
-input { padding: 8px 10px; border: 1px solid #d6d9de; border-radius: 4px; font: inherit; }
-button {
-  padding: 8px 14px; border: 1px solid #1f6feb; border-radius: 4px;
-  background: #1f6feb; color: #fff; font: inherit; cursor: pointer;
+.nav__item:hover { background: var(--surface-sunk); color: var(--text); }
+.nav__item.router-link-active {
+  background: var(--accent-tint);
+  border-color: var(--border);
+  color: var(--accent-text);
+  font-weight: 500;
 }
-button.ghost { background: #fff; color: #1f2328; border-color: #d6d9de; }
-button.active { background: #1f6feb; color: #fff; }
-button:disabled { opacity: 0.6; cursor: default; }
 </style>

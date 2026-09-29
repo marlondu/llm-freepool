@@ -4,8 +4,13 @@
     "internal/admin 的测试读它做交叉检查：每个 cap 值必须在服务端的能力词表里真实存在。",
     "改了这里，两边同时变；把能力名写进组件的 v-if 则这条不变量立刻失效。",
     "cap 为 null 表示两个角色都能用，why 必须写明理由——否则它就成一个没人审过的例外。",
+    "tabs 是导航项（要按能力过滤可见性），pages 是不进导航的路由（同样必须声明）。",
     "路由用 hash 模式（#/keys）：实测 internal/web 的 handler 对 /admin/ 下的未知路径",
     "返回裸 404，history 模式要改服务端，而 hash 模式服务端零改动。"
+  ],
+  "pages": [
+    { "key": "gallery", "label": "组件总览", "cap": null, "route": "/gallery",
+      "why": "静态样式参考页，不出现在导航里，不调任何 API、不读任何状态。仍然在这里声明，\n      是因为「它不碰数据所以不用管」正是那种一开始说得通、后来被人照抄的例外" }
   ],
   "tabs": [
     { "key": "dashboard", "label": "总览",     "cap": "pool:read",    "route": "/" },

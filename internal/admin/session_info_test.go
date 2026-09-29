@@ -48,6 +48,17 @@ type accessDecl struct {
 		Kind string  `json:"kind"`
 		Why  string  `json:"why"`
 	} `json:"actions"`
+	// Pages are routes that are not navigation items (the component gallery).
+	// They are declared for the same reason tabs are: "it does not touch data, so
+	// it does not need declaring" is exactly the kind of exception that starts
+	// reasonable and then gets copied.
+	Pages []struct {
+		Key   string  `json:"key"`
+		Label string  `json:"label"`
+		Cap   *string `json:"cap"`
+		Route string  `json:"route"`
+		Why   string  `json:"why"`
+	} `json:"pages"`
 }
 
 func readAccessDecl(t *testing.T) accessDecl {
@@ -97,6 +108,11 @@ func TestEveryCapabilityNamedInTheConsoleExists(t *testing.T) {
 	for _, tab := range decl.Tabs {
 		used[Capability(tab.Cap)] = true
 	}
+	for _, page := range decl.Pages {
+		if page.Cap != nil && *page.Cap != "" {
+			used[Capability(*page.Cap)] = true
+		}
+	}
 	for _, action := range decl.Actions {
 		if action.Cap != nil {
 			used[Capability(*action.Cap)] = true
@@ -123,6 +139,15 @@ func TestEveryCapabilityNamedInTheConsoleExists(t *testing.T) {
 // 写明理由。没有理由的例外就是没人审过的例外。
 func TestUngatedActionsAreJustified(t *testing.T) {
 	decl := readAccessDecl(t)
+	// Non-navigation routes are ungated by construction here, so they need the same
+	// written reason the actions do.
+	for _, page := range decl.Pages {
+		if page.Why == "" {
+			t.Errorf("page %q declares no capability and gives no reason; a route "+
+				"reachable by every role needs one", page.Key)
+		}
+	}
+
 	ungated := map[string]bool{}
 	for _, action := range decl.Actions {
 		if action.Cap == nil || *action.Cap == "" {
