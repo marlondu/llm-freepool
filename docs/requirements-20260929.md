@@ -1,0 +1,388 @@
+# 需求调研：管理控制台重构（Vue + 独立 web 项目）（2026-09-29）
+
+> **文档性质**：调研 + 初始需求，**不是实现计划**。目的是把"换成 Vue、独立编译、
+> 换一套视觉"这个诉求背后的真实约束、实测数字与取舍写清楚，供决策后再拆实现任务。
+> 所有"实测"数据取自本地（Node v22.22.0 / npm 11.15.0，registry `registry.npmmirror.com`）
+> 与远端 `admin@112.126.66.21`（本文写作时运行 `18e7757`）。
+> 编号接续 `docs/requirements-20260928.md`（FR-13 / FR-14），新增 **FR-15**。
+
+---
+
+## 0. 结论速览
+
+| 议题 | 结论 |
+|---|---|
+| **要不要换 Vue** | 换。但要分清两件事：**"页面简陋"是设计问题**，"换框架"是维护性问题。<br>换框架不解决设计问题——它只是让设计问题变得好改。两者一起做，且**设计先行**：先把设计系统与页面结构定下来，再把现有功能搬过去 |
+| **框架代价有多大** | **实测很小**：`npm install` **10.8s**、node_modules **39MB**、`vite build` **0.85s**、`dist/` **100KB**（gzip 35KB）。当前二进制 12.4 MB，**+0.1 MB 可忽略** |
+| **Go 侧要改什么** | **只改一处**：embed 源从 `assets/*` 换成 `dist`。资源服务**零改动**——实测 Vite `base: '/admin/'` 生成的 `/admin/assets/index-<hash>.js` 正好是现有 `StripPrefix` + `http.FileServer` 已经在服务的路径 |
+| **真正的代价** | **构建期**：`go build` 在 embed 目录不存在时**直接失败**（实测 `pattern assets/*: no matching files found`）。所以 `make build` 必须先跑 web 构建，clean checkout 需要 node。**运行期与部署期不增加任何依赖** |
+| **T14 的不变量** | **必须保住**。能力声明从 HTML 的 `data-cap` 属性抽到 **一个数据文件**，Vue 组件与 Go 测试读同一份。这是这次重构最容易改坏的东西 |
+
+> 2026-09-29 运维方已确认四项决策（Q1~Q4，见 §5），§6 决策记录 D14~D19 生效，
+> 任务拆解见 **§8（M9，10 个任务）**。
+
+---
+
+## 1. 现状基线
+
+### 1.1 现有控制台
+
+| 项 | 值 |
+|---|---|
+| 代码量 | `app.js` **740 行** + `index.html` **229 行** + `styles.css` **125 行** = **1094 行** |
+| 构建 | **无**。纯手写 HTML/CSS/JS，运行时 `textContent`/`innerHTML` 拼 DOM |
+| 外部依赖 | **零**。无 CDN，无构建产物，离线可用 |
+| 能力门 | 28 处 `data-cap="..."` 静态属性（`index.html`） |
+| 轮询 | `setInterval(..., 5000)` 单定时器，切 tab 时重建 |
+| 页面 | 8 个 tab：总览 / 抓取源 / 模型池 / API Keys / 路由策略 / 任务 / 请求追溯 / 用户 |
+
+**结构性缺陷**（不是"简陋"这么笼统）：
+
+1. **拼字符串生成 DOM**。`app.js` 里 `table()` 接受**已拼好的 HTML 片段数组**，
+   意味着每一处插值都要手动 `esc()`。漏一处就是一个 XSS。
+   现有代码里 `esc()` 确实到处都在用，但这是**靠人记的**，不是靠类型的。
+2. **状态散在 DOM 里**。表单值靠 `$("#id").value` 现取现用，tab 切换状态靠 CSS class。
+   没有任何一处能回答"当前这个页面有哪些字段是脏的"。
+3. **零组件抽象**。8 个 tab 各自 `innerHTML = ...` 覆盖同一个容器；
+   表格、按钮、表单控件样式**在 HTML 和 JS 里各写一遍**。
+4. **样式靠 `!important` 式的补丁**。`styles.css` 125 行里有一批针对具体 id 的规则，
+   加一个页面就要改 CSS。
+
+### 1.2 T14 建立的不变量（重构中最容易被改坏的东西）
+
+M7 的 T14 不是"做了个 UI"，它是**把权限矩阵接到了前端**。7 组 `internal/web` 测试 +
+2 组 `internal/admin` 测试守着其中 8 条不变量。**重构后这些必须继续成立**：
+
+| 不变量 | 现有机制 | SPA 化后 |
+|---|---|---|
+| 每个 tab 声明所需能力 | `index.html` 的 `data-cap` | **改为读数据文件**（§3.3） |
+| 每个表单要么被闸住、要么写明为何不需要 | `index.html` 的 `<form data-cap>` + `gatedForms`/`openForms` 两张表 | 同上 |
+| 标记里的能力名**服务端真的存在** | `admin` 侧交叉检查 grep `index.html` | 同上 |
+| 至少一个 tab 对 `user` 隐藏 | 同上 | 同上 |
+| 禁止在调用者角色上分支 | grep `app.js` 里的 `me.role ==` | **改为 grep `web/src/`** |
+| 密钥归属过滤不在前端做 | grep `app.js` 里的 `.filter((k) =>` | 改为 grep `web/src/` |
+| 控制台靠 `/session` 学习"必须改密" | grep `app.js` 里的 `api("/session")` | 改为 grep `web/src/` |
+| 脚本引用的每个 id 真实存在 | 交叉比对 `app.js` 与 `index.html` | **消亡**（SPA 无静态 id），无对应物 |
+| 资产能从 `/admin/` 取到且不被缓存 | HTTP 冒烟 | 保留（改指 `dist`） |
+
+**最后一条是唯一的净损失**，本文档明说，不用别的测试假装覆盖。
+
+### 1.3 硬约束
+
+| 约束 | 现状 | Vue 化后 |
+|---|---|---|
+| **单静态二进制** | `CGO_ENABLED=0`，一个文件装完 | **保持**（`go:embed` dist，见 Q1） |
+| **Go 侧零第三方依赖** | 仅标准库 | **保持**。`go.mod` 一行不加 |
+| **目标机零工具链** | `install.sh` 只装预编译二进制 | **保持**（远端实测**无 node/npm**） |
+| **离线可用** | 无 CDN | **保持**（实测 Vite 产物外部引用 **0**） |
+| **密钥只从环境变量读** | 与前端无关 | 保持 |
+
+---
+
+## 2. 技术调研（全部实测）
+
+### 2.1 数字
+
+| 项 | 实测 | 备注 |
+|---|---|---|
+| `npm install`（vue 3.5.43 / vue-router 4.5 / vite 6.4.3 / @vitejs/plugin-vue 5.2） | **10.8s**，`node_modules` **39MB** | registry `registry.npmmirror.com` 可达 |
+| `vite build` | **0.85s**（24 modules） | 真实项目 module 数会高一个量级，估 2~4s |
+| `dist/index.html` | **216 B** | |
+| `dist/assets/index-<hash>.js` | **89.5 KB**（gzip **35.0 KB**） | 最小应用（vue + vue-router + 2 路由） |
+| `dist/` 合计 | **100 KB** | 二进制 12.4 MB → **+0.1%** |
+
+### 2.2 陷阱一：`go build` 在 dist 缺失时**直接失败**
+
+```
+$ go build ./...
+main.go:8:12: pattern assets/*: no matching files found
+```
+
+这是本次重构**唯一的硬性新约束**。后果：
+
+- `make build` 必须先跑 `make web`，两者串起来；
+- clean checkout 上跑 `go build ./...`（例如 `go test ./...`、IDE 的 gopls）**会失败**，
+  除非先 `make web`；
+- 解决：**`web/dist/` 提交进 git**（约 100 KB，且**只提交构建产物、不提交 `node_modules`**），
+  或者用一个占位文件保证 pattern 匹配得上。**建议提交 dist**，理由见 §6 D17。
+
+### 2.3 产物形态：Go 侧**零改动**即可服务
+
+Vite 配 `base: '/admin/'` 时产物：
+
+```html
+<script type="module" crossorigin src="/admin/assets/index-Ci3UO8wg.js"></script>
+```
+
+而现有 `internal/web/web.go` 的 handler 就是 `StripPrefix("/admin")` + `http.FileServer`。
+实测（真的 `//go:embed dist` + 现有 handler 形态）：
+
+| 请求 | 结果 |
+|---|---|
+| `/admin/` | 200 `text/html; charset=utf-8` |
+| `/admin/assets/index-<hash>.js` | 200 `text/javascript; charset=utf-8` |
+
+`go:embed dist` 对**嵌套目录**也正常（实测），所以未来加 `fonts/` 不需要改 pattern。
+
+### 2.4 陷阱二：路由方式
+
+实测现有 handler 对 `/admin/` 下任何未知路径返回 **Go 的裸 404**，不回 `index.html`：
+
+```
+/admin/keys   → 404  "404 page not found"
+```
+
+- **history 模式**需要服务端加 SPA 回退 + 补一条测试；
+- **hash 模式**（`#/keys`）**服务端零改动**。已选 hash（Q3）。
+
+### 2.5 陷阱三：`internal/web/web_test.go` 依赖构建产物路径
+
+现有测试 `readAsset("index.html")` 读的是 `assets/index.html`。Vue 化后 index.html 在
+`web/dist/`，**由构建生成、可能不存在**。这处不改会在 CI 上以"测试失败但代码没错"的形式
+炸掉，且新人很难定位。必须作为**独立任务**处理（§8 T27）。
+
+---
+
+## 3. 方案
+
+### 3.1 目录布局
+
+```
+web/                            独立 web 项目（不进 Go module）
+  package.json                  vue / vue-router / vite / @vitejs/plugin-vue
+  vite.config.js                base: '/admin/'
+  src/
+    gateway-access.json         能力声明（唯一来源，见 §3.3）
+    main.js                     应用入口：路由表 + 能力门挂载
+    api.js                      唯一的 fetch 封装（CSRF、错误信封、401 降级）
+    stores/                     session（/session 结果）、toast
+    components/                 设计系统的基础组件
+    pages/                      8 个页面
+  dist/                         构建产物 → go:embed（提交进 git）
+internal/web/
+  web.go                        embed 源：assets/* → dist
+  web_test.go                   测试迁移（§8 T27）
+```
+
+`web/` **不放进 `go.mod` 的包树**（它没有 Go 文件，Vite 也不需要）。
+
+### 3.2 构建流水线
+
+```
+make web    → cd web && npm ci && npm run build      （需要 node）
+make build  → make web && go build ...               （保证 embed 目录存在）
+make test   → make web（若 dist 缺失）&& go test ./...
+```
+
+`make build` 依赖 `make web` 是**必须的**（§2.2），不是为了统一入口。
+`node_modules` 进 `.gitignore`；`web/dist/` **进** git。
+
+`install.sh` **不需要改**：dist 已在二进制里（Q1）。
+
+### 3.3 能力声明：一个数据文件，两边读（本次重构的关键设计）
+
+```jsonc
+// web/src/gateway-access.json
+{
+  "tabs": [
+    { "key": "dashboard", "label": "总览",       "cap": "pool:read",   "route": "#/" },
+    { "key": "sources",   "label": "抓取源",     "cap": "sources:read","route": "#/sources" },
+    // ...
+    { "key": "users",     "label": "用户",       "cap": "users:read",  "route": "#/users" }
+  ],
+  "actions": [
+    { "id": "source-form",   "cap": "sources:edit", "kind": "form" },
+    { "id": "model-form",    "cap": "pool:edit",    "kind": "form" },
+    { "id": "policy-form",   "cap": "policy:edit",  "kind": "form" },
+    { "id": "user-form",     "cap": "users:manage", "kind": "form" },
+    { "id": "key-form",      "cap": null,           "kind": "form",
+      "why": "矩阵给两个角色都能建自己的密钥" },
+    { "id": "model-probe-all","cap": "pool:edit",   "kind": "button" }
+  ]
+}
+```
+
+**为什么是数据文件而不是组件里判断**：T14 的不变量是"**每个入口都声明了能力，
+且声明的名字服务端真的存在**"。如果能力名散落在各组件的 `v-if` 里，这条不变量
+**无法被任何低成本测试检查**——只能靠人读代码。做成数据文件后：
+
+- Vue 运行时遍历它渲染导航与控件；
+- Go 测试读它，断言每个 `cap` 值都在 `internal/admin` 的能力词表里、
+  且 admin/user 两个角色**确实有差异**（与现有
+  `TestEveryCapabilityNamedInTheConsoleExists` / `TestEveryNavTabIsReachableAndRolesDiffer` 同构）。
+
+**代价**：这个文件成了必须维护的约定。文档里写死它的地位，并在 AGENTS.md 加一条约定。
+
+### 3.4 设计系统：浅色（Q2）
+
+不做深色主题、不做主题切换。目标是"简洁清新"：**白底、柔和描边、克制的强调色、
+大量留白、清晰的字阶**。
+
+- 间距阶梯：4 / 8 / 12 / 16 / 24 / 32 px（只用这几档）
+- 字阶：12（辅助）/ 13（表格正文）/ 14（正文）/ 16（区块标题）/ 20（页面标题）
+- 颜色：中性灰阶 + **一个**强调色（状态色另取：成功/警告/危险/信息）
+- 圆角与阴影：**一档**，克制
+- 表格：斑马纹去掉，用**更轻的分隔线** + 行悬停
+- 现状的 `✅ / ⛔ / 📌` emoji 图标换成文字徽标（emoji 在浅色下对比度不可控）
+
+**明确不做**：暗色模式、组件库（Element Plus / Naive UI 等）、CSS 框架引入。
+零第三方依赖的视觉部分靠一份手写 `tokens.css` + 少量基础组件。
+
+### 3.5 页面与组件
+
+| 页面 | 能力门 | 备注 |
+|---|---|---|
+| 登录 / 强制改密 | — | 三态互斥（登录中 / 改密中 / 应用中），由 `session.must_change_password` 决定 |
+| 总览 | `pool:read` | 池状态卡片、源健康、今日探测配额 |
+| 抓取源 | `sources:read` / 写 `sources:edit` | 列表 + 新增/编辑表单 + 测试/抓取/启停/删除 |
+| 模型池 | `pool:read` / 写 `pool:edit` | 筛选（状态/源/仅免费）、手工添加、导入、立即探测全池 |
+| API Keys | `keys:own` | admin 额外显归属列；一次性 secret 卡片 |
+| 路由策略 | `pool:read` / 写 `policy:edit` | 表单 + GET→PUT 往返（见 §3.6） |
+| 任务 | `tasks:read` / 触发 `tasks:run` | 作业列表 + 运行历史 |
+| 请求追溯 | `requests:own` | 决策列表 + 按 id 查询 |
+| 用户 | `users:read` / 管 `users:manage` | 列表、建号、升/降级、停用、重置口令、删除 |
+
+### 3.6 已知要小心的一处
+
+策略页是 **GET → PUT 往返**：表单读什么就原样写回什么。这在 `29a1da5` 修过一次
+（`effectiveWeights` 上报失效值而非存储的零）。Vue 表单若用 `v-model` 双向绑定，
+**用户没碰过的字段也会被写回**——所以策略表单的提交必须**只发送用户实际修改过的字段**，
+或者整体沿用"读到什么写回什么"但确保读到的值是生效值（现在 GET 已经保证了）。
+这一点写进 T26 的验收。
+
+---
+
+## 4. 拟新增需求条目（FR-15，草案）
+
+| 编号 | 需求 | 优先级 |
+|---|---|---|
+| **FR-15.1** | **独立 web 项目**：`web/` 独立编译（Vite + Vue 3），产物 `dist/` 通过 `go:embed` 进入二进制；`go.mod` 不引入任何第三方依赖；目标机仍无需 node | P0 |
+| **FR-15.2** | **能力门由数据文件驱动**：`web/src/gateway-access.json` 是 tab / 动作 → 能力的唯一声明处；Vue 运行时与 Go 测试读同一份；**沿用并改造 T14 的 8 条不变量**（1 条随 SPA 消亡，见 §1.2） | P0 |
+| **FR-15.3** | **设计系统**：浅色主题、手写 CSS 变量、无组件库；8 个页面全部重做；**功能不得因重构丢失**（现有 8 个 tab、全部表单、全部动作逐项对应） | P0 |
+| **FR-15.4** | **构建可重复**：`make build` 在 dist 缺失时也能成功（dist 提交进 git）；`make web` 需要 node；`go build`/`go test ./...` 在只装了 Go 的机器上可用 | P0 |
+| **FR-15.5** | **会话三态**：未登录 / 必须改密（只剩改密卡）/ 正常；未登录不得看到任何业务界面；必须改密时只剩改密卡；能力清单来自 `/admin/api/session`，前端**不出现角色分支** | P0 |
+| **FR-15.6** | **错误与一次性凭证**：服务端错误信封统一呈现；生成的密钥 / 初始口令**只显示一次**并可复制，且明确说明"之后无法再看" | P0 |
+| **FR-15.7** | **可访问性与基本质量**：键盘可达、焦点可见、表格可横向滚动、窄屏不塌；控制台**不引入任何运行时性能问题**（100KB 量级，轮询仍 5s） | P1 |
+| **FR-15.8** | **后端不因重构而变**：本次**不新增、不删除、不改语义**任何 `/admin/api/*` 端点；`web.go` 除 embed 源外零改动 | P0（约束，非目标） |
+
+---
+
+## 5. 已确认决策（2026-09-29，运维方确认）
+
+| # | 问题 | 采纳的答案 | 影响 |
+|---|---|---|---|
+| Q1 | Vue 产物怎么进线上 | **`go:embed` 编进二进制** | FR-15.1。保持单二进制、单文件部署、远端零工具链；代价见 §2.2 |
+| Q2 | 视觉基调 | **浅色为主**，不做深色切换 | FR-15.3 |
+| Q3 | 前端路由 | **hash 路由** | 服务端零改动（§2.4） |
+| Q4 | T14 不变量怎么办 | **保留并改造：能力声明抽成 data 文件** | FR-15.2 |
+
+由 Q1 派生的范围决定：**Go 侧仍然零第三方依赖**，但**构建期需要 node**——
+`AGENTS.md` 的"零第三方依赖"条款需要一条例外说明（§6 D18）。
+
+---
+
+## 6. 决策记录（已定）
+
+| 编号 | 议题 | 决策 | 理由 |
+|---|---|---|---|
+| **D14** | 前端框架 | **Vue 3（`<script setup>`）+ Vue Router 4（hash）+ Vite 6**，版本在 `package.json` 锁死 | 需求方指定 Vue。选 Vite 是因为它是 Vue 生态的事实标准且产物最小；`<script setup>` 不需要单独的 SFC 编译插件配置。**不选 Nuxt/其他元框架**：控制台是纯客户端 SPA，元框架的服务端能力用不上 |
+| **D15** | 产物分发 | **`web/dist/` 用 `go:embed` 编进二进制**（Q1） | 保持"单静态二进制 + 目标机零工具链"这两条现有性质，而这两条是这个项目部署形态的基础（远端实测无 node/npm，install.sh 只装预编译产物）。代价是构建期需要 node，与 D18 一并接受 |
+| **D16** | 能力门机制 | **抽成 `web/src/gateway-access.json`，Vue 与 Go 测试读同一份**（Q4） | T14 花了整个任务把权限矩阵接进前端，并配了 8 条不变量。SPA 化会让静态 `data-cap` 消失，但**不变量本身比实现机制重要**：它保证"控制台显示的东西"与"服务端允许的东西"不会分家。散落在组件 `v-if` 里则该不变量无法被低成本检查 |
+| **D17** | `dist/` 是否进 git | **进**（`node_modules` 不进） | §2.2：`go build` 在 embed 目录缺失时**硬失败**。提交 dist 使"只装了 Go 的机器"仍能 `go build ./...` 与 `go test ./...`，这对贡献者和 CI 都重要。代价是仓库多约 100 KB、且每次前端改动会产生一次带 hash 文件名的提交；**换来的是构建不依赖 node 环境**，这个交换划算 |
+| **D18** | `AGENTS.md` 零依赖条款 | **加一条构建期例外**：Go 侧零依赖不变；构建 `web/dist` 需要 Node。**在 `web/` 内可用第三方依赖** | 原条款约束的是 Go 二进制的依赖，这一条没有变。变的是"构建这个项目需要什么"，如实写清楚比假装没有例外要好 |
+| **D19** | 前端测试 | **本次不引入 vitest / 组件测试**（Q4 的推论） | 与 Q4 一致：验收靠能力数据文件的 Go 测试 + 人工浏览器验证。省掉第二套测试运行器（Node 与 Go 两边都要跑）。**代价明说：组件渲染与交互没有自动化回归保护**，所以 §8 把"逐页人工验收"写进每个 UI 任务的验收证据 |
+| **D20** | 视觉实现 | **手写 CSS 变量 + 少量基础组件，不引入组件库** | 组件库（Element Plus 等）会带入几十万字节与一套自己的设计语言，与"简洁清新"的目标相冲突，而且会把 `tokens.css` 的作用稀释掉。8 个页面用不到组件库的九成组件 |
+
+---
+
+## 7. 附：本次调研的证据出处
+
+| 结论 | 证据 |
+|---|---|
+| 控制台 1094 行、无构建步骤 | `wc -l internal/web/assets/*`；`internal/web/web.go:3` 的包注释 |
+| 28 处 `data-cap` | `grep -c 'data-cap' internal/web/assets/index.html` |
+| 8 条前端不变量 | `internal/web/web_test.go`（8 个 `Test*`）+ `internal/admin/session_info_test.go`（2 个读 `../web/assets/index.html`） |
+| 轮询 5s | `internal/web/assets/app.js:145` |
+| embed 目录缺失时构建失败 | 本地实测 `go build`：`pattern assets/*: no matching files found` |
+| embed 支持嵌套目录 | 本地实测 `//go:embed sub` + `fs.WalkDir` |
+| Vite 产物可被现有 handler 服务 | 本地实测 `//go:embed dist` + `StripPrefix` + `http.FileServer`：`/admin/` 200 text/html、`/admin/assets/index-<hash>.js` 200 text/javascript |
+| 未知路径返回 404 而非 index.html | 本地实测 `Handler("/admin")` 命中 `/admin/keys` |
+| npm 可用、Vue 版本 | `npm view vue version` → 3.5.43；registry `registry.npmmirror.com` |
+| install 时长 / node_modules / 产物体积 / 构建时长 | 本地真实 `npm install` + `vite build` 实测（§2.1） |
+| 产物零外部引用 | 实测 `grep -c 'cdn\|unpkg\|jsdelivr\|googleapis' dist/**` → 0 |
+| 远端无 node/npm | `ssh admin@112.126.66.21 'command -v node npm'` → 无 |
+| 当前二进制 12.4 MB | `ls -la bin/gateway` |
+
+---
+
+## 8. 实现任务拆分（M9 控制台重构）
+
+**排序原则**：**先打通构建链路并上线一个"最小但可用"的 Vue 控制台**（T19），
+把 embed / 部署 / 测试三个风险在最早暴露；之后每批做 2~3 个页面并部署验证。
+**任何一批失败都不影响运维方继续使用当前部署**（现有控制台的 API 端点全部不动，
+FR-15.8），且 `web/dist` 可以随时回退到上一版提交。
+
+| 任务 | 内容 | 触及 | 验收证据 | 依赖 | 大小 |
+|---|---|---|---|---|---|
+| **T19** | web 项目骨架 + 构建流水线：`web/` 独立工程、vite/vue/router 打通、`make web`、**`go:embed` 切到 `dist`**、`.gitignore` / `AGENTS.md` 更新（D18） | 新增 `web/`；`internal/web/web.go`；`Makefile` | **最小可用控制台上线**：能登录、能登出、能显示 `/session` 的身份；`make build` 在 dist 已存在时**不碰 node** 也能过；`go build` 目录缺失时的行为按 D17 明确（提交 dist 则不触发）；**二进制含 dist 且 `/admin/assets/*` 200**；旧 `assets/` 删除后**全量测试通过** | — | **L** |
+| **T20** | 设计系统：`tokens.css`（颜色/间距/字阶/圆角）+ 基础组件（Button / Input / Select / Table / Card / Badge / Toast / Dialog） | `web/src/` | 组件在 T19 的壳上可用；**8 个 tab 的容器与表格已用新组件**；键盘可达、焦点可见；窄屏（375px）不塌 | T19 | **M** |
+| **T21** | 会话层与能力门：`api.js` 唯一 fetch 封装（CSRF、错误信封、401 降级）、`stores/session.js`、`gateway-access.json`、三态切换、**`gateway-access.json` 消费者** | `web/src/` | 未登录只见登录卡；**必须改密时只剩改密卡**（与 T14 的服务端闸门一致）；能力清单驱动导航，**`src/` 内无 `session.role` 分支**（`grep` 断言） | T19 | **M** |
+| **T22** | 导航外壳 + 总览页 | `web/src/pages/`、`web/src/components/` | 8 个 tab 按能力渲染；**`user` 登录时看不到"用户"页**（截图证据）；池状态卡片、源健康表、今日探测配额 | T20、T21 | **M** |
+| **T23** | 只读页：抓取源（列表）、模型池（筛选）、任务（作业+历史）、请求追溯（决策+按 id 查） | `web/src/pages/` | 4 页功能与现状**逐项对应**，无功能丢失；轮询仍 5s 且**切页不重建定时器**；筛选条件与后端 query 参数一一对应 | T22 | **L** |
+| **T24** | 密钥页 | `web/src/pages/` | admin 显归属列、`user` 见说明文案；**归属过滤仍由服务端做**（`src/` 内无 `owner_id` 过滤，`grep` 断言）；一次性 secret 卡片可复制并说明"只此一次"；撤销与删除**是两个按钮**（现状已是两个，不合并） | T22 | **M** |
+| **T25** | 用户管理页 | `web/src/pages/` | 列表（角色/状态/最近登录/密钥数/当日用量，**带日期**）；建号（留空则生成口令，只显示一次）；升/降级、停用/启用、重置口令、删除；**最后一个 admin 的三条操作显示服务端给的冲突信息**（409 `last_admin`）；**`user` 角色整页不渲染** | T22 | **M** |
+| **T26** | 写操作页：源管理表单、模型池手工添加/导入、策略表单 | `web/src/pages/` | 三个表单逐字段对应现状；**策略页只提交用户实际改过的字段**（§3.6）；导入 JSON 校验失败给出可读信息；破坏性操作（删源、删模型、导入覆盖）有确认 | T22 | **L** |
+| **T27** | 测试迁移：8 条不变量改读 `web/src/gateway-access.json`；`internal/web/web_test.go` 重写指向 `web/dist`；`AGENTS.md` 加"能力声明只在数据文件里"约定 | `internal/web/web_test.go`、`internal/admin/session_info_test.go`、`AGENTS.md` | §1.2 表中 7 条**逐条**有对应测试且通过；**能力名交叉检查仍然有效**（故意写错一个能力名，测试必须失败）；"消亡"的那条在文档里记明，**不用别的测试假装覆盖** | T21 | **M** |
+| **T28** | 部署与线上验证 | `deploy/`、bundle 流程 | 部署到 `admin@112.126.66.21`；`verify.sh` 全绿（**含新增的控制台可达性与资源 Content-Type 检查**）；**两个角色各自的界面截图**；`/v1/models` 数据面不受影响；回退演练：换回上一版 `web/dist` 提交即可恢复 | T23~T27 | **M** |
+
+### 8.1 明确不在本次范围内
+
+| 项 | 原因 |
+|---|---|
+| 后端任何改动（端点、语义、权限） | FR-15.8：重构的是前端，后端不动 |
+| 暗色主题 / 主题切换 | Q2 |
+| 组件库、CSS 框架 | D20 |
+| vitest / 组件测试 | D19；代价是组件渲染无自动化回归，靠 T28 的人工验收 |
+| 移动端专门布局 | 目标是运维在桌面浏览器上使用；只要求"窄屏不塌"（T20） |
+| i18n / 多语言 | 现状是中文界面，本次不引入 |
+| 图表库（趋势图等） | 总览现状是数字卡片；加图表属于新功能，不是重构 |
+
+### 8.2 建议的执行顺序
+
+```
+T19（构建链路 + 最小控制台上线）        ← 先把 embed / 部署 / 测试三个风险暴露掉
+  T20（设计系统）→ T21（会话与能力门）
+       T22（外壳 + 总览）→ T23（只读页）
+                          ├─ T24（密钥页）
+                          └─ T25（用户页）
+       T26（写操作页）
+  T27（测试迁移）
+  T28（部署与线上验证）
+```
+
+**T19 单独一批上线**是刻意的：它换掉了 embed 源、动了 Makefile、删掉了旧资产，
+这三件事里任何一件出错都会让控制台空白，而此时后端 API 一个字没改，
+运维随时可以把 `web/dist` 换回上一版提交恢复。
+
+### 8.3 风险与缓解
+
+| 风险 | 概率 | 影响 | 缓解 |
+|---|---|---|---|
+| `go build` 因 dist 缺失而失败，CI/新人卡住 | 高（不缓解必然发生） | 阻塞 | D17：`dist/` 提交进 git；`make build` 串上 `make web` |
+| 能力门散落回组件 `v-if`，T14 不变量失效 | **高**（重构时最容易犯） | 权限显示与实际不符 | D16 数据文件 + T27 的交叉检查**故意写错能力名时必须失败** |
+| 功能在搬迁中丢失 | 中 | 回归 | T23/T26 的验收是"逐项对应现状"，不是"看起来差不多" |
+| 策略页 GET→PUT 把用户没碰的字段写回 | 中（现状已有同类问题，`29a1da5`） | 配置被意外改动 | §3.6 + T26 只提交改动字段 |
+| `web_test.go` 依赖构建产物路径导致 CI 莫名失败 | 中 | 阻塞 | T27 独立处理，并改读 `web/src/` 而非 `dist` |
+| 前端无自动化回归保护 | **确定**（D19 的代价） | 回归靠人工发现 | T28 逐页人工验收 + 截图入提交信息 |
+| 894 MB 单机上加载 SPA 更慢 | 低 | 体验 | 实测产物 100 KB / gzip 35 KB，且**同源静态文件由 nginx 直接缓存**；T28 顺带量一次首屏时间 |
+
+---
+
+## 9. 收尾时要一并更新的文档
+
+| 文档 | 改什么 |
+|---|---|
+| `AGENTS.md` | 目录结构加 `web/`；技术栈表加"构建期需要 Node"；开发约定加两条：能力声明只在 `web/src/gateway-access.json`；**前端改动必须过 `make web` 再 `make build`** |
+| `README.md` | "零第三方依赖"改为"Go 侧零第三方依赖；构建控制台需要 Node"；快速开始加 `make web` |
+| `docs/DEPLOY.md` | 加一节：控制台是编译进二进制的产物，升级控制台 = 升级二进制 |
+| `docs/requirements.md` | FR-15 落地后，把 §1.2 表中 7 条保留的不变量与 1 条消亡的，正式写进需求 |
