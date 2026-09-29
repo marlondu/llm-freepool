@@ -123,10 +123,15 @@ make serve      # 起服务
     （fsync 一次就是一次磁盘往返，放在每个请求前会违反 NFR-1）。往 `Decision` 或
     `Event` 加字段前先问"这个值是不是客户端或上游能控制的"——`X-Request-Id` 与
     `Attempt.Error` 正是因此被限长并剥掉控制字符的。
-12. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
-13. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+12. **新增管理路由必须声明能力**：`read(能力, h)` / `write(能力, h)` 的第一个参数是
+    编译期强制的（FR-14.6），且必须同时在 `internal/admin/capability_test.go` 的矩阵表
+    里加一行——`go/parser` 会双向比对源码里的注册与那张表。**并且先问一句"这个能力现在
+    真能执行吗"**：矩阵里"管理**自己的**密钥"依赖 T11 的密钥归属，在归属落地之前
+    **不许**给 `user`，给了但无法执行就是漏洞。
+13. **单文件单职责**，导出符号写 doc comment；错误信息用 `%w` 包装。
+14. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-14. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+15. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

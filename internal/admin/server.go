@@ -146,7 +146,7 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// per-handler call is a per-handler chance to forget one, and the operation
 	// an operator most wants explained is exactly the one nobody remembered to
 	// instrument.
-	guard := func(write bool, h http.HandlerFunc) http.HandlerFunc {
+	guard := func(need Capability, write bool, h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if err := adminAuth.Authorized(r, s.clock(), write); err != nil {
 				writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
@@ -182,6 +182,15 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 					return
 				}
 			}
+			// The capability check comes after authentication and after the account
+			// state check, and before the handler: 403 means "you are who you say you
+			// are, you may not do this", which is a different thing from 401 and the
+			// console has to tell them apart.
+			if !s.hasCapability(p, need) {
+				s.refuseCapability(w, r, p, need)
+				s.audit(r, adminAuth, &auditOutcome{status: http.StatusForbidden})
+				return
+			}
 			if !write {
 				h(w, r)
 				return
@@ -193,50 +202,61 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 		}
 	}
 
-	read := func(h http.HandlerFunc) http.HandlerFunc { return guard(false, h) }
-	write := func(h http.HandlerFunc) http.HandlerFunc { return guard(true, h) }
+	// read and write require a capability (FR-14.6). Making it an argument rather
+	// than an attribute of the handler means a route that forgets to declare one does
+	// not compile — and a route that defaults to "allowed" would be exactly the kind
+	// of omission this matrix exists to prevent.
+	read := func(need Capability, h http.HandlerFunc) http.HandlerFunc {
+		return guard(need, false, h)
+	}
+	write := func(need Capability, h http.HandlerFunc) http.HandlerFunc {
+		return guard(need, true, h)
+	}
 
 	// The one endpoint a forced-change account may reach (FR-14.3). It is a real
 	// route rather than part of the guard, because the guard's job is to decide
 	// whether a given request is allowed through, not to invent endpoints.
-	mux.HandleFunc("POST "+passwordPath, write(s.handlePasswordChange(adminAuth)))
+	mux.HandleFunc("POST "+passwordPath, write(CapSelfService, s.handlePasswordChange(adminAuth)))
 
-	mux.HandleFunc("GET /admin/api/status", read(s.handleStatus))
+	mux.HandleFunc("GET /admin/api/status", read(CapViewPool, s.handleStatus))
 
-	mux.HandleFunc("GET /admin/api/sources", read(s.handleSourcesList))
-	mux.HandleFunc("POST /admin/api/sources", write(s.handleSourceUpsert))
-	mux.HandleFunc("POST /admin/api/sources/delete", write(s.handleSourceDelete))
-	mux.HandleFunc("POST /admin/api/sources/test", write(s.handleSourceTest))
-	mux.HandleFunc("POST /admin/api/sources/discover", write(s.handleSourceDiscover))
-	mux.HandleFunc("GET /admin/api/sources/keys", read(s.handleSourceKeyStates))
+	mux.HandleFunc("GET /admin/api/sources", read(CapViewSources, s.handleSourcesList))
+	mux.HandleFunc("POST /admin/api/sources", write(CapEditSources, s.handleSourceUpsert))
+	mux.HandleFunc("POST /admin/api/sources/delete", write(CapEditSources, s.handleSourceDelete))
+	mux.HandleFunc("POST /admin/api/sources/test", write(CapEditSources, s.handleSourceTest))
+	mux.HandleFunc("POST /admin/api/sources/discover", write(CapEditSources, s.handleSourceDiscover))
+	mux.HandleFunc("GET /admin/api/sources/keys", read(CapViewSources, s.handleSourceKeyStates))
 
-	mux.HandleFunc("GET /admin/api/models", read(s.handleModelsList))
-	mux.HandleFunc("POST /admin/api/models", write(s.handleModelCreate))
-	mux.HandleFunc("POST /admin/api/models/update", write(s.handleModelUpdate))
-	mux.HandleFunc("POST /admin/api/models/delete", write(s.handleModelDelete))
-	mux.HandleFunc("POST /admin/api/models/probe", write(s.handleModelProbe))
-	mux.HandleFunc("GET /admin/api/models/export", read(s.handleModelsExport))
-	mux.HandleFunc("POST /admin/api/models/import", write(s.handleModelsImport))
+	mux.HandleFunc("GET /admin/api/models", read(CapViewPool, s.handleModelsList))
+	mux.HandleFunc("POST /admin/api/models", write(CapEditPool, s.handleModelCreate))
+	mux.HandleFunc("POST /admin/api/models/update", write(CapEditPool, s.handleModelUpdate))
+	mux.HandleFunc("POST /admin/api/models/delete", write(CapEditPool, s.handleModelDelete))
+	mux.HandleFunc("POST /admin/api/models/probe", write(CapEditPool, s.handleModelProbe))
+	mux.HandleFunc("GET /admin/api/models/export", read(CapViewPool, s.handleModelsExport))
+	mux.HandleFunc("POST /admin/api/models/import", write(CapEditPool, s.handleModelsImport))
 
 	// The audit stream is a read: reading it must not itself generate events.
-	mux.HandleFunc("GET /admin/api/events", read(s.handleEvents))
+	mux.HandleFunc("GET /admin/api/events", read(CapViewEvents, s.handleEvents))
 
-	mux.HandleFunc("GET /admin/api/keys", read(s.handleKeysList))
-	mux.HandleFunc("POST /admin/api/keys", write(s.handleKeyCreate))
-	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(s.handleKeyUpdate))
+	mux.HandleFunc("GET /admin/api/keys", read(CapManageKeys, s.handleKeysList))
+	mux.HandleFunc("POST /admin/api/keys", write(CapManageKeys, s.handleKeyCreate))
+	mux.HandleFunc("PATCH /admin/api/keys/{id}", write(CapManageKeys, s.handleKeyUpdate))
 	// DELETE revokes (disables) and keeps the record; POST .../delete removes it.
 	// See handleKeyDelete for why they are not the same endpoint.
-	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(s.handleKeyRevoke))
-	mux.HandleFunc("POST /admin/api/keys/delete", write(s.handleKeyDelete))
+	mux.HandleFunc("DELETE /admin/api/keys/{id}", write(CapManageKeys, s.handleKeyRevoke))
+	mux.HandleFunc("POST /admin/api/keys/delete", write(CapManageKeys, s.handleKeyDelete))
 
-	mux.HandleFunc("GET /admin/api/policy", read(s.handlePolicyGet))
-	mux.HandleFunc("PUT /admin/api/policy", write(s.handlePolicyPut))
+	// Reading the effective policy is a pool read, so `user` may see it: the matrix
+	// gives ordinary accounts the pool, and hiding the weights they are being routed
+	// by would only make support harder. Changing them is a separate capability.
+	mux.HandleFunc("GET /admin/api/policy", read(CapViewPool, s.handlePolicyGet))
+	mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 
-	mux.HandleFunc("GET /admin/api/tasks", read(s.handleTasks))
-	mux.HandleFunc("POST /admin/api/tasks/run", write(s.handleTaskRun))
+	mux.HandleFunc("GET /admin/api/tasks", read(CapViewTasks, s.handleTasks))
+	mux.HandleFunc("POST /admin/api/tasks/run", write(CapRunTasks, s.handleTaskRun))
 
-	mux.HandleFunc("GET /admin/api/requests", read(s.handleRequestsList))
-	mux.HandleFunc("GET /admin/api/requests/{id}", read(s.handleRequestGet))
+	mux.HandleFunc("GET /admin/api/requests", read(CapViewRequests, s.handleRequestsList))
+	mux.HandleFunc("GET /admin/api/requests/{id}", read(CapViewRequests, s.handleRequestGet))
 
 	return mux
 }

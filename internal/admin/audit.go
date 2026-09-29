@@ -69,7 +69,7 @@ func (s *Server) audit(r *http.Request, adminAuth *auth.AdminAuth, out *auditOut
 	}
 
 	e := eventlog.Event{
-		Actor:  adminAuth.Principal(r),
+		Actor:  s.auditActor(r, adminAuth),
 		Method: r.Method,
 		// r.Pattern is the full registered pattern including its method
 		// ("POST /admin/api/keys"). The method is dropped here because it is
@@ -103,6 +103,26 @@ func (s *Server) audit(r *http.Request, adminAuth *auth.AdminAuth, out *auditOut
 		s.logger().Warn("audit append failed",
 			"route", e.Route, "method", e.Method, "err", err)
 	}
+}
+
+// auditActor labels who made a management request, resolving the account name when
+// one is available.
+//
+// The session payload carries an opaque account id and deliberately no username, so
+// without this step every audit line would read "user:usr_0fa76fc07660" — useless to
+// the person reading it six months later. The name is looked up here, where the
+// account store is in reach, and it is never read from the cookie.
+func (s *Server) auditActor(r *http.Request, adminAuth *auth.AdminAuth) string {
+	p, ok := adminAuth.SessionPrincipal(r)
+	if !ok {
+		return auth.Anonymous.String()
+	}
+	if p.UserID != "" && s.Accounts != nil {
+		if user, err := s.Accounts.GetByID(p.UserID); err == nil {
+			return p.Named(user.Username).String()
+		}
+	}
+	return p.String()
 }
 
 // clientIP returns the caller's address as the trusted edge saw it.
