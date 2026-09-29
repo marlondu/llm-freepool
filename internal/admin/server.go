@@ -248,6 +248,12 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// capability is not consulted anywhere else yet — T13's list route is the other
 	// half, and having both declared in one place is what stops the vocabulary from
 	// drifting between them.
+	// Who am I, and what may I do. Declared with CapSelfService, which both roles
+	// hold: every signed-in caller needs to render its own interface, and the console
+	// gets its answers from here rather than from a role table in JavaScript
+	// (FR-14.12). It is a read, so it is not audited — the console polls it.
+	mux.HandleFunc("GET /admin/api/session", read(CapSelfService, s.handleSession))
+
 	// Reading the directory is a separate capability from changing it: a deployment
 	// may well want an operator who can see the accounts and their key counts but
 	// cannot mint, disable or delete one. Today only administrators hold both, and

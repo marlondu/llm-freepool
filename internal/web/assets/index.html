@@ -15,22 +15,51 @@
 
 <section id="login" class="card">
   <h2>登录</h2>
-  <p class="muted">输入 admin token（<code>GW_ADMIN_TOKEN</code>，或 <code>state/admin-token</code> 中生成的值）。</p>
+  <!-- Two channels, because there are two. The account form is the normal way in;
+       the token is the break-glass path for when the account system is what is
+       broken (FR-14.4, FR-14.13). Neither is hidden from the other: an operator
+       holding a token should not have to know which box to press. -->
+  <div class="row" id="login-modes">
+    <button data-mode="password" class="active">账号登录</button>
+    <button data-mode="token" class="ghost">使用 admin token</button>
+  </div>
   <form id="login-form">
-    <input id="login-token" type="password" placeholder="admin token" autocomplete="current-password" required>
+    <div id="login-password-fields">
+      <input id="login-username" type="text" placeholder="用户名" autocomplete="username">
+      <input id="login-password" type="password" placeholder="口令" autocomplete="current-password">
+    </div>
+    <div id="login-token-fields" class="hidden">
+      <input id="login-token" type="password" placeholder="admin token（GW_ADMIN_TOKEN）" autocomplete="off">
+    </div>
     <button type="submit">登录</button>
   </form>
   <p id="login-error" class="error"></p>
 </section>
 
+<!-- The whole console collapses to this one card while the account must set its own
+     password (FR-14.3, FR-14.12). It is a separate section rather than a modal so
+     that nothing else on the page is reachable at all: an operator who has not
+     chosen a password has no business being offered the policy editor. -->
+<section id="must-change" class="card hidden">
+  <h2>请先修改口令</h2>
+  <p class="muted">这个账户的口令是系统生成的，必须换成只有你知道的口令才能继续使用控制台。</p>
+  <form id="must-change-form" class="grid">
+    <label>当前口令 <input name="current_password" type="password" autocomplete="current-password" required></label>
+    <label>新口令 <input name="new_password" type="password" autocomplete="new-password" required></label>
+    <div class="actions"><button type="submit">修改并继续</button></div>
+  </form>
+  <p id="must-change-error" class="error"></p>
+</section>
+
 <nav id="nav" class="hidden">
-  <button data-tab="dashboard" class="active">总览</button>
-  <button data-tab="sources">抓取源</button>
-  <button data-tab="models">模型池</button>
-  <button data-tab="keys">API Keys</button>
-  <button data-tab="policy">路由策略</button>
-  <button data-tab="tasks">任务</button>
-  <button data-tab="requests">请求追溯</button>
+  <button data-tab="dashboard" data-cap="pool:read" class="active">总览</button>
+  <button data-tab="sources" data-cap="sources:read">抓取源</button>
+  <button data-tab="models" data-cap="pool:read">模型池</button>
+  <button data-tab="keys" data-cap="keys:own">API Keys</button>
+  <button data-tab="policy" data-cap="pool:read">路由策略</button>
+  <button data-tab="tasks" data-cap="tasks:read">任务</button>
+  <button data-tab="requests" data-cap="requests:own">请求追溯</button>
+  <button data-tab="users" data-cap="users:read">用户</button>
 </nav>
 
 <main id="main" class="hidden">
@@ -43,11 +72,14 @@
     <div id="dashboard-budget"></div>
   </section>
 
+  <!-- data-cap on an element means "hide it unless the caller holds that
+       capability". The server enforces the same rule; this only stops the console
+       from offering controls that are certain to answer 403 (FR-14.12). -->
   <section id="tab-sources" class="tab hidden">
     <h2>抓取源</h2>
     <div id="sources-table"></div>
-    <h2 id="source-form-title">新增 / 更新源</h2>
-    <form id="source-form" class="grid">
+    <h2 id="source-form-title" data-cap="sources:edit">新增 / 更新源</h2>
+    <form id="source-form" class="grid" data-cap="sources:edit">
       <label>id <input name="id" placeholder="openrouter"></label>
       <label>名称 <input name="name" placeholder="OpenRouter"></label>
       <label>类型
@@ -81,12 +113,12 @@
       <label>源 <input id="model-source" placeholder="source id"></label>
       <label>仅免费 <input id="model-free" type="checkbox"></label>
       <button id="model-refresh">刷新</button>
-      <button id="model-probe-all" class="warn">立即探测全池</button>
+      <button id="model-probe-all" class="warn" data-cap="pool:edit">立即探测全池</button>
       <button id="model-export" class="ghost">导出</button>
     </div>
     <div id="models-table"></div>
-    <h2>手动添加模型</h2>
-    <form id="model-form" class="grid">
+    <h2 data-cap="pool:edit">手动添加模型</h2>
+    <form id="model-form" class="grid" data-cap="pool:edit">
       <label>source_id <input name="source_id" placeholder="openrouter"></label>
       <label>或自定义 base_url <input name="base_url" placeholder="http://127.0.0.1:8000/v1"></label>
       <label>model_id <input name="model_id" placeholder="vendor/model:free" required></label>
@@ -100,13 +132,14 @@
       </label>
       <div class="actions"><button type="submit">添加</button></div>
     </form>
-    <h2>导入</h2>
-    <textarea id="model-import" rows="4" placeholder='{"mode":"merge","entries":[...]}'></textarea>
-    <div class="actions"><button id="model-import-run">导入</button></div>
+    <h2 data-cap="pool:edit">导入</h2>
+    <textarea id="model-import" rows="4" data-cap="pool:edit" placeholder='{"mode":"merge","entries":[...]}'></textarea>
+    <div class="actions" data-cap="pool:edit"><button id="model-import-run">导入</button></div>
   </section>
 
   <section id="tab-keys" class="tab hidden">
     <h2>客户端 API Keys</h2>
+    <p class="muted" id="keys-scope"></p>
     <div id="keys-table"></div>
     <h2>新建 key</h2>
     <form id="key-form" class="grid">
@@ -122,7 +155,8 @@
 
   <section id="tab-policy" class="tab hidden">
     <h2>路由策略</h2>
-    <form id="policy-form" class="grid">
+    <p class="muted" data-cap="policy:edit">保存后会写入配置文件并立即生效（路由权重、熔断阈值、探测预算）。</p>
+    <form id="policy-form" class="grid" data-cap="policy:edit">
       <label>仅免费模型 <input name="only_free" type="checkbox"></label>
       <label>必须探测通过才可路由 <input name="require_probe_pass" type="checkbox"></label>
       <label>单请求最大尝试次数 <input name="max_attempts" type="number" min="1" value="2"></label>
@@ -142,7 +176,6 @@
       <label>探测·信任 L1 <input name="probe_l1" type="checkbox"></label>
       <div class="actions"><button type="submit">保存策略</button></div>
     </form>
-    <p class="muted">保存后会写入配置文件并立即生效（路由权重、熔断阈值、探测预算）。</p>
   </section>
 
   <section id="tab-tasks" class="tab hidden">
@@ -162,6 +195,31 @@
       <button type="submit">查询</button>
     </form>
     <div id="request-detail"></div>
+  </section>
+
+  <!-- The whole tab is behind users:read, so an ordinary account never sees it. The
+       create/edit controls inside carry users:manage separately, so a future role
+       that may look but not change needs no markup change. -->
+  <section id="tab-users" class="tab hidden" data-cap="users:read">
+    <h2>用户</h2>
+    <p class="muted" id="users-summary"></p>
+    <div id="users-table"></div>
+
+    <h2 data-cap="users:manage">新建用户</h2>
+    <form id="user-form" class="grid" data-cap="users:manage">
+      <label>用户名 <input name="username" placeholder="dana" required></label>
+      <!-- Left blank, one is generated and shown once. Leaving a field empty in a
+           form is not obvious enough on its own, so the label says what happens. -->
+      <label>口令（留空则生成，只显示一次） <input name="password" type="password" autocomplete="new-password"></label>
+      <label>角色
+        <select name="role">
+          <option value="user" selected>user（只读池 + 自己的密钥）</option>
+          <option value="admin">admin（全部权限）</option>
+        </select>
+      </label>
+      <div class="actions"><button type="submit">创建</button></div>
+    </form>
+    <div id="user-secret" class="card hidden"></div>
   </section>
 
 </main>

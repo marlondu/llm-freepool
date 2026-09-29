@@ -41,6 +41,7 @@ var matrix = []struct {
 
 	// --- session lifecycle, both roles ---
 	{"POST", "/admin/api/password", true, "改自己的口令，both roles"},
+	{"GET", "/admin/api/session", true, "我是谁+我能做什么：控制台按这份清单渲染，不在 JS 里硬编码角色表"},
 
 	// --- user management, administrators only (T12, T13) ---
 	//
@@ -396,8 +397,14 @@ func TestEveryRouteDeclaresACapabilityAndIsInTheMatrix(t *testing.T) {
 		if unguarded[route] {
 			continue
 		}
-		if !strings.HasPrefix(route, "/admin/api/") {
-			continue // the password route is assembled from a constant
+		// The path is compared on its own, not the "METHOD path" string this loop
+		// carries. Testing the prefix against the whole string would never match —
+		// the string starts with the method — and the check would silently do
+		// nothing, which is the worst possible failure for a test whose whole job is
+		// to catch a route nobody wrote a permission row for.
+		_, path, found := strings.Cut(route, " ")
+		if !found || !strings.HasPrefix(path, "/admin/api/") {
+			continue // a literal that is not an admin API route
 		}
 		if !known[route] {
 			t.Errorf("route %q is registered but has no row in the permission matrix; "+
