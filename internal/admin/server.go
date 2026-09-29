@@ -244,6 +244,15 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	mux.HandleFunc("POST /admin/api/models/import", write(CapEditPool, s.handleModelsImport))
 
 	// The audit stream is a read: reading it must not itself generate events.
+	// User management (FR-14.9). Declared here with CapManageUser even though the
+	// capability is not consulted anywhere else yet — T13's list route is the other
+	// half, and having both declared in one place is what stops the vocabulary from
+	// drifting between them.
+	mux.HandleFunc("POST /admin/api/users", write(CapManageUser, s.handleUserCreate))
+	mux.HandleFunc("PATCH /admin/api/users/{id}", write(CapManageUser, s.handleUserUpdate))
+	mux.HandleFunc("POST /admin/api/users/{id}/password", write(CapManageUser, s.handleUserPassword))
+	mux.HandleFunc("DELETE /admin/api/users/{id}", write(CapManageUser, s.handleUserDelete))
+
 	mux.HandleFunc("GET /admin/api/events", read(CapViewEvents, s.handleEvents))
 
 	mux.HandleFunc("GET /admin/api/keys", read(CapManageOwnKeys, s.handleKeysList))

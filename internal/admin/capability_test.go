@@ -42,6 +42,12 @@ var matrix = []struct {
 	// --- session lifecycle, both roles ---
 	{"POST", "/admin/api/password", true, "改自己的口令，both roles"},
 
+	// --- user management, administrators only (T12) ---
+	{"POST", "/admin/api/users", false, "用户管理（建号）"},
+	{"PATCH", "/admin/api/users/{id}", false, "用户管理（改角色、停用启用）"},
+	{"POST", "/admin/api/users/{id}/password", false, "用户管理（重置口令）：也用来吊销该账户的全部会话"},
+	{"DELETE", "/admin/api/users/{id}", false, "用户管理（删号）：名下还有密钥时拒绝"},
+
 	// --- reads only administrators have ---
 	{"GET", "/admin/api/events", false, "the audit trail names other people's actions"},
 

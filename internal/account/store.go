@@ -418,15 +418,18 @@ func (s *Store) MarkLogin(username string) error {
 	return nil
 }
 
-// SetPassword replaces an account's password.
+// SetPassword replaces an account's password on an administrator's instruction.
 //
-// It does not bump the session epoch: an administrator resetting somebody's
-// password is not the same event as that person changing it, and the
-// administrator may well be doing it precisely because the account's sessions are
-// suspect — silently keeping them alive would defeat the point. Use ChangePassword
-// for the self-service case.
+// It bumps the session epoch, so every session issued under the old password stops
+// working at once (FR-14.10). The reason is the one this function's comment used to
+// argue against itself: an administrator resetting a password is most often doing
+// it *because* the account's sessions are suspect — a lost laptop, a leaver, a
+// credential seen somewhere it should not be. Keeping those sessions alive would
+// defeat the point of the reset, and the reset is the only moment an administrator
+// has to act on it. ChangePassword does the same thing for the self-service case,
+// with the current password required.
 func (s *Store) SetPassword(username, password string) error {
-	return s.setPassword(username, password, false)
+	return s.setPassword(username, password, true)
 }
 
 // ChangePassword is the self-service change: it sets the password, clears

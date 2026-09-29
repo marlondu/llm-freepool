@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -585,6 +586,77 @@ func TestSetPasswordAndRehash(t *testing.T) {
 	// The policy applies to a reset too.
 	if err := s.SetPassword("alice", "short"); err == nil {
 		t.Error("SetPassword accepted a password that fails the policy")
+	}
+}
+
+// TestSetPasswordInvalidatesSessions is FR-14.10 on the administrative path.
+//
+// An administrator resets a password *because* the account's sessions are suspect —
+// a lost laptop, a leaver, a credential seen where it should not be. If the reset
+// left those sessions working it would accomplish nothing, and the reset is the only
+// moment the administrator has to act on it. So SetPassword bumps the session epoch
+// and every cookie issued under the old password stops working at once.
+//
+// This also means "revoke all of this account's sessions" needs no separate
+// endpoint: resetting the password is it.
+func TestSetPasswordInvalidatesSessions(t *testing.T) {
+	s := New("")
+	user, err := s.Create(CreateOptions{Username: "alice", Password: goodPassword})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// A session minted under the current epoch.
+	if err := s.Usable(user.ID, user.SessionEpoch); err != nil {
+		t.Fatalf("a fresh session should be usable: %v", err)
+	}
+	stale := user.SessionEpoch
+
+	if err := s.SetPassword("alice", "a-completely-different-passphrase"); err != nil {
+		t.Fatalf("SetPassword: %v", err)
+	}
+	if err := s.Usable(user.ID, stale); !errors.Is(err, ErrSessionStale) {
+		t.Errorf("the old session survived a password reset: %v", err)
+	}
+	// A session minted after the reset works, so this is a revocation and not a
+	// lockout of the account.
+	current, err := s.Get("alice")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if err := s.Usable(current.ID, current.SessionEpoch); err != nil {
+		t.Errorf("a session under the new epoch was refused: %v", err)
+	}
+}
+
+// TestDisableInvalidatesSessionsWithoutChangingTheEpoch is the other half, and it
+// explains why SetStatus does not need to bump anything: the guard checks the
+// account's status on every request, so a disabled account's sessions stop working
+// on the very next request without the epoch moving at all.
+func TestDisableInvalidatesSessionsWithoutChangingTheEpoch(t *testing.T) {
+	s := New("")
+	user, err := s.Create(CreateOptions{Username: "alice", Password: goodPassword})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := s.SetStatus("alice", StatusDisabled); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if err := s.Usable(user.ID, user.SessionEpoch); !errors.Is(err, ErrNotActive) {
+		t.Errorf("a disabled account's session is still usable: %v", err)
+	}
+	after, err := s.Get("alice")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if after.SessionEpoch != user.SessionEpoch {
+		t.Errorf("the epoch moved (%d → %d); disabling should not need it to",
+			user.SessionEpoch, after.SessionEpoch)
+	}
+	if err := s.SetStatus("alice", StatusActive); err != nil {
+		t.Fatalf("re-enable: %v", err)
+	}
+	if err := s.Usable(after.ID, after.SessionEpoch); err != nil {
+		t.Errorf("re-enabling did not restore the session: %v", err)
 	}
 }
 
