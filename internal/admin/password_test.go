@@ -484,3 +484,72 @@ func TestPasswordChangeReportsAFailedPersist(t *testing.T) {
 		t.Errorf("code = %q, want persist_failed", code)
 	}
 }
+
+// TestForcedChangeAccountCanStillAskWhoItIs covers the dependency that shipped
+// broken once: the console discovers a forced change by reading GET /session, and
+// while that route was not on the allowlist below, a half-configured account was
+// refused at precisely the endpoint that explains why. The console then fell back to
+// its login form and the change-password page could never be reached.
+//
+// The allowlist is deliberately closed (a new admin route must be opened to a
+// half-configured account on purpose), so this test is what stops a route the
+// console depends on from being left out of it.
+func TestForcedChangeAccountCanStillAskWhoItIs(t *testing.T) {
+	s := userAdmin(t)
+	if _, err := s.Accounts.Create(account.CreateOptions{
+		Username: "dana", Password: testPassword, Role: account.RoleUser,
+	}); err != nil {
+		t.Fatalf("create dana: %v", err)
+	}
+	if err := s.Accounts.SetMustChangePassword("dana", true); err != nil {
+		t.Fatalf("set flag: %v", err)
+	}
+	cookie := sessionFor(t, s, "dana", testPassword)
+
+	// The console's two round trips on this screen.
+	for _, path := range []string{"/admin/api/session", "/admin/api/status"} {
+		rec := call(t, s, http.MethodGet, path, cookie, "")
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s = %d (body %s), want 200: the console cannot render the "+
+				"change-password page without it", path, rec.Code, rec.Body.String())
+		}
+	}
+	// And the answer it needs must actually say the password must change, or the
+	// console would show the ordinary interface and every control would 403.
+	rec := call(t, s, http.MethodGet, "/admin/api/session", cookie, "")
+	if !strings.Contains(rec.Body.String(), `"must_change_password":true`) {
+		t.Errorf("session does not report the forced change: %s", rec.Body.String())
+	}
+
+	// Everything else is still refused, which is the point of the allowlist.
+	for _, path := range []string{
+		"/admin/api/keys", "/admin/api/sources", "/admin/api/models",
+		"/admin/api/tasks", "/admin/api/events", "/admin/api/policy",
+		"/admin/api/users",
+	} {
+		rec := call(t, s, http.MethodGet, path, cookie, "")
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("GET %s = %d, want 403 while a password change is required",
+				path, rec.Code)
+		}
+	}
+}
+
+// TestForcedChangeAllowlistIsNotADenylist is the shape of the allowlist itself: a
+// route added later is refused by default, and adding a line to the list is the
+// deliberate act this file documents.
+func TestForcedChangeAllowlistIsNotADenylist(t *testing.T) {
+	if !allowedDuringForcedChange["/admin/api/session"] {
+		t.Error("/admin/api/session must be reachable during a forced change; the " +
+			"console reads it to learn that it must show the password page")
+	}
+	if !allowedDuringForcedChange[passwordPath] {
+		t.Error("the password route itself must be reachable, or the account can never comply")
+	}
+	// Nothing outside the management surface may be in here.
+	for path := range allowedDuringForcedChange {
+		if !strings.HasPrefix(path, "/admin/api/") {
+			t.Errorf("allowlist contains %q, which is not an admin API route", path)
+		}
+	}
+}

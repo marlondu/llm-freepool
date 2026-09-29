@@ -16,14 +16,22 @@ const passwordPath = "/admin/api/password"
 
 // allowedDuringForcedChange lists the paths a forced-change account may reach.
 //
-// It is an allowlist of two, not a denylist of everything else: a new admin route
+// It is an allowlist of five, not a denylist of everything else: a new admin route
 // added later must be *deliberately* opened to a half-configured account, and the
 // default has to be "refused".
+//
+// The two that look redundant are not. /status is what the console polls to stay
+// live, and /session is how it learns that it must show the password page at all —
+// without the second, a forced-change account would be bounced off the very
+// endpoint that explains why, and the console would fall back to its login form with
+// no explanation. Each was added when a caller turned out to need it, which is the
+// only honest reason to add a line here.
 var allowedDuringForcedChange = map[string]bool{
-	passwordPath:        true,
-	"/admin/api/logout": true,
-	"/admin/api/login":  true,
-	"/admin/api/status": true, // the console reads it to know it must change
+	passwordPath:         true,
+	"/admin/api/logout":  true,
+	"/admin/api/login":   true,
+	"/admin/api/status":  true, // the console reads it to know it must change
+	"/admin/api/session": true, // ...and this is how it asks, in one round trip
 }
 
 // forcedChangeRefused explains a 403 without saying which account or why beyond the

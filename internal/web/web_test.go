@@ -211,6 +211,29 @@ func TestKeyFilteringIsNotDoneInTheConsole(t *testing.T) {
 	}
 }
 
+// TestTheConsoleLearnsAboutAForcedChangeFromSession pins the dependency that broke
+// once. While GET /session was not on the server's forced-change allowlist, a
+// half-configured account was refused at exactly the endpoint that explains why, so
+// the console fell back to its login form and the change-password page could never
+// be reached. The server-side half of that check lives in internal/admin, where the
+// allowlist is; this is the console half.
+//
+// The allowlist is closed by default, which is right, and that is exactly why a route
+// the console depends on has to be added to it deliberately and then asserted here.
+func TestTheConsoleLearnsAboutAForcedChangeFromSession(t *testing.T) {
+	js := readAsset(t, "app.js")
+	if !strings.Contains(js, `me = await api("/session")`) {
+		t.Error("app.js no longer reads the session up front; check that whatever " +
+			"replaced it is on the server's forced-change allowlist")
+	}
+	// Both round trips the forced-change view needs: how it learns, and what it does.
+	for _, want := range []string{`api("/session")`, `api("/password"`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js does not call %s, which the forced-change view depends on", want)
+		}
+	}
+}
+
 // TestScriptReferencesOnlyRealElements is the check that catches a blank console.
 //
 // A missing element is a null dereference at runtime: the script throws, nothing
