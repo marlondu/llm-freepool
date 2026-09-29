@@ -84,12 +84,9 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 			"the account was created but could not be persisted; retry or restart")
 		return
 	}
-	view, err := s.userView(user.Username)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "create_failed", err.Error())
-		return
-	}
-	body := map[string]any{"user": view}
+	// The same shape the list and the detail return. A create response that said
+	// less than a list would leave the console showing a row it cannot fill in.
+	body := map[string]any{"user": s.summarise(user.Username)}
 	if generated {
 		// Returned exactly once, like a key secret. It is never persisted in
 		// plaintext, so a lost response means resetting the password, not reading
@@ -156,12 +153,7 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logger().Info("account updated", "username", username)
-	view, err := s.userView(username)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "update_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": view})
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.summarise(username)})
 }
 
 // handleUserPassword resets an account's password on an administrator's
@@ -300,31 +292,4 @@ func (s *Server) writeAccountError(w http.ResponseWriter, action string, err err
 	default:
 		writeError(w, http.StatusBadRequest, "rejected", err.Error())
 	}
-}
-
-// userView renders one account for the admin API.
-//
-// It is the same shape the account list uses (T13), built here so the create and
-// update responses cannot drift from what a list would report about the same
-// account — a create response that says less than the list is how an operator ends
-// up not trusting the list.
-func (s *Server) userView(username string) (map[string]any, error) {
-	user, err := s.Accounts.Get(username)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]any{
-		"id":                   user.ID,
-		"username":             user.Username,
-		"role":                 user.Role,
-		"status":               user.Status,
-		"created_at":           user.CreatedAt,
-		"must_change_password": user.MustChangePassword,
-	}
-	if user.LastLoginAt != nil {
-		out["last_login_at"] = *user.LastLoginAt
-	} else {
-		out["last_login_at"] = nil
-	}
-	return out, nil
 }

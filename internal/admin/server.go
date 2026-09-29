@@ -248,6 +248,14 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// capability is not consulted anywhere else yet — T13's list route is the other
 	// half, and having both declared in one place is what stops the vocabulary from
 	// drifting between them.
+	// Reading the directory is a separate capability from changing it: a deployment
+	// may well want an operator who can see the accounts and their key counts but
+	// cannot mint, disable or delete one. Today only administrators hold both, and
+	// the split is kept so granting the read half later is a one-line change rather
+	// than a new capability invented under pressure (FR-14.8).
+	mux.HandleFunc("GET /admin/api/users", read(CapViewUsers, s.handleUserList))
+	mux.HandleFunc("GET /admin/api/users/{id}", read(CapViewUsers, s.handleUserGet))
+
 	mux.HandleFunc("POST /admin/api/users", write(CapManageUser, s.handleUserCreate))
 	mux.HandleFunc("PATCH /admin/api/users/{id}", write(CapManageUser, s.handleUserUpdate))
 	mux.HandleFunc("POST /admin/api/users/{id}/password", write(CapManageUser, s.handleUserPassword))

@@ -42,7 +42,14 @@ var matrix = []struct {
 	// --- session lifecycle, both roles ---
 	{"POST", "/admin/api/password", true, "改自己的口令，both roles"},
 
-	// --- user management, administrators only (T12) ---
+	// --- user management, administrators only (T12, T13) ---
+	//
+	// Reading the directory and changing it are separate capabilities on purpose:
+	// a deployment may want an operator who can see the accounts and their key
+	// counts but cannot mint, disable or delete one. Today only administrators hold
+	// both.
+	{"GET", "/admin/api/users", false, "查看用户（列表）：花名册本身也是信息，user 角色看不到任何人"},
+	{"GET", "/admin/api/users/{id}", false, "查看用户（详情，含名下密钥）"},
 	{"POST", "/admin/api/users", false, "用户管理（建号）"},
 	{"PATCH", "/admin/api/users/{id}", false, "用户管理（改角色、停用启用）"},
 	{"POST", "/admin/api/users/{id}/password", false, "用户管理（重置口令）：也用来吊销该账户的全部会话"},
