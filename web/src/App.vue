@@ -13,6 +13,7 @@ import {
   startSessionPoll, stopSessionPoll, noteApiError,
 } from './session.js'
 import { setUnauthenticatedHandler } from './api.js'
+import { stop as stopTicker } from './ticker.js'
 import BaseButton from './components/BaseButton.vue'
 import BaseInput from './components/BaseInput.vue'
 import BaseCard from './components/BaseCard.vue'
@@ -32,6 +33,11 @@ const currentPassword = ref('')
 const newPassword = ref('')
 
 const tabs = computed(() => visibleTabs())
+
+// 页面标题由外壳给，不由各页自己写。理由有二：一是八张卡各写一个同名标题，标题与导航
+// 高亮项在视觉上重复了一遍；二是标题文字已经写在 gateway-access.json 里了，再抄一遍
+// 就是第二份，改标签名的人不会记得回来改这里。
+const currentTab = computed(() => tabs.value.find((t) => t.route === route.path) || null)
 
 // 未登录 / 待改密 / 还在查会话：这三种状态下屏幕上只有一张卡（或者一行字），
 // 没有导航也没有内容。它们用居中布局，而不是和应用一样的左对齐顶对齐——
@@ -188,12 +194,13 @@ onMounted(loadSession)
 
     <!-- 正常控制台 -->
     <template v-else-if="session.state === 'ready'">
-      <nav class="nav">
+      <nav class="nav" aria-label="主导航">
         <RouterLink v-for="t in tabs" :key="t.key" :to="t.route" class="nav__item">
           {{ t.label }}
         </RouterLink>
       </nav>
       <main class="main">
+        <h1 v-if="currentTab" class="page-title">{{ currentTab.label }}</h1>
         <RouterView />
       </main>
     </template>
@@ -246,6 +253,11 @@ onMounted(loadSession)
 .narrow { width: 100%; max-width: 420px; }
 .form { display: flex; flex-direction: column; gap: var(--sp-3); align-items: stretch; }
 .form > :last-child { align-self: flex-start; }
+
+/* 页面标题。给路由守卫的落点一个落点：手输一个不存在或无权的地址时，标题为空而内容区
+   也是空的，那与"加载中"和"坏了"三者在视觉上分不开。守卫会把无权路由弹走，所以这里
+   为空只可能是加载中，不需要额外的提示。 */
+.page-title { margin: 0 0 var(--sp-4); font-size: var(--fs-xl); }
 
 .nav { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: var(--sp-4) 0; }
 .nav__item {

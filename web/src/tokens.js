@@ -56,6 +56,9 @@ export const tokens = `
   --fs-base: 14px;  /* 正文 */
   --fs-lg:   16px;  /* 区块标题 */
   --fs-xl:   20px;  /* 页面标题 */
+  /* 只有统计数字用得到：比页面标题还大一档，用来让"20 个可用"在余光里也能读到。
+     它不参与正文层级，所以单独一档而不是继续往上加。 */
+  --fs-2xl:  28px;
   --lh:      1.55;
 }
 
@@ -119,6 +122,24 @@ a { color: var(--accent-text); }
 .badge--warning { background: var(--warning-tint); color: var(--warning); }
 .badge--danger  { background: var(--danger-tint); color: var(--danger); }
 .badge--info    { background: var(--info-tint); color: var(--info); }
+
+/* 配额条。同样因为 v-html 注入而必须是全局的（理由见上面 .badge 那段）。
+   用 inline-block 容器 + 百分比宽度的填充，而不是 <progress>：progress 的样式在
+   各平台上差异大且无法用令牌统一，而这里要的是"跟界面同一套颜色"。 */
+.meter {
+  display: inline-block;
+  width: 90px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-sunk);
+  border: 1px solid var(--border);
+  vertical-align: middle;
+  overflow: hidden;
+}
+.meter__fill { display: block; height: 100%; }
+.meter__fill--accent  { background: var(--accent); }
+.meter__fill--warning { background: var(--warning); }
+.meter__fill--danger  { background: var(--danger); }
 
 /* --- 布局工具 ---
    只有三个，因为布局是"每页都会重写"的那部分。给它们起名并放进全局，比让每个页面
