@@ -128,8 +128,14 @@ onMounted(loadSession)
   <div class="shell" :class="{ 'shell--auth': isAuthView }">
     <header v-if="session.state === 'ready'" class="topbar">
       <strong class="brand">llm-api-gateway</strong>
-      <span class="muted">{{ identity }}</span>
-      <BaseButton variant="ghost" size="sm" @click="onLogout">退出</BaseButton>
+      <!-- 身份与退出归成一组、靠右。分组而不是给身份加 margin-left:auto：
+           前者是"这两件事都属于右上角"这个结构，后者是一个只对当前这三个子元素成立的
+           推挤技巧——加第四个子元素（比如语言切换）时它会落到左边，而没人会想到
+           问题出在那个 margin 上。 -->
+      <div class="topbar__right">
+        <span class="muted">{{ identity }}</span>
+        <BaseButton variant="ghost" size="sm" @click="onLogout">退出</BaseButton>
+      </div>
     </header>
 
     <!-- 未登录：整个界面只有这一张卡 -->
@@ -244,11 +250,23 @@ onMounted(loadSession)
 .topbar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  /* 品牌与右侧那组之间的最小间隔。窄屏时身份那一长串（"以 admin token 登录（无账户身份）"）
+     会换行，这时靠这个 gap 保持呼吸感，而不是让它贴着品牌。 */
   gap: var(--sp-3);
   padding-bottom: var(--sp-3);
   border-bottom: 1px solid var(--border);
 }
-.brand { font-size: var(--fs-lg); }
+/* 窄屏上这一组自己换行，而不是把品牌挤到只剩一个字。 */
+.topbar__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.brand { font-size: var(--fs-lg); flex: none; }
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin-top: var(--sp-3); }
 
