@@ -386,3 +386,106 @@ func TestNoRoleBranching(t *testing.T) {
 		}
 	}
 }
+
+// TestForcedPasswordChangeComesFromSession guards the last of T14's eight
+// invariants, and the only one without a home until now.
+//
+// The rule: the console must learn "this account must change its password" **from
+// GET /session**, and must not derive it from anything else.
+//
+// Why it was worth keeping after the rewrite: /session is on the server's
+// allow-list for a forced change (`allowedDuringForcedChange`) while every other
+// endpoint is not. A console that detected the situation by calling anything else
+// would get a 403 for the very call that was supposed to explain what to do — so the
+// operator would see a refusal where they should see a form.
+//
+// This was previously a grep for `api("/session")` in app.js. It is a grep still,
+// because the thing being asserted is about *which endpoint the state machine reads*,
+// which is a source-level fact. What changed is that it now also requires the
+// response field to be read, since fetching /session without looking at
+// must_change_password satisfies the old check and does nothing.
+func TestForcedPasswordChangeComesFromSession(t *testing.T) {
+	src := readSrc(t, "session.js")
+
+	if !strings.Contains(src, "/session") {
+		t.Errorf("session.js never reads /session; the console cannot learn the caller's\n" +
+			"  identity or capabilities at all. /session is the one endpoint on the\n" +
+			"  forced-change allow-list, so it is also the only valid source for the\n" +
+			"  must-change state (FR-14.3, FR-14.12).")
+	}
+
+	// The field has to be read, and the read has to decide the state. Checking for
+	// the field name alone would pass a console that displays it somewhere harmless.
+	for _, re := range []*regexp.Regexp{
+		regexp.MustCompile(`must_change_password`),
+		regexp.MustCompile(`must-change`),
+	} {
+		if !re.MatchString(src) {
+			t.Errorf("session.js does not mention %s: the must-change view would never be\n"+
+				"  entered, so an account on its issued password would be handed the policy\n"+
+				"  editor instead of a form asking it to choose a password (FR-14.12).",
+				re.String())
+		}
+	}
+
+	// And the state must actually be reached from that field — not merely both
+	// strings present. This is the part the old grep could not express.
+	decides := regexp.MustCompile(`must_change_password\s*\?\s*'must-change'|must_change_password\s*\)\s*\?`)
+	if !decides.MatchString(src) {
+		t.Errorf("session.js mentions must_change_password but does not branch the state on it.\n" +
+			"  Both strings can be present while the account is sent straight to the console.")
+	}
+}
+
+// TestScriptReferencedIDsExist covers what is left of T14's eighth invariant.
+//
+// The original read as: "every id in index.html is referenced by app.js, and every id
+// app.js reaches for exists in index.html". It died with the static markup — a Vue
+// SFC compiles its own template, so there is no index.html to cross-check against and
+// a component's ids live in the same file as the script that uses them.
+//
+// It did not die completely, though. Within one file there is still a way to reference
+// an element that does not exist: `getElementById('x')` in <script setup> resolving
+// against `id="x"` in that file's <template>. Rename the id and the call site returns
+// null — no error, no exception, and in these two cases the fallback is invisible:
+// the one-time secret stops being pre-selected for Ctrl+C, so the operator has to
+// select a long key by hand and hope. So the check survives in a narrower form.
+//
+// This is deliberately **narrower** than the original, and the difference is the
+// point: it does not look for a matching attribute across files, because there is no
+// cross-file contract to check any more. It checks the one direction that still has
+// two ends to it. The original is recorded as lost in §1.2 of the requirements; this
+// is not a substitute for it and does not claim to be.
+func TestScriptReferencedIDsExist(t *testing.T) {
+	getByIDRe := regexp.MustCompile(`getElementById\(\s*['"]([\w-]+)['"]\s*\)`)
+
+	for _, rel := range append(vueFiles(t), "tokens.js", "session.js", "confirm.js") {
+		src := readSrc(t, rel)
+		// Ids this file creates itself (tokens.js injects a <style id=…> and then
+		// looks it up on the next call). A created id is not a missing reference.
+		created := map[string]bool{}
+		assignRe := regexp.MustCompile(`\.id\s*=\s*['"]([\w-]+)['"]`)
+		for _, m := range assignRe.FindAllStringSubmatch(src, -1) {
+			created[m[1]] = true
+		}
+		// Ids the template declares.
+		declared := map[string]bool{}
+		for _, m := range regexp.MustCompile(`\bid="([\w-]+)"`).FindAllStringSubmatch(src, -1) {
+			declared[m[1]] = true
+		}
+
+		for _, cl := range codeLines(src) {
+			for _, m := range getByIDRe.FindAllStringSubmatch(cl.text, -1) {
+				id := m[1]
+				if created[id] || declared[id] {
+					continue
+				}
+				t.Errorf("%s:%d: getElementById(%q) finds nothing.\n"+
+					"  No `id=%q` in this file's template and no `.id = %q` here either.\n"+
+					"  The call returns null, and at these two call sites the failure is\n"+
+					"  silent: the one-time secret simply is not pre-selected for Ctrl+C.",
+					rel, cl.n, id, id, id)
+			}
+		}
+	}
+}

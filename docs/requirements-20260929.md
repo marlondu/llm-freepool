@@ -53,19 +53,28 @@
 M7 的 T14 不是"做了个 UI"，它是**把权限矩阵接到了前端**。7 组 `internal/web` 测试 +
 2 组 `internal/admin` 测试守着其中 8 条不变量。**重构后这些必须继续成立**：
 
-| 不变量 | 现有机制 | SPA 化后 |
-|---|---|---|
-| 每个 tab 声明所需能力 | `index.html` 的 `data-cap` | **改为读数据文件**（§3.3） |
-| 每个表单要么被闸住、要么写明为何不需要 | `index.html` 的 `<form data-cap>` + `gatedForms`/`openForms` 两张表 | 同上 |
-| 标记里的能力名**服务端真的存在** | `admin` 侧交叉检查 grep `index.html` | 同上 |
-| 至少一个 tab 对 `user` 隐藏 | 同上 | 同上 |
-| 禁止在调用者角色上分支 | grep `app.js` 里的 `me.role ==` | **改为 grep `web/src/`** |
-| 密钥归属过滤不在前端做 | grep `app.js` 里的 `.filter((k) =>` | 改为 grep `web/src/` |
-| 控制台靠 `/session` 学习"必须改密" | grep `app.js` 里的 `api("/session")` | 改为 grep `web/src/` |
-| 脚本引用的每个 id 真实存在 | 交叉比对 `app.js` 与 `index.html` | **消亡**（SPA 无静态 id），无对应物 |
-| 资产能从 `/admin/` 取到且不被缓存 | HTTP 冒烟 | 保留（改指 `dist`） |
+| 不变量 | 现有机制 | SPA 化后 | T27 落点 |
+|---|---|---|---|
+| 每个 tab 声明所需能力 | `index.html` 的 `data-cap` | 读数据文件（§3.3） | `admin: TestConsoleTabsAreReachableAndRolesDiffer` |
+| 每个表单要么被闸住、要么写明为何不需要 | `<form data-cap>` + `gatedForms`/`openForms` | 同上 | `admin: TestUngatedActionsAreJustified` |
+| 标记里的能力名**服务端真的存在** | `admin` 侧交叉检查 grep `index.html` | 同上 | `admin: TestEveryCapabilityNamedInTheConsoleExists` |
+| 至少一个 tab 对 `user` 隐藏 | 同上 | 同上 | `admin: TestConsoleTabsAreReachableAndRolesDiffer` |
+| 禁止在调用者角色上分支 | grep `app.js` 里的 `me.role ==` | grep `web/src/` | `web: TestNoRoleBranching` |
+| 密钥归属过滤不在前端做 | grep `app.js` 里的 `.filter((k) =>` | grep `web/src/` | `web: TestOwnerIDIsNotAFilter` |
+| 控制台靠 `/session` 学习"必须改密" | grep `app.js` 里的 `api("/session")` | grep `web/src/` | `web: TestForcedPasswordChangeComesFromSession` |
+| 脚本引用的每个 id 真实存在 | 交叉比对 `app.js` 与 `index.html` | **主体消亡**，但**缩小后存活**（见下） | `web: TestScriptReferencedIDsExist` |
+| 资产能从 `/admin/` 取到且不被缓存 | HTTP 冒烟 | 保留（改指 `dist`） | `web_test.go: TestHandlerServesTheConsole` |
 
-**最后一条是唯一的净损失**，本文档明说，不用别的测试假装覆盖。
+**关于"消亡"那条的修正**：T19 判定它随静态标记一起消亡，这个判断在**跨文件比对**的意义上
+是对的——Vue SFC 自己编译模板，`index.html` 里没有可对照的 id，契约的两端少了一端。
+
+但它并没有完全死。**同一个文件内**仍有两端：`<script setup>` 里的
+`getElementById('x')` 对上本文件模板里的 `id="x"`。把 id 改名，调用返回 null、不报错，
+而在 T24/T25 那两个调用点上失败是**不可见**的——一次性密钥不再被预选中，运维得手动框选
+一长串 key 并祈祷 Ctrl+C 恰好落在对的地方。所以 `TestScriptReferencedIDsExist` 以缩小的
+形式接住了它，并只检查**仍有两端的那个方向**。
+
+这**不是**替代品，也不声称覆盖了原不变量：它不做跨文件比对，因为那个契约已经不存在了。
 
 ### 1.3 硬约束
 
@@ -355,7 +364,7 @@ FR-15.8），且 `web/dist` 可以随时回退到上一版提交。
 | **T24** | 密钥页（列表 + **新建表单** + 一次性 secret 卡片） | `web/src/pages/Keys.vue`、`confirm.js`、`ConfirmHost.vue` | **已达成**：admin 显归属列 + 「显示全部密钥，包括系统级」、`fay(user)` 见「只显示你这个账户名下的密钥」且**整列不渲染**（实测服务端返回 3 把 vs 1 把）；**归属过滤全在服务端**，前端只读 `owner_id` 用于展示；一次性 secret 卡片可复制（**明文 HTTP 下三段降级**）；撤销与删除**仍是两个按钮**，且删除提示里指向撤销作为可逆替代 | T23 | **M** |
 | **T25** | 用户管理页（列表 + 建号表单 + 一次性口令对话框） | `web/src/pages/Users.vue` | **已达成**：列表八列（角色/状态/最近登录/密钥 `启用中/总数`/当日用量**带日期**）；建号留空口令由服务端生成、**只显示一次**且关掉即消失；升/降级、停用/启用、重置口令、删除；**最后一个 admin 的三条操作按钮一律可点，服务端的 409 消息原样显示**（实测 `change role` / `change status` / `delete` 三条各不相同）；**`user` 角色整页不渲染**（手输 `#/users` 被守卫弹回 `#/`，导航 7 项无「用户」） | T24 | **M** |
 | **T26** | 写操作页：源管理表单与行内操作、模型池添加/导入/导出/行内操作、策略表单 | `web/src/pages/{Policy,Sources,Models}.vue`、`import-check.js`、`internal/web/frontend_invariants_test.go` | **已达成**：三个表单逐字段对应旧控制台（对照表见 T23 §表格的 T26 行）；**策略页只提交改过的组**且组内全发（实测：改一个权重 → PUT 只含 `weights`，`success` 生效、兄弟权重与两个表单上没有的隐藏字段全部保住）；导入 JSON 的形状错误**在本地**给出「第 N 条缺少什么」而不用 Go 的 terse 消息；**删源 / 覆盖导入**有确认且覆盖导入的正文建议先导出；行内操作的门开在**按钮**上；**新增 6 条静态断言**（见 §2.6，其中 1 条写完发现不可靠而**删掉并说明原因**） | T24、T25 | **L** |
-| **T27** | 测试迁移：8 条不变量改读 `web/src/gateway-access.json`；`internal/web/web_test.go` 重写指向 `web/dist`；`AGENTS.md` 加"能力声明只在数据文件里"约定 | `internal/web/web_test.go`、`internal/admin/session_info_test.go`、`AGENTS.md` | §1.2 表中 7 条**逐条**有对应测试且通过；**能力名交叉检查仍然有效**（故意写错一个能力名，测试必须失败）；"消亡"的那条在文档里记明，**不用别的测试假装覆盖** | T21 | **M** |
+| **T27** | 测试迁移：8 条不变量改读 `web/src/gateway-access.json`；`internal/web/web_test.go` 重写指向 `web/dist`；`AGENTS.md` 加"能力声明只在数据文件里"约定 | `internal/web/frontend_invariants_test.go`、`web_test.go` 文件头、`§1.2` 表 | **已达成**：§1.2 表 9 行**逐行**填上落点；补上此前 6 个任务里唯一没有测试的那条（`TestForcedPasswordChangeComesFromSession`）；**能力名交叉检查经注入验证确实能失败**（把 `pool:read` 改成 `pool:reed` → 红；`why` 清空 → 红）；"消亡"那条按 §1.2 记明，并说明它**缩小后存活**的部分（`TestScriptReferencedIDsExist`，同样经注入验证）；另含 T20~T26 期间新增的 4 条 | T26 | **M** |
 | **T28** | 部署与线上验证 | `deploy/`、bundle 流程 | 部署到 `admin@112.126.66.21`；`verify.sh` 全绿（**含新增的控制台可达性与资源 Content-Type 检查**）；**两个角色各自的界面截图**（`chrome-devtools` MCP 落盘，不进上下文）；**每个页面一条"控制台无报错 + 网络请求无失败"**的检查记录；`/v1/models` 数据面不受影响；回退演练：换回上一版 `web/dist` 提交即可恢复 | T23~T27 | **M** |
 
 #### T19 实现说明：三个"静默失败"是这一批真正的主题

@@ -148,10 +148,17 @@ make serve      # 起服务
     Vite 的代价。要强制重建用 `make force-web`。
 18. **能力声明只写在 `web/src/gateway-access.json`**：Vue 运行时与
     `internal/admin` 的测试读同一份。把能力名写进组件的 `v-if` 就等于把 §3.2 的权限
-    矩阵抄一份到前端，而没人会在矩阵变化时去改它。
-19. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
+    矩阵抄一份到前端，而没人会在矩阵变化时去改它。注意区分两个函数：**能力**判断用
+    `can('pool:read')`，**动作声明**判断用 `allows('model-actions')`。传错一个是静默的
+    ——`allows()` 收到能力名会走"找不到这个动作"的分支返回 `false`，于是控件对所有人消失。
+19. **`internal/web/frontend_invariants_test.go` 守四条会静默坏掉的前端结构**：组件用了没
+    import（渲染成未知标签，控件点不到）、`v-html` 里的 class 不在 `tokens.js` 的全局
+    样式里（scoped 到不了，样式静默失效）、`toast(msg, true)` 旧签名（错误提示显示成普通
+    提示且 4 秒消失）、`getElementById` 指向的 id 不存在。**加组件或改模板前先看这个文件**
+    ——这四条每一条都真的发生过，症状都是"页面看起来正常"。
+20. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
     改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
-20. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
+21. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
 
 ## 上游事实（写代码时的前提）

@@ -18,14 +18,33 @@ import (
 // file, a dist that was never rebuilt, a base path that makes the bundle unloadable.
 // Each of those leaves `go build` green and the console blank.
 //
-// The permissions invariants that used to be tested here — every tab declares a
-// capability, every form is gated or justified, no branching on the caller's role,
-// ownership filtering is not done in the browser, the console learns a forced
-// password change from /session — were dropped in T19 together with the static
-// markup they read (index.html no longer contains data-cap attributes). They are
-// reinstated in T27 against web/src/gateway-access.json and web/src/**, which is
-// where those declarations now live. Until then they are unasserted, which is why
-// T27 is a separate task rather than a footnote.
+// The permission invariants that used to live here were dropped in T19 together with
+// the static markup they read (index.html no longer contains data-cap attributes),
+// which left them unasserted for six tasks. They are back in T27, split across two
+// files because the declarations moved to two places:
+//
+//	internal/admin/session_info_test.go  — the cross-checks against the server's own
+//	                                      capability vocabulary, reading web/src/gateway-access.json
+//	internal/web/frontend_invariants_test.go — what the Vue source does with those
+//	                                      declarations
+//
+// The eight invariants from §1.2 of docs/requirements-20260929.md map like this:
+//
+//	tab declares a capability           admin: TestConsoleTabsAreReachableAndRolesDiffer
+//	form gated or justified            admin: TestUngatedActionsAreJustified
+//	capability names exist server-side  admin: TestEveryCapabilityNamedInTheConsoleExists
+//	some tab hidden from user           admin: TestConsoleTabsAreReachableAndRolesDiffer
+//	no branching on the caller's role   web:   TestNoRoleBranching
+//	ownership not filtered in browser   web:   TestOwnerIDIsNotAFilter
+//	forced change learned from /session web:   TestForcedPasswordChangeComesFromSession
+//	every scripted id exists           —     GONE with the static markup (SPA has none);
+//	                                             recorded in §1.2, not faked
+//	assets served and not cached       this file: TestHandlerServesTheConsole
+//
+// One invariant that was added while restoring them is not in §1.2: the T19 through
+// T26 tasks each shipped one silently-broken frontend construct (a component used
+// without an import, a column built as HTML without html: true, a toast called with
+// the pre-Vue signature). Those four checks live in frontend_invariants_test.go too.
 
 func distPath(parts ...string) string {
 	return filepath.Join(append([]string{distDir}, parts...)...)
