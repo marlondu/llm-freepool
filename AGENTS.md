@@ -12,7 +12,7 @@
 | 依赖 | **Go 侧零第三方依赖**（仅标准库）——引入依赖需有明确理由。**例外（D18）**：管理控制台是独立的 `web/` 工程，**构建它需要 Node**；`go.mod` 仍然一行不加 |
 | 部署形态 | 单进程、单二进制（`bin/gateway`），控制台经 `go:embed` 编入其中，目标机无需 Go 也无需 Node |
 | 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
-| 状态 | **M0–M5 全部完成**（见 `docs/M5.md`）；剩余为可选增强：控制台细节、P2 协议特性 |
+| 状态 | **M0–M9 全部完成**（M5 见 `docs/M5.md`、M9 见 `docs/M9.md`）；剩余为可选增强：P2 协议特性，以及 `docs/M9.md` §5 列出的控制台侧建议 |
 
 ## 环境
 
@@ -51,10 +51,13 @@ internal/sse/         SSE 编解码（为 Anthropic 协议翻译预留）
 docs/requirements.md  需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录）
 docs/requirements-20260928.md
                        存储后端选型与账户模块调研（FR-13/FR-14 草案，待确认）
+docs/requirements-20260929.md
+                       M9 需求与决策记录：FR-15 全部条目、D14~D20、T19~T28 逐条实现说明
 docs/tech-spike.md    M0 技术验证报告与关键发现
 docs/SOURCES.md       接入新中转站指南（含 ModelScope 实测记录与适配器改动清单）
 docs/DEPLOY.md        远程部署方案（交叉编译 + systemd、验证、运维、故障排查、加固）
 docs/M5.md            打包、预检、压测与验收报告
+docs/M9.md            M9 收尾报告：控制台重构（FR-15）
 docs/REAL_ENV.md      接入真实客户端（Claude Code / Cline / SDK）指南
 deploy/               systemd 单元、install.sh / verify.sh / setkey.sh
 config.example.json   参考配置（`gateway init` 会生成同样内容）
