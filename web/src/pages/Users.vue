@@ -97,7 +97,7 @@ const columns = [
   { key: 'lastLogin', label: '最近登录' },
   { key: 'created',  label: '创建时间' },
   { key: 'keys',     label: '密钥',     align: 'right' },
-  { key: 'usage',    label: '今日用量' },
+  { key: 'usage',    label: '今日用量', html: true },
   { key: 'ops',      label: '操作',     html: true },
 ]
 

@@ -9,35 +9,148 @@
     "返回裸 404，history 模式要改服务端，而 hash 模式服务端零改动。"
   ],
   "pages": [
-    { "key": "gallery", "label": "组件总览", "cap": null, "route": "/gallery",
-      "why": "静态样式参考页，不出现在导航里，不调任何 API、不读任何状态。仍然在这里声明，\n      是因为「它不碰数据所以不用管」正是那种一开始说得通、后来被人照抄的例外" }
+    {
+      "key": "gallery",
+      "label": "组件总览",
+      "cap": null,
+      "route": "/gallery",
+      "why": "静态样式参考页，不出现在导航里，不调任何 API、不读任何状态。仍然在这里声明，\n      是因为「它不碰数据所以不用管」正是那种一开始说得通、后来被人照抄的例外"
+    }
   ],
   "tabs": [
-    { "key": "dashboard", "label": "总览",     "cap": "pool:read",    "route": "/" },
-    { "key": "sources",   "label": "抓取源",   "cap": "sources:read", "route": "/sources" },
-    { "key": "models",    "label": "模型池",   "cap": "pool:read",    "route": "/models" },
-    { "key": "keys",      "label": "API Keys", "cap": "keys:own",     "route": "/keys" },
-    { "key": "policy",    "label": "路由策略", "cap": "pool:read",    "route": "/policy" },
-    { "key": "tasks",     "label": "任务",     "cap": "tasks:read",   "route": "/tasks" },
-    { "key": "requests",  "label": "请求追溯", "cap": "requests:own", "route": "/requests" },
-    { "key": "users",     "label": "用户",     "cap": "users:read",   "route": "/users" }
+    {
+      "key": "dashboard",
+      "label": "总览",
+      "cap": "pool:read",
+      "route": "/"
+    },
+    {
+      "key": "sources",
+      "label": "抓取源",
+      "cap": "sources:read",
+      "route": "/sources"
+    },
+    {
+      "key": "models",
+      "label": "模型池",
+      "cap": "pool:read",
+      "route": "/models"
+    },
+    {
+      "key": "keys",
+      "label": "API Keys",
+      "cap": "keys:own",
+      "route": "/keys"
+    },
+    {
+      "key": "policy",
+      "label": "路由策略",
+      "cap": "pool:read",
+      "route": "/policy"
+    },
+    {
+      "key": "tasks",
+      "label": "任务",
+      "cap": "tasks:read",
+      "route": "/tasks"
+    },
+    {
+      "key": "requests",
+      "label": "请求追溯",
+      "cap": "requests:own",
+      "route": "/requests"
+    },
+    {
+      "key": "users",
+      "label": "用户",
+      "cap": "users:read",
+      "route": "/users"
+    }
   ],
   "actions": [
-    { "id": "source-form",     "cap": "sources:edit",  "kind": "form",   "label": "新增 / 更新源" },
-    { "id": "model-form",      "cap": "pool:edit",     "kind": "form",   "label": "手动添加模型" },
-    { "id": "model-import",    "cap": "pool:edit",     "kind": "form",   "label": "批量导入模型" },
-    { "id": "model-probe-all", "cap": "pool:edit",     "kind": "button", "label": "立即探测全池" },
-    { "id": "task-run",        "cap": "tasks:run",     "kind": "button", "label": "立即运行周期任务",
-      "why": "读作业表只要 tasks:read，触发运行另外要 tasks:run。所以门开在按钮上而不是整页上——\n      没有它的人仍然看得见这些作业是什么，只是不能点" },
-    { "id": "policy-form",     "cap": "policy:edit",   "kind": "form",   "label": "路由策略编辑" },
-    { "id": "user-form",       "cap": "users:manage",  "kind": "form",   "label": "新建用户" },
-    { "id": "key-form",        "cap": null,            "kind": "form",   "label": "新建密钥",
-      "why": "矩阵给两个角色都能创建并管理自己的密钥；归属由服务端记为创建者自己" },
-    { "id": "request-form",    "cap": null,            "kind": "form",   "label": "按请求 id 查询",
-      "why": "只读调用，且服务端只返回该调用者自己密钥的记录" },
-    { "id": "login-form",      "cap": null,            "kind": "form",   "label": "登录",
-      "why": "它是会话产生的方式，那时还没有 principal 可供判定" },
-    { "id": "must-change-form","cap": null,            "kind": "form",   "label": "修改口令",
-      "why": "待改密账户唯一被允许做的事，服务端 allowedDuringForcedChange 里只有四条路径" }
+    {
+      "id": "source-form",
+      "cap": "sources:edit",
+      "kind": "form",
+      "label": "新增 / 更新源"
+    },
+    {
+      "id": "source-actions",
+      "cap": "sources:edit",
+      "kind": "button",
+      "label": "源的测试 / 抓取 / 启停 / 删除",
+      "why": "与 source-form 同一个能力，但要独立声明：它们是可点的按钮而不是表单，"
+    },
+    {
+      "id": "model-form",
+      "cap": "pool:edit",
+      "kind": "form",
+      "label": "手动添加模型"
+    },
+    {
+      "id": "model-import",
+      "cap": "pool:edit",
+      "kind": "form",
+      "label": "批量导入模型"
+    },
+    {
+      "id": "model-probe-all",
+      "cap": "pool:edit",
+      "kind": "button",
+      "label": "立即探测全池"
+    },
+    {
+      "id": "model-actions",
+      "cap": "pool:edit",
+      "kind": "button",
+      "label": "模型行的探测 / 置顶 / 停用 / 重置熔断"
+    },
+    {
+      "id": "task-run",
+      "cap": "tasks:run",
+      "kind": "button",
+      "label": "立即运行周期任务",
+      "why": "读作业表只要 tasks:read，触发运行另外要 tasks:run。所以门开在按钮上而不是整页上——\n      没有它的人仍然看得见这些作业是什么，只是不能点"
+    },
+    {
+      "id": "policy-form",
+      "cap": "policy:edit",
+      "kind": "form",
+      "label": "路由策略编辑"
+    },
+    {
+      "id": "user-form",
+      "cap": "users:manage",
+      "kind": "form",
+      "label": "新建用户"
+    },
+    {
+      "id": "key-form",
+      "cap": null,
+      "kind": "form",
+      "label": "新建密钥",
+      "why": "矩阵给两个角色都能创建并管理自己的密钥；归属由服务端记为创建者自己"
+    },
+    {
+      "id": "request-form",
+      "cap": null,
+      "kind": "form",
+      "label": "按请求 id 查询",
+      "why": "只读调用，且服务端只返回该调用者自己密钥的记录"
+    },
+    {
+      "id": "login-form",
+      "cap": null,
+      "kind": "form",
+      "label": "登录",
+      "why": "它是会话产生的方式，那时还没有 principal 可供判定"
+    },
+    {
+      "id": "must-change-form",
+      "cap": null,
+      "kind": "form",
+      "label": "修改口令",
+      "why": "待改密账户唯一被允许做的事，服务端 allowedDuringForcedChange 里只有四条路径"
+    }
   ]
 }

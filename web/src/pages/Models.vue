@@ -20,18 +20,34 @@
 // 一次拉全池；而 handler 里特意写了注释说控制台需要 total 才能区分"显示 50 条共 2000 条"
 // 和"已经到底了"。现在照做。
 //
-// 行内的探测 / 置顶 / 禁用 / 重置熔断，以及手工添加、导入、导出、探测全池，都是写操作，
-// 归 T26。
+// 行内的探测 / 置顶 / 禁用 / 重置熔断，以及手工添加、导入、导出、探测全池，需要
+// pool:edit（声明见 gateway-access.json 的 model-actions / model-form / model-import /
+// model-probe-all）。**门开在按钮上**：读这一页只需要 pool:read，所以没有写权限的人看到
+// 的是一张没有「操作」列的表、也看不到下面三个卡片——而不是一页"你不能操作"。
+//
+// 导出用 blob + <a download>，不经过服务端，所以它只需要 pool:read 就合理；但它导出的是
+// **整个池**，而普通账户只应看到自己的密钥所触发的那些——池是部署级的公开信息，所以给它
+// pool:read 就够。
 
 import { ref, computed, watch } from 'vue'
 import { api } from '../api.js'
 import { useResource, query } from '../useResource.js'
+import { allows } from '../session.js'
+import { toast, toastError } from '../toast.js'
+import { confirmDialog } from '../confirm.js'
+import { validateImport } from '../import-check.js'
 import BaseCard from '../components/BaseCard.vue'
 import BaseTable from '../components/BaseTable.vue'
 import BaseSelect from '../components/BaseSelect.vue'
 import BaseInput from '../components/BaseInput.vue'
 import BaseButton from '../components/BaseButton.vue'
+import BaseCheck from '../components/BaseCheck.vue'
 import { POOL_FILTER_OPTIONS, poolBadgeHTML } from '../pool-states.js'
+
+const canEditActions = allows('model-actions')
+const canEditForm = allows('model-form')
+const canImport = allows('model-import')
+const canProbeAll = allows('model-probe-all')
 
 // 最小一档是 10：池通常有几百条，运维"扫一眼有哪些模型"时不想等一次 200 行的表格。
 // 少了这一档，唯一能快速看到的就是"全部"，而池大时那是一次全量搬运。
@@ -51,7 +67,7 @@ const filters = ref({
 })
 const offset = ref(0)
 
-const { data, error, loadedAt } = useResource(() =>
+const { data, error, loadedAt, load } = useResource(() =>
   api(`/models${query({
     state: filters.value.state,
     source: filters.value.source,
@@ -86,7 +102,8 @@ const rangeText = computed(() => {
 function prev() { offset.value = Math.max(0, offset.value - PAGE_SIZES_N.value) }
 function next() { offset.value = offset.value + PAGE_SIZES_N.value }
 
-const columns = [
+const columns = computed(() => {
+  const cols = [
   { key: 'model',     label: '模型', html: true },
   { key: 'source',    label: '源' },
   { key: 'state',     label: '状态', html: true },
@@ -96,7 +113,10 @@ const columns = [
   { key: 'okRate',    label: '成功率', align: 'right' },
   { key: 'p50',       label: 'p50',    align: 'right' },
   { key: 'breaker',   label: '熔断' },
-]
+  ]
+  if (canEditActions) cols.push({ key: 'ops', label: '操作', html: true })
+  return cols
+})
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => (
@@ -129,8 +149,222 @@ const rows = computed(() => {
     okRate: m.calls ? `${Math.round((100 * m.success) / m.calls)}%` : '—',
     p50: m.p50_ms ? `${m.p50_ms}ms` : '—',
     breaker: m.breaker && m.breaker.state ? esc(m.breaker.state) : '—',
+    ops: canEditActions ? opsHTML(m) : '',
   }))
 })
+
+/**
+ * 行内按钮。**按钮的含义随状态改变，而标签始终说清楚现在点下去会发生什么**：
+ * 已熔断才出现「重置熔断」，已置顶的按钮写「取消置顶」。让同一个按钮在不同状态下
+ * 换标签，运维必须先推断当前状态才知道点了会发生什么。
+ */
+function opsHTML(m) {
+  const manual = m.manual || {}
+  const breakerOpen = !!(m.breaker && m.breaker.state)
+  return (
+    `<button class="row-btn" data-act="probe" data-id="${esc(m.id)}">探测</button> ` +
+    `<button class="row-btn" data-act="pin" data-id="${esc(m.id)}" data-on="${!manual.pinned}">` +
+      `${manual.pinned ? '取消置顶' : '置顶'}</button> ` +
+    `<button class="row-btn" data-act="disable" data-id="${esc(m.id)}" data-on="${!manual.disabled}">` +
+      `${manual.disabled ? '重新启用' : '停用'}</button>` +
+    (breakerOpen
+      ? ` <button class="row-btn" data-act="reset" data-id="${esc(m.id)}">重置熔断</button>`
+      : '')
+  )
+}
+
+// --- 行内操作 -------------------------------------------------------------
+//
+// 委托而不是逐行绑定：行是数据，每 5s 换一批。
+async function onOps(e) {
+  const btn = e.target.closest('button[data-act]')
+  if (!btn || btn.disabled) return
+  const id = btn.dataset.id
+  const act = btn.dataset.act
+  const model = ((data.value && data.value.models) || []).find((m) => m.id === id)
+  const label = (model && model.model_id) || id
+
+  if (act === 'probe') {
+    btn.disabled = true
+    try {
+      // force: true —— 手动点的一定是想"现在就探"，而探测队列的排序是为了摊平预算，
+      // 不 force 的话它会被排到队尾，看起来就是"点了没反应"。
+      const report = await api('/models/probe', { method: 'POST', body: { id, force: true } })
+      const r = (report.results || [])[0]
+      if (!r) toast(`${label}：没有可探测的条目`)
+      else if (r.verdict !== 'pass') toastError(`${label}：${r.verdict}（${r.level}）`)
+      else toast(`${label}：${r.verdict}（${r.level}）`)
+    } catch (err) {
+      toastError(err.message)
+    } finally {
+      btn.disabled = false
+      load()
+    }
+    return
+  }
+
+  if (act === 'pin' || act === 'disable') {
+    const on = btn.dataset.on === 'true'
+    const body = act === 'pin' ? { pinned: on } : { disabled: on }
+    try {
+      await api('/models/update', { method: 'POST', body: { id, ...body } })
+      toast(act === 'pin'
+        ? `${label} 已${on ? '置顶' : '取消置顶'}`
+        : `${label} 已${on ? '停用' : '重新启用'}`)
+    } catch (err) {
+      toastError(err.message)
+    }
+    load()
+    return
+  }
+
+  // 重置熔断：把熔断器清回闭合。**可恢复**（它会按真实失败率再打开），所以只问一句。
+  const ok = await confirmDialog({
+    title: '重置熔断器？',
+    body: `「${label}」会立刻恢复参与路由。如果故障还在，它会按新的失败率再打开。`,
+    confirmText: '重置',
+  })
+  if (!ok) return
+  try {
+    await api('/models/update', { method: 'POST', body: { id, reset_breaker: true } })
+    toast(`${label} 的熔断器已重置`)
+  } catch (err) {
+    toastError(err.message)
+  }
+  load()
+}
+
+// --- 探测全池 -------------------------------------------------------------
+async function onProbeAll() {
+  const ok = await confirmDialog({
+    title: '立即探测全池？',
+    body: '会消耗 L2 探测额度，而额度按源计且很小。被每日预算挡下的部分会被跳过（结果里会说跳过几次）。',
+    confirmText: '开始探测',
+  })
+  if (!ok) return
+  try {
+    const report = await api('/models/probe', { method: 'POST', body: { all: true, force: true } })
+    toast(`探测完成：${report.probed} 次（预算跳过 ${report.skipped_budget}）`)
+  } catch (err) {
+    toastError(err.message)
+  }
+  load()
+}
+
+// --- 导出 -----------------------------------------------------------------
+async function onExport() {
+  try {
+    const data = await api('/models/export')
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'pool.json'
+    a.click()
+    // 立刻 revoke 会让部分浏览器的下载中断，所以放到下一个宏任务之后。
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+    toast('已导出 pool.json')
+  } catch (err) {
+    toastError(err.message)
+  }
+}
+
+// --- 手工添加 -------------------------------------------------------------
+// 提交字段与旧控制台的 `#model-form` **逐项一致**。
+const STATE_OPTIONS = [
+  { value: 'candidate',   label: '候选' },
+  { value: 'available',   label: '可用' },
+  { value: 'degraded',    label: '退化' },
+  { value: 'quarantined', label: '隔离' },
+  { value: 'disabled',    label: '禁用' },
+]
+const blankAdd = () => ({
+  sourceId: '', modelId: '', displayName: '', baseUrl: '', ctx: '',
+  state: 'candidate', tools: false, vision: false, assumedFree: false,
+})
+const addForm = ref(blankAdd())
+const adding = ref(false)
+const addError = ref('')
+
+async function onAdd() {
+  addError.value = ''
+  const f = addForm.value
+  if (!f.sourceId.trim() || !f.modelId.trim()) {
+    addError.value = '源 id 与模型 id 都不能为空——它们构成池的主键'
+    return
+  }
+  adding.value = true
+  try {
+    await api('/models', {
+      method: 'POST',
+      body: {
+        source_id: f.sourceId.trim(),
+        model_id: f.modelId.trim(),
+        display_name: f.displayName.trim(),
+        base_url: f.baseUrl.trim(),
+        context_length: Number(f.ctx || 0),
+        tools: f.tools,
+        vision: f.vision,
+        assumed_free: f.assumedFree,
+        state: f.state,
+      },
+    })
+    toast(`已添加 ${f.modelId.trim()}`)
+    addForm.value = blankAdd()
+    load()
+  } catch (err) {
+    addError.value = err.message
+  } finally {
+    adding.value = false
+  }
+}
+
+// --- 批量导入 -------------------------------------------------------------
+const importText = ref('')
+const importProblems = ref([])
+const importMode = ref('merge')
+const importing = ref(false)
+
+async function runImport() {
+  const check = validateImport(importText.value)
+  if (!check.ok) {
+    // 先给本地校验的结果，**不请求服务端**：形状不对时服务端只会回一句
+    // `json: cannot unmarshal object into Go value of type []pool.Entry`。
+    importProblems.value = check.problems
+    return
+  }
+  importProblems.value = []
+
+  const mode = importMode.value
+  if (mode === 'replace') {
+    // 覆盖导入会**先删掉池里每一个条目**（handleModelsImport 的 replace 分支）。
+    // 它不可恢复，所以正文里写清"先导出"。
+    const ok = await confirmDialog({
+      title: '覆盖导入？',
+      body: `这会先删除池里现有的全部 ${total.value} 个条目，再用你贴的内容替换。`
+        + '不可恢复——建议先点「导出 pool.json」留一份。',
+      confirmText: '覆盖导入',
+      danger: true,
+    })
+    if (!ok) return
+  }
+
+  importing.value = true
+  try {
+    const res = await api('/models/import', {
+      method: 'POST',
+      body: { mode, entries: check.entries },
+    })
+    toast(`导入 ${res.imported} 条（${res.mode === 'replace' ? '覆盖' : '合并'}）`)
+    importText.value = ''
+    load()
+  } catch (err) {
+    // 服务端的拒绝也是可读的（它会说明是哪一条），所以原样显示。
+    importProblems.value = [err.message]
+  } finally {
+    importing.value = false
+  }
+}
 
 // 源下拉的选项来自 /sources。取不到时退化成自由文本输入，而不是把筛选控件整个藏起来：
 // 源名是部署时定的，照抄一次比"控件不见了"更实际。
@@ -153,10 +387,7 @@ const sourceOptions = computed(() => [
         <BaseSelect v-model="filters.source" label="源" :options="sourceOptions" />
         <BaseInput v-model="filters.q" label="模型名包含" placeholder="子串匹配" />
         <BaseSelect v-model="filters.limit" label="每页" :options="PAGE_SIZES" />
-        <label class="check">
-          <input v-model="filters.free" type="checkbox" />
-          <span>只看免费</span>
-        </label>
+        <BaseCheck v-model="filters.free" label="只看免费" />
       </div>
       <p class="muted counts">
         按状态：可用 {{ byState.available || 0 }} ·
@@ -171,11 +402,13 @@ const sourceOptions = computed(() => [
       <template #actions>
         <span class="muted">{{ rangeText }}</span>
       </template>
-      <BaseTable
-        :columns="columns"
-        :rows="rows"
-        empty="（没有匹配的模型）"
-      />
+      <div class="rows" @click="onOps">
+        <BaseTable
+          :columns="columns"
+          :rows="rows"
+          empty="（没有匹配的模型）"
+        />
+      </div>
       <div v-if="PAGE_SIZES_N" class="pager">
         <BaseButton size="sm" variant="ghost" :disabled="!hasPrev" @click="prev">上一页</BaseButton>
         <span class="muted">{{ rangeText }}</span>
@@ -186,9 +419,64 @@ const sourceOptions = computed(() => [
       </p>
     </BaseCard>
 
-    <p class="note">
-      行内的探测 / 置顶 / 禁用 / 重置熔断，以及手工添加、导入、导出、探测全池，在 T26 做。
-    </p>
+    <!-- 行内操作与工具条 -->
+    <BaseCard v-if="canEditActions || canProbeAll || canImport" title="操作">
+      <div class="row tools">
+        <BaseButton v-if="canProbeAll" variant="ghost" @click="onProbeAll">立即探测全池</BaseButton>
+        <BaseButton variant="ghost" @click="onExport">导出 pool.json</BaseButton>
+        <BaseButton variant="ghost" @click="load">刷新</BaseButton>
+      </div>
+      <p class="muted note">
+        导出的是整个部署的池快照，不受筛选条件影响。「立即探测全池」消耗 L2 额度，
+        额度按源计且很小；「探测」单个模型会跳过预算等待（force），其余按预算排队。
+      </p>
+    </BaseCard>
+
+    <!-- 手工添加 -->
+    <BaseCard v-if="canEditForm" title="手工添加模型" desc="字段与导入格式一致；加进来的条目 state 为你选的那个">
+      <form class="form-grid" @submit.prevent="onAdd">
+        <BaseInput v-model="addForm.sourceId" label="源 id" placeholder="openrouter" />
+        <BaseInput v-model="addForm.modelId" label="模型 id" placeholder="vendor/model" />
+        <BaseInput v-model="addForm.displayName" label="显示名" placeholder="留空 = 模型 id" />
+        <BaseInput v-model="addForm.baseUrl" label="base_url" placeholder="留空 = 用源的" />
+        <BaseInput v-model="addForm.ctx" label="上下文长度" type="number" placeholder="0 = 未知" />
+        <BaseSelect v-model="addForm.state" label="初始状态" :options="STATE_OPTIONS" />
+        <BaseCheck v-model="addForm.tools" label="支持工具调用" />
+        <BaseCheck v-model="addForm.vision" label="支持视觉" />
+        <BaseCheck v-model="addForm.assumedFree" label="假定免费" />
+        <BaseButton class="form-submit" type="submit" :disabled="adding">
+          {{ adding ? '添加中…' : '添加' }}
+        </BaseButton>
+      </form>
+      <p v-if="addError" class="error">{{ addError }}</p>
+    </BaseCard>
+
+    <!-- 批量导入 -->
+    <BaseCard
+      v-if="canImport"
+      title="批量导入"
+      desc="接受条目数组，或导出端点产出的 {&quot;entries&quot;: [...]}。导入前会先在本地校验形状。"
+    >
+      <BaseInput
+        v-model="importText"
+        id="import-json"
+        monospace
+        label="JSON"
+        placeholder='[{"source_id":"openrouter","model_id":"vendor/model"}]'
+      />
+      <div class="row tools">
+        <BaseButton :disabled="importing" @click="importMode = 'merge'; runImport()">
+          {{ importing ? '导入中…' : '合并导入' }}
+        </BaseButton>
+        <BaseButton variant="danger" :disabled="importing" @click="importMode = 'replace'; runImport()">
+          覆盖导入
+        </BaseButton>
+        <BaseButton variant="ghost" @click="importText = ''; importProblems = []">清空</BaseButton>
+      </div>
+      <ul v-if="importProblems.length" class="problems">
+        <li v-for="(p, i) in importProblems" :key="i">{{ p }}</li>
+      </ul>
+    </BaseCard>
   </div>
 </template>
 
@@ -199,15 +487,6 @@ const sourceOptions = computed(() => [
   gap: var(--sp-3);
   align-items: end;
 }
-.check {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: var(--fs-sm);
-  /* 复选框要跟旁边 BaseSelect 的**标签**对齐，而不是跟输入框对齐：它是一个"字段"，
-     不是一串小物件里的第一个。用 padding-top 把它压到与输入框同一基线。 */
-  padding-bottom: 7px;
-}
 .counts { margin: var(--sp-3) 0 0; font-variant-numeric: tabular-nums; }
 .pager {
   display: flex;
@@ -216,8 +495,17 @@ const sourceOptions = computed(() => [
   gap: var(--sp-3);
   padding: var(--sp-3) var(--sp-4);
 }
-.pager-note, .note { color: var(--text-muted); font-size: var(--fs-sm); margin: 0; padding: 0 var(--sp-4) var(--sp-4); }
-.note { padding-bottom: 0; }
+.pager-note, .tools { margin-top: var(--sp-2); }
+.note { color: var(--text-muted); font-size: var(--fs-sm); margin: var(--sp-3) 0 0; }
+.problems {
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-5);
+  background: var(--danger-tint);
+  border: 1px solid #f0c2be;
+  border-radius: var(--radius-sm);
+  color: var(--danger);
+  font-size: var(--fs-sm);
+}
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin: 0; }
 </style>

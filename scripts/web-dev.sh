@@ -39,8 +39,19 @@ if curl -sf -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
   echo "==> 已有网关在 127.0.0.1:$PORT 上运行，复用它（不会另起一个）"
 else
   echo "==> 启动网关（state 目录 $STATE_DIR，日志 $LOG）"
+  echo "    配置用 $STATE_DIR/config.json 的副本——仓库里的 config.example.json 不会被改"
+  # 配置用**副本**，不直接指向 config.example.json。
+  #
+  # 原因实测过：`-state-dir` 只隔离状态，而**配置文件本身会被网关回写**——改一次策略
+  # 就把 config.json 原子写回它被 -config 指到的那个路径，顺带把 state_dir 改成命令行
+  # 给的值，并在旁边生成 backups/。所以直接指 config.example.json 的话，在控制台里点
+  # 一次「保存」就会污染仓库里的示例配置，并把备份目录丢在仓库根上。
+  #
+  # 副本放在 state 目录里，所以整个开发会话的可写产物集中在一个可删的目录内。
+  DEV_CONFIG="$STATE_DIR/config.json"
+  cp "$ROOT/config.example.json" "$DEV_CONFIG"
   GW_ADMIN_TOKEN="$DEV_TOKEN" OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-dev-placeholder}" \
-    "$ROOT/bin/gateway" serve -config "$ROOT/config.example.json" \
+    "$ROOT/bin/gateway" serve -config "$DEV_CONFIG" \
     -state-dir "$STATE_DIR" >"$LOG" 2>&1 &
   GW_PID=$!
   # Wait for readiness rather than for the process to exist: with Type=simple the
