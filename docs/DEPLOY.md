@@ -86,7 +86,7 @@ make check-scripts && make test          # 门禁：脚本卫生 + 单元测试
 make build                               # 产出静态二进制，stamp 版本号
 mkdir -p tmp/bundle/bin tmp/bundle/deploy
 cp bin/gateway bin/mockupstream tmp/bundle/bin/
-cp deploy/{install.sh,verify.sh,llm-api-gateway.service} tmp/bundle/deploy/
+cp deploy/{install.sh,verify.sh,setkey.sh,llm-api-gateway.service} tmp/bundle/deploy/
 cp config.example.json README.md tmp/bundle/
 (cd tmp/bundle && tar czf ../bundle.tar.gz .)
 scp tmp/bundle.tar.gz admin@<host>:/tmp/
@@ -132,6 +132,15 @@ printf 'OPENROUTER_API_KEY=%s\n' "$KEY" | ssh admin@<host> 'sudo bash ~/deploy/s
 ```bash
 sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 ```
+
+> 这个路径**在 2026-09-30 之前是不存在的**，而本文档一直这么写。一次真实部署照着敲
+> 得到 `command not found`，当时差点误判成自己漏了步骤。原因是 `install.sh` 只往
+> `$PREFIX` 装 `bin/` 与 `README.md`，`verify.sh` 只留在打包的临时目录里——而运维
+> 收尾时临时目录早就没了。已修：`install.sh` 现在把 `verify.sh` 与 `setkey.sh` 一起
+> 装进 `$PREFIX/deploy/`。
+>
+> **教训**：文档里出现的每条命令都应该是**在收尾那一刻真的能敲**的。写文档时用的是
+> "我本地刚跑过的那条"，而不是"目标机上唯一存在的那条"。
 
 它检查：构建身份 → systemd active+enabled → `check-config` →
 `check-key`（不耗推理额度）→ `/healthz` `/readyz` → `/metrics` 公开且**不含凭据**

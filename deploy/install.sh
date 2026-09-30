@@ -29,10 +29,18 @@ else
 fi
 
 echo "==> installing into $PREFIX"
-install -d -m 0755 "$PREFIX/bin"
+install -d -m 0755 "$PREFIX/bin" "$PREFIX/deploy"
 install -m 0755 "$SRC/bin/gateway" "$PREFIX/bin/gateway"
 install -m 0755 "$SRC/bin/mockupstream" "$PREFIX/bin/mockupstream"
 install -m 0644 "$SRC/README.md" "$PREFIX/README.md"
+# verify.sh 装进 $PREFIX 而不是留在打包的临时目录里。收尾步骤里写着一条能直接敲的
+# 验证命令，而那条命令指向 $PREFIX——如果文件不在那里，运维照着敲只会得到
+# "command not found"，然后以为是自己漏了步骤。之前就是文档写了
+# /opt/llm-api-gateway/deploy/verify.sh 而文件只存在于 ~/deploy/llm-gateway/。
+install -m 0755 "$SRC/deploy/verify.sh" "$PREFIX/deploy/verify.sh"
+# setkey.sh 同理：它是运维在**换密钥**时要敲的那一条命令，而密钥文件在 /etc 里长期
+# 存在、打包目录却是一次性的。之前它只留在 $SRC，而收尾提示让运维去 $SRC 敲。
+install -m 0755 "$SRC/deploy/setkey.sh" "$PREFIX/deploy/setkey.sh"
 # Record what is actually deployed, so "which build is this?" is answerable
 # with `cat /opt/llm-api-gateway/VERSION` even after the source tree is gone.
 "$PREFIX/bin/gateway" version | tee "$PREFIX/VERSION"
@@ -92,13 +100,13 @@ systemctl enable --now llm-api-gateway
 echo
 echo "installed. next steps:"
 echo "  1. put your upstream key in $CONF_DIR/env (edit it, or pipe the key in without"
-echo "     putting it on a command line:  printf 'OPENROUTER_API_KEY=%s\n' \"\$KEY\" | sudo bash $SRC/deploy/setkey.sh)"
+echo "     putting it on a command line:  printf 'OPENROUTER_API_KEY=%s\n' \"\$KEY\" | sudo bash $PREFIX/deploy/setkey.sh)"
 echo "  2. adjust $STATE_DIR/config.json (sources, policy, probe budget)"
 echo "  3. systemctl restart llm-api-gateway"
 echo "  4. create a client key:  $PREFIX/bin/gateway keys -action create -label first -allow '*:free'"
 echo "     (safe to run while the service is up: it picks the key up within a second;"
 echo "      state files keep the state directory's ownership even when run via sudo)"
-echo "  5. verify everything:   sudo $SRC/deploy/verify.sh"
+echo "  5. verify everything:   sudo $PREFIX/deploy/verify.sh"
 echo
 echo "the gateway listens on 127.0.0.1 only. To reach it from your workstation:"
 echo "  ssh -N -L 8787:127.0.0.1:8787 <user>@<host>      # then use http://127.0.0.1:8787"

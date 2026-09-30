@@ -59,7 +59,16 @@ export function tabForRoute(path) {
 }
 
 /** 拉取当前身份，并把状态切到对应的视图分支。 */
-export async function loadSession() {
+// 正在进行的首次加载。启动时有**两个**入口都想加载会话：路由守卫必须等它才能判断
+// 目标路由可不可见，App.vue 的 onMounted 又要它来切换三态。两者并发，于是启动会打出
+// 两个 /session。线上验收时从 chrome-devtools 的网络面板里逮到的。
+//
+// 去重放在这一层而不是让某一方不要调，是因为"同一个动作被触发两次"不止这一种来法：
+// 连点两下按钮、StrictMode 之外将来加的某个 watch，都可能是第二个调用者。放在这里，
+// 无论谁来都只有一个请求。
+let inflight = null
+
+async function fetchSession() {
   session.loading = true
   session.error = ''
   try {
@@ -76,6 +85,16 @@ export async function loadSession() {
   } finally {
     session.loading = false
   }
+}
+
+export function loadSession() {
+  if (inflight) return inflight
+  inflight = fetchSession().finally(() => {
+    // 清掉后下次调用会真的重新请求——改密完成后要立刻重读一次能力清单，
+    // 而改密后调用的不是并发，inflight 早就是 null。
+    inflight = null
+  })
+  return inflight
 }
 
 export async function login({ username, password, token }) {
