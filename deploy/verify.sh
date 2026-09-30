@@ -316,6 +316,96 @@ else
 fi
 
 echo
+echo "== console assets =="
+# The console is a Vue bundle embedded in the binary. Every way it can be silently
+# broken leaves `go build` green, the API healthy, and the operator looking at a blank
+# page — so these are the checks with the least other coverage, which is why they get
+# their own section rather than a line under the public endpoint.
+#
+# They run against 127.0.0.1 rather than the public address on purpose: this has to
+# work on a host with no nginx at all (the SSH-tunnel-only deployment in DEPLOY.md
+# §5), and the handler under test is the one the binary ships, not the one a reverse
+# proxy chooses to front.
+console_index=$(curl -sS -m 10 "$BASE/admin/" 2>/dev/null || true)
+if [[ -z "$console_index" ]]; then
+  bad "console index" "GET /admin/ returned nothing"
+else
+  # Content-Type first: a page served as text/plain still renders in some browsers and
+  # is a download in others, so "it loads" depends on the browser and cannot be the
+  # test.
+  ct=$(curl -sS -m 10 -o /dev/null -w '%{content_type}' "$BASE/admin/" 2>/dev/null || echo none)
+  case "$ct" in
+    text/html*) pass "console index" "HTTP 200, $ct" ;;
+    *) bad "console index" "content-type is $ct, want text/html" ;;
+  esac
+  # Read the header off the response rather than parsing curl's %header_json: that is
+  # a JSON object whose keys are lower-cased and whose formatting is not a contract,
+  # and a sed expression over it is one refactor away from silently matching nothing
+  # (which is exactly what the first version of this check did — it reported
+  # "Cache-Control is none" on a response that said no-store in plain sight).
+  cc=$(curl -sS -m 10 -D - -o /dev/null "$BASE/admin/" 2>/dev/null \
+        | tr -d '\r' | sed -n 's/^[Cc]ache-[Cc]ontrol: *//p' | head -1)
+  case "$cc" in
+    *no-store*) pass "console caching" "index is no-store" ;;
+    *) bad "console caching" "index Cache-Control is '${cc:-none}', want no-store" ;;
+  esac
+
+  # Every asset the index names, fetched, with its own content type. The names come
+  # from the page rather than from a list here, so a rebuild does not invalidate this
+  # and a stale index pointing at a missing file is caught.
+  missing=0
+  wrongct=0
+  checked=0
+  for ref in $(printf '%s' "$console_index" \
+      | grep -oE '(href|src)="/admin/[^"]+"' | sed 's/.*="\/admin\///; s/"$//' | sort -u); do
+    checked=$((checked + 1))
+    act=$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{content_type}' "$BASE/admin/$ref" 2>/dev/null || echo "000 none")
+    code=${act%% *}
+    ctype=${act#* }
+    if [[ "$code" != "200" ]]; then
+      note "asset $ref" "HTTP $code"
+      missing=$((missing + 1))
+      continue
+    fi
+    # The map the handler ships. A .js served as text/plain is blocked by a strict
+    # MIME check in some browsers and merely warned about in others, so this is the
+    # difference between "works here, broken there" and "works".
+    case "$ref:$ctype" in
+      *.js:*javascript*) ;;
+      *.css:*css*) ;;
+      *:*) note "asset $ref" "unexpected content type: $ctype" ; wrongct=$((wrongct + 1)) ;;
+    esac
+  done
+  if [[ $checked -eq 0 ]]; then
+    bad "console assets" "the index references no assets — it is not the built SPA"
+  elif [[ $missing -eq 0 && $wrongct -eq 0 ]]; then
+    pass "console assets" "$checked asset(s) served with the right content type"
+  else
+    bad "console assets" "$missing missing, $wrongct with a wrong content type"
+  fi
+
+  # The favicon is a separate reference that is NOT in index.html on a browser that
+  # already cached an older one, and its absence is a 404 on every page load — which
+  # shows up in the browser console as an error and in any "no failed requests"
+  # check as a defect. So it is checked on its own.
+  fic=$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{content_type}' "$BASE/admin/favicon.svg" 2>/dev/null || echo "000 none")
+  if [[ "${fic%% *}" == "200" ]]; then
+    pass "console favicon" "HTTP 200, ${fic#* }"
+  else
+    bad "console favicon" "$fic — every page load makes this request"
+  fi
+fi
+
+# The bundle must be self-contained. A CDN reference would work on this host today and
+# break the moment the operator's network, a CSP header, or an air-gapped install
+# changed — so it is a hard failure rather than a note.
+if printf '%s' "$console_index" | grep -qiE 'cdn\.|unpkg|jsdelivr|googleapis|cdnjs'; then
+  bad "console offline" "index.html references a CDN; the console must be self-contained"
+else
+  pass "console offline" "no external references in index.html"
+fi
+
+echo
 echo "== accounts =="
 # The account directory is the only way in once the token is out of reach, so its
 # state is worth a section of its own rather than one more line under "state".
