@@ -12,6 +12,14 @@ import { reactive } from 'vue'
 import { api, ApiError } from './api.js'
 import access from './gateway-access.json'
 
+// 会话轮询间隔。旧控制台是 5s，这里用 30s，理由是两者要回答的问题不同：
+//
+// 5s 那次轮询的是**页面数据**，那是运维盯着的东西。/session 回答的是"我还是谁、
+// 我还能做什么"，而**真正的强制在服务端每一次请求上**——账户被停用时，下一次 API
+// 调用就会 401，不需要控制台知道。所以这里要解决的只是"角色变了界面要跟着变"，
+// 那是显示问题，30s 完全够，而 5s 会让每个打开的控制台每分钟多打 11 个请求。
+const SESSION_POLL_MS = 30000
+
 export const session = reactive({
   /** null = 未知；{} = 空闲 */
   me: null,
@@ -38,6 +46,16 @@ export function allows(actionId) {
   if (!action) return false
   if (action.cap === null) return true
   return can(action.cap)
+}
+
+/** 第一个可见的标签页。没有可见标签页时返回 null。 */
+export function firstVisibleTab() {
+  return visibleTabs()[0] || null
+}
+
+/** 该路由是不是一个需要能力的标签页；是的话返回它，否则 null。 */
+export function tabForRoute(path) {
+  return access.tabs.find((t) => t.route === path) || null
 }
 
 /** 拉取当前身份，并把状态切到对应的视图分支。 */
@@ -77,12 +95,70 @@ export async function changePassword({ current_password, new_password }) {
   await loadSession()
 }
 
+/**
+ * 定期重读会话。
+ *
+ * 存在的理由不是"显得实时"，而是两个具体的失效：管理员降级或停用一个账户后，
+ * 打开着的控制台会继续显示旧的角色与旧的操作按钮——**直到用户点了某个被拒绝的
+ * 按钮**才知道。30s 是这个显示延迟的取值，不是安全边界（安全边界在服务端）。
+ */
+let pollTimer = null
+
+export function startSessionPoll() {
+  stopSessionPoll()
+  pollTimer = setInterval(() => {
+    // 只在就绪时轮询：未登录时重复打 /session 只会多出一串 401，而那正是浏览器
+    // 控制台里唯一那条"报错"，白占 T28 的验收注意力。
+    if (session.state !== 'ready') return
+    api('/session')
+      .then((me) => {
+        session.me = me
+        // 轮询途中被要求改密（管理员重置了口令）时，立刻塌缩到改密页。
+        if (me.must_change_password) session.state = 'must-change'
+      })
+      .catch((err) => {
+        // 会话没了就回登录态；setUnauthenticatedHandler 已经替 401 做了这件事，
+        // 这里只处理网络抖动，不该把用户踢出界面。
+        if (err instanceof ApiError && err.isUnauthenticated) {
+          session.me = null
+          session.state = 'anonymous'
+        }
+      })
+  }, SESSION_POLL_MS)
+}
+
+export function stopSessionPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
 export async function logout() {
   try {
     await api('/logout', { method: 'POST' })
   } catch {
     // 登出失败也要把界面切回登录态：一个登不掉的会话比一个多余的 401 更糟。
   }
+  stopSessionPoll()
   session.me = null
   session.state = 'anonymous'
+}
+
+/**
+ * 把"服务端说这个账户必须改密"这件事接到界面上。
+ *
+ * /session 本身在强制改密的允许清单里，所以正常路径下我们靠它的
+ * must_change_password 字段就知道该显示改密页（loadSession 已处理）。但**其它
+ * 端点不在清单里**：一个待改密账户如果打开了某个页面（浏览器里还留着上一次的
+ * 标签），那些请求会得到 403 password_change_required。这时界面必须塌缩成改密卡，
+ * 而不是把服务端的拒绝原样显示成一个看不懂的提示。
+ */
+export function noteApiError(err) {
+  if (err instanceof ApiError && err.mustChangePassword) {
+    stopSessionPoll()
+    session.state = 'must-change'
+    return true
+  }
+  return false
 }

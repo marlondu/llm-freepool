@@ -16,6 +16,7 @@ import BaseTable from '../components/BaseTable.vue'
 import BaseCard from '../components/BaseCard.vue'
 import BaseBadge from '../components/BaseBadge.vue'
 import BaseDialog from '../components/BaseDialog.vue'
+import AccessGate from '../components/AccessGate.vue'
 import { toast } from '../toast.js'
 
 const text = ref('')
@@ -98,6 +99,24 @@ const rows = [
           失败（不会自动消失）
         </BaseButton>
         <BaseButton variant="ghost" @click="confirmOpen = true">确认对话框</BaseButton>
+      </div>
+    </BaseCard>
+
+    <BaseCard title="能力门" desc="AccessGate 按 gateway-access.json 里的声明决定是否渲染，不看角色名">
+      <p class="muted">
+        下面这一块要求 <code>users:manage</code>（仅管理员）。用一个普通账户登录后刷新本页，
+        它会消失——而服务端在 T10 起就会拒绝该账户的对应请求。两边一致才是这套机制的目的。
+      </p>
+      <div class="row">
+        <AccessGate action="user-form">
+          <BaseButton variant="solid">只有管理员看得到这个按钮</BaseButton>
+        </AccessGate>
+        <AccessGate action="key-form">
+          <BaseButton variant="ghost">两个角色都看得到（矩阵明文给了这个能力）</BaseButton>
+        </AccessGate>
+        <AccessGate action="source-form" fallback="（你不能编辑源，所以这里只有一句话）">
+          <BaseButton variant="danger">只有管理员看得到删除源</BaseButton>
+        </AccessGate>
       </div>
     </BaseCard>
 

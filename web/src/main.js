@@ -9,6 +9,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
 import access from './gateway-access.json'
 import { installTokens } from './tokens.js'
+import { installRouteGuard } from './router-guard.js'
 
 import Overview from './pages/Overview.vue'
 import Sources from './pages/Sources.vue'
@@ -45,6 +46,9 @@ const router = createRouter({
     component: pages[t.key],
   })),
 })
+
+// 守卫先装：第一次导航就会经过它，而它需要等会话加载完才能判断可见性。
+installRouteGuard(router)
 
 // 设计令牌必须在挂载前注入：组件的 scoped 样式在挂载时才生效，而它们引用的
 // CSS 变量需要在第一帧就存在，否则会闪一下无样式的页面。

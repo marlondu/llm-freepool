@@ -8,7 +8,10 @@
 <script setup>
 import { onMounted, ref, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { session, can, visibleTabs, loadSession, login, logout, changePassword } from './session.js'
+import {
+  session, can, visibleTabs, loadSession, login, logout, changePassword,
+  startSessionPoll, stopSessionPoll, noteApiError,
+} from './session.js'
 import { setUnauthenticatedHandler } from './api.js'
 import BaseButton from './components/BaseButton.vue'
 import BaseInput from './components/BaseInput.vue'
@@ -53,7 +56,13 @@ setUnauthenticatedHandler(() => {
 watch(
   () => session.state,
   async (state) => {
-    if (state !== 'ready') return
+    if (state !== 'ready') {
+      // 离开就绪态（登出、被停用、被要求改密）就停掉轮询：未登录时再打 /session
+      // 只会多出一串 401，而那是浏览器控制台里唯一一条"报错"。
+      stopSessionPoll()
+      return
+    }
+    startSessionPoll()
     const visible = visibleTabs()
     if (!visible.length) return
     const current = visible.find((t) => t.route === route.path)
@@ -73,6 +82,7 @@ async function onLogin() {
     password.value = ''
     token.value = ''
   } catch (err) {
+    if (noteApiError(err)) return
     error.value = err.message
   } finally {
     busy.value = false
@@ -90,6 +100,7 @@ async function onChangePassword() {
     currentPassword.value = ''
     newPassword.value = ''
   } catch (err) {
+    if (noteApiError(err)) return
     error.value = err.message
   } finally {
     busy.value = false
@@ -97,6 +108,7 @@ async function onChangePassword() {
 }
 
 async function onLogout() {
+  stopSessionPoll()
   await logout()
   password.value = ''
   token.value = ''
