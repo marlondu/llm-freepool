@@ -141,6 +141,31 @@ a { color: var(--accent-text); }
 .meter__fill--warning { background: var(--warning); }
 .meter__fill--danger  { background: var(--danger); }
 
+/* 表格单元格里的次要说明。同样因为 v-html 而必须全局（理由见 .badge）。
+   命名带 -inline 后缀是为了和组件里的 .muted 区分开：后者是 scoped 的，
+   两者看起来一样但一个生效一个不生效——同名会让人以为是样式坏了。 */
+.muted-inline { color: var(--text-muted); font-size: var(--fs-xs); }
+
+/* 表格行内的小按钮。同理必须全局——它们是 v-html 注入的，而表格里的行内操作
+   （任务的"立即运行"、后续 T26 的探测/置顶）都走这条路。与 BaseButton 的区别是
+   尺寸更小、边框更轻：行内操作不该和页面级按钮抢注意力。 */
+.row-btn {
+  font: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  padding: 1px var(--sp-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--accent-text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.row-btn:hover:not(:disabled) { background: var(--accent-tint); }
+.row-btn:disabled { opacity: 0.5; cursor: default; }
+.row-btn--danger { color: var(--danger); }
+.row-btn--danger:hover:not(:disabled) { background: var(--danger-tint); }
+
 /* --- 布局工具 ---
    只有三个，因为布局是"每页都会重写"的那部分。给它们起名并放进全局，比让每个页面
    各自发明一套 flex 规则更容易保持一致。

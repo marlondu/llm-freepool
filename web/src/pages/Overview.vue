@@ -11,32 +11,28 @@
 // 这一页是**只读的**，所以它对两个角色都可见（能力声明见 gateway-access.json）。
 // 注意这不是"忘了声明"：pool:read 与 sources:read 都在矩阵里，只是总览不写任何东西。
 
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { api, ApiError } from '../api.js'
-import { subscribe } from '../ticker.js'
-import { noteApiError } from '../session.js'
+import { computed } from 'vue'
+import { api } from '../api.js'
+import { useResource } from '../useResource.js'
+import { POOL_ORDER, POOL_LABEL, POOL_TONE } from '../pool-states.js'
 import BaseCard from '../components/BaseCard.vue'
 import BaseTable from '../components/BaseTable.vue'
 import BaseBadge from '../components/BaseBadge.vue'
 
-const status = ref(null)
-const error = ref('')
-const loadedAt = ref(null)
+// 这一页没有手动刷新按钮：数据每 5s 自动来一次，加一个"刷新"只是让人有机会点出一个
+// 与自动刷新竞争的请求。要手动刷就去任务页。
+const { data: status, error, loadedAt } = useResource(() => api('/status'))
 
-// 池状态的展示顺序与配色。顺序**不是**按数量排的，是按"运维发现问题"的顺序：
-// 可用的排最前，然后是正在退化的、隔离的、禁用的，最后才是候选（还没探测过）。
-// 一个按数量排的列表会让"可用的 2 个"和"隔离的 1 个"随数据大小换来换去，位置不稳定。
-const POOL_STATES = [
-  { key: 'available',   label: '可用',   tone: 'success' },
-  { key: 'degraded',    label: '退化',   tone: 'warning' },
-  { key: 'quarantined', label: '隔离',   tone: 'danger'  },
-  { key: 'disabled',    label: '禁用',   tone: 'neutral' },
-  { key: 'candidate',   label: '候选',   tone: 'info'    },
-]
-
+// 卡片顺序用 pool-states.js 的**排查顺序**，不按数量排：按数量排会让"可用的 2 个"和
+// "隔离的 1 个"随数据大小换来换去，位置不稳定，而总览是一眼扫过去的东西。
 const poolCards = computed(() => {
   const pool = (status.value && status.value.pool) || {}
-  return POOL_STATES.map((s) => ({ ...s, count: pool[s.key] || 0 }))
+  return POOL_ORDER.map((key) => ({
+    key,
+    label: POOL_LABEL[key],
+    tone: POOL_TONE[key],
+    count: pool[key] || 0,
+  }))
 })
 
 const poolTotal = computed(() => {
@@ -148,28 +144,6 @@ function barHTML(used, limit) {
   )
 }
 
-async function load() {
-  try {
-    status.value = await api('/status')
-    error.value = ''
-    loadedAt.value = new Date()
-  } catch (err) {
-    // 服务端说"这个账户必须改密"时，塌缩成改密卡，而不是显示一句看不懂的拒绝。
-    if (noteApiError(err)) return
-    // 一次刷新失败不该把整页清空：运维靠这一页盯着网关，它在网络抖一下时变成
-    // "加载失败"比"数字停在 20 秒前"更让人以为网关出事了。
-    error.value = err instanceof ApiError ? err.message : String(err && err.message)
-  }
-}
-
-let unsubscribe = null
-onMounted(() => {
-  load()
-  unsubscribe = subscribe(load)
-})
-onUnmounted(() => {
-  if (unsubscribe) unsubscribe()
-})
 </script>
 
 <template>
