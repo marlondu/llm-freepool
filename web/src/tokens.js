@@ -177,6 +177,11 @@ a { color: var(--accent-text); }
 .row         { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
 .form-grid   { display: grid; gap: var(--sp-3); grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
 .form-grid > * { align-self: start; }
+/* 提交按钮：占满整行再右对齐。
+   只写 justify-self: end 不够——按钮是最后一个网格项，而 auto-fit 算出的列数会随宽度
+   变，于是它有时落在最后一个字段**右边**（看着像那个字段的附属按钮），有时独占一行
+   贴在**左边**（看着像表格的续行）。占满整行把它钉在右端，两种宽度下位置才一致。 */
+.form-grid > .form-submit { grid-column: 1 / -1; justify-self: end; }
 
 /* 表格内出现的长串（模型 id、请求 id）在窄屏会把整列撑开。
    断行而不是省略号：这些值运维经常要选中复制，省略号会让复制到残缺的值。 */

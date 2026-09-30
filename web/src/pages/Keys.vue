@@ -306,7 +306,9 @@ onUnmounted(() => { created.value = null })
           type="number"
           placeholder="留空 = 永久"
         />
-        <BaseButton type="submit" :disabled="busy">{{ busy ? '创建中…' : '创建' }}</BaseButton>
+        <BaseButton class="form-submit" type="submit" :disabled="busy">
+          {{ busy ? '创建中…' : '创建' }}
+        </BaseButton>
       </form>
       <p v-if="formError" class="error">{{ formError }}</p>
     </BaseCard>
@@ -340,7 +342,10 @@ onUnmounted(() => { created.value = null })
   border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
 }
-.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--sp-3); align-items: end; }
+/* .form-grid 与 .form-submit 的样式在 tokens.js 里，不在这里重定义。
+   这里曾经重定义了一份 form-grid 并写成 align-items: end —— 而全局那份是
+   `> * { align-self: start }`，正是 T20 为"带 hint 的字段高度不一时基线错开"定下的。
+   本地重定义把它悄悄覆盖掉了，而两份定义长得几乎一样，所以没人会发现。 */
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin: var(--sp-3) 0 0; }
 </style>
