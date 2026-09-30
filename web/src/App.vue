@@ -18,6 +18,7 @@ import BaseButton from './components/BaseButton.vue'
 import BaseInput from './components/BaseInput.vue'
 import BaseCard from './components/BaseCard.vue'
 import ToastHost from './components/ToastHost.vue'
+import ConfirmHost from './ConfirmHost.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -208,6 +209,7 @@ onMounted(loadSession)
     <p v-else class="muted">正在检查会话…</p>
 
     <ToastHost />
+    <ConfirmHost />
   </div>
 </template>
 

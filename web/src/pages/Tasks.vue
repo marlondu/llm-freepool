@@ -2,7 +2,7 @@
 import { ref, computed } from 'vue'
 import { api } from '../api.js'
 import { useResource } from '../useResource.js'
-import { toast } from '../toast.js'
+import { toast, toastError } from '../toast.js'
 import { allows } from '../session.js'
 import BaseCard from '../components/BaseCard.vue'
 import BaseTable from '../components/BaseTable.vue'
@@ -92,9 +92,14 @@ async function onRun(e) {
     const run = await api('/tasks/run', { method: 'POST', body: { name } })
     // 服务端对任务失败返回 200 带 error 字段，而不是 5xx——所以这里必须看 body，
     // 只看 HTTP 状态会把"任务失败了"显示成"运行完成"。
-    toast(run.error ? `${name} 失败：${run.error}` : `${name} 运行完成`, !!run.error)
+    // toast 的第二个参数是**选项对象**。旧控制台的 toast(msg, isError) 签名已经
+    // 改掉了，这里曾照抄旧写法——而 toast(msg, true) 会把 true 解构成 {tone: undefined,
+    // sticky: undefined}，两个默认值双双生效，于是**错误提示显示成普通提示而且 4 秒
+    // 就消失**。这类错误不报错、不抛异常，只是界面在说谎。
+    if (run.error) toastError(`${name} 失败：${run.error}`)
+    else toast(`${name} 运行完成`)
   } catch (err) {
-    toast(err.message, true)
+    toastError(err.message)
   } finally {
     const next = new Set(running.value)
     next.delete(name)
