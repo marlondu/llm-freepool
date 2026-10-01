@@ -98,6 +98,23 @@ type errorDetail struct {
 	Type    string `json:"type"`
 	Param   string `json:"param,omitempty"`
 	Code    string `json:"code,omitempty"`
+
+	// The two fields below are set only on a requested-model error (FR-5.10), and
+	// they exist so the caller can act on the answer instead of parsing prose:
+	// Missing names the requirements the model does not satisfy, and States gives
+	// the per-upstream breakdown for a model that exists but is not routable.
+	//
+	// `param` already carries the model name (OpenAI's convention for "which
+	// parameter was wrong"), so it is reused rather than adding a Model field.
+	Missing []string           `json:"missing,omitempty"`
+	States  []router.StateInfo `json:"states,omitempty"`
+
+	// RetryAfterSeconds is a hint, not a guarantee — see router.backoffHint. It is
+	// absent when retrying cannot help, such as a manually disabled model.
+	RetryAfterSeconds int `json:"retry_after_seconds,omitempty"`
+
+	// Replacement names what to use instead, for a removed virtual model name.
+	Replacement string `json:"replacement,omitempty"`
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {

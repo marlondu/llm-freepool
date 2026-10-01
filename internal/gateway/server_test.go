@@ -211,18 +211,25 @@ func TestFailoverOnRateLimit(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	// Force the bad one first by requesting it explicitly.
+	// The rate-limited entry is the newest, so the default policy tries it first.
+	//
+	// This used to request the bad model *by name* to force the order. That is no
+	// longer a thing a client can do: naming a model pins the request to it
+	// (FR-5.10), and a pinned request has one candidate and no failover. The
+	// behaviour under test — a 429 on the first candidate falls through to the
+	// next, and the client still gets 200 — is unchanged and still covered; only
+	// the way the order is forced has moved from the request to the pool.
 	srv, p := newTestServer(t, testServerOptions{
 		upstreamURL: mock.URL,
 		entries: []pool.Entry{
-			entry("mock/old:free", 1000, true, pool.StateAvailable),
-			entry("mock/new:free", 2000, true, pool.StateAvailable),
+			entry("mock/old:free", 2000, true, pool.StateAvailable), // newest, and 429s
+			entry("mock/new:free", 1000, true, pool.StateAvailable),
 		},
 	})
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
-	body := `{"model":"mock/old:free","messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"auto","messages":[{"role":"user","content":"hi"}]}`
 	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("post: %v", err)
@@ -236,7 +243,7 @@ func TestFailoverOnRateLimit(t *testing.T) {
 		t.Errorf("%s = %q, want \"2\"", HeaderAttempts, got)
 	}
 	if got := resp.Header.Get(HeaderModel); got != "mock/new:free" {
-		t.Errorf("%s = %q, want mock/new:free", HeaderModel, got)
+		t.Errorf("%s = %q, want the model that did not rate-limit", HeaderModel, got)
 	}
 
 	st, ok := p.Get(pool.EntryID("src", "mock/old:free"))
@@ -417,9 +424,11 @@ func TestClientErrorsDoNotCountAgainstTheModel(t *testing.T) {
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
-	// Request the strict model explicitly so it is tried first.
+	// The strict model is the newest, so the default policy tries it first. Naming
+	// it in the request would pin the request to it and there would be nothing to
+	// fail over to — see TestFailoverOnRateLimit.
 	resp, err := http.Post(public.URL+"/v1/chat/completions", "application/json",
-		strings.NewReader(`{"model":"mock/strict:free","messages":[{"role":"user","content":"hi"}]}`))
+		strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}

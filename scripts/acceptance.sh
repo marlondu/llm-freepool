@@ -67,10 +67,52 @@ restart_gateway() {
 
 # ---------------------------------------------------------------- fixtures
 
-"$BIN/mockupstream" -addr "$MOCK_ADDR" -chunks 3 -delay 60ms -fail-model 'mock/alpha:free' \
+# mock/plain:free is the model that fails, because it is the one `auto` picks
+# first while it is still clean: created 9999, the newest free entry, with no
+# failure history to penalise it. A failing model that is not the top candidate
+# would test nothing — `auto` would choose a healthy entry and succeed on the
+# first attempt, so attempts would be 1 and the failover never happened.
+#
+# Under pinning a request can no longer name a model to force the order, so the
+# fixture has to arrange who goes first. See the note on AT-7 for why that also
+# constrains when AT-7 may run.
+"$BIN/mockupstream" -addr "$MOCK_ADDR" -chunks 3 -delay 60ms -fail-model 'mock/plain:free' \
   >"$WORK/mock.log" 2>&1 &
 MOCK_PID=$!
-for _ in $(seq 1 50); do curl -sf "http://$MOCK_ADDR/models" >/dev/null 2>&1 && break; sleep 0.1; done
+# Wait for the mock, but verify it is *ours* while waiting. Polling /models alone is
+# not enough: if the port is already taken by a leftover process, the new mock dies
+# on bind, the stray one answers the probe, and the whole suite then runs against a
+# fixture with the wrong flags — which surfaces as a handful of unrelated failures
+# rather than as "the mock never started". Checking the pid turns that into one
+# clear message.
+MOCK_UP=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+    echo "mockupstream exited during startup (is $MOCK_ADDR already in use?):" >&2
+    cat "$WORK/mock.log" >&2
+    exit 1
+  fi
+  if curl -sf "http://$MOCK_ADDR/models" >/dev/null 2>&1; then MOCK_UP=1; break; fi
+  sleep 0.1
+done
+[[ "$MOCK_UP" == "1" ]] || { echo "mockupstream never became reachable on $MOCK_ADDR" >&2; cat "$WORK/mock.log" >&2; exit 1; }
+
+# Check the pid was not enough: when the port is already taken the stray process can
+# answer the very first probe before our own mock has even tried to bind, so the
+# liveness check passes and the suite then runs against a fixture with different
+# flags. The failure mode is silent — every check either passes vacuously or blames
+# an unrelated feature. So assert the fixture's *behaviour* instead: the model this
+# suite configured to fail must actually fail. A stray mock has no -fail-model and
+# answers 200 here.
+FAIL_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"model":"mock/plain:free","messages":[{"role":"user","content":"hi"}]}' \
+  "http://$MOCK_ADDR/chat/completions")
+if [[ "$FAIL_CODE" != "429" ]]; then
+  echo "the server on $MOCK_ADDR is not this suite's fixture: mock/plain:free returned" \
+       "$FAIL_CODE, expected 429 (is the port taken by a leftover mockupstream?)" >&2
+  cat "$WORK/mock.log" >&2
+  exit 1
+fi
 
 cat > "$WORK/config.json" <<EOF
 {
@@ -110,6 +152,28 @@ DEGRADED=$(echo "$STATES" | python3 -c 'import sys,json;print(json.load(sys.stdi
 [[ "$AVAIL" -ge 3 && "$DEGRADED" -ge 1 ]]
 check "AT-3 probe verdicts" $? "available=$AVAIL degraded=$DEGRADED"
 
+# AT-7 must run before any other request that uses `auto`, and that placement is
+# load-bearing rather than cosmetic. The first 429 a model takes demotes it and
+# penalises its score, after which `auto` stops choosing it — so with a permanently
+# failing fixture, only the *first* `auto` request in the suite can observe the
+# failover. Placed after AT-4/AT-5/AT-6 it would pick a healthy candidate, get 200
+# on the first attempt, and assert nothing. This suite is already order-dependent
+# (AT-12 counts the tasks AT-9 created), so the constraint is stated here instead of
+# being rediscovered as a flaky test.
+section "AT-7  failover: a 429 on the first candidate falls through"
+# This asks for `auto`, not for the failing model by name. Naming a model now pins
+# the request to it (FR-5.10), and a pinned request has one candidate and nothing
+# to fail over to — so a test written the old way would be asserting the behaviour
+# this change deliberately removed.
+curl -sS -D "$WORK/h7" -o "$WORK/b7" -X POST -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions"
+CODE7=$(awk 'NR==1{print $2}' "$WORK/h7")
+ATT=$(grep -i '^x-gateway-attempts:' "$WORK/h7" | tr -d '\r' | cut -d' ' -f2)
+[[ "$CODE7" == "200" && "$ATT" -ge 2 ]]
+check "AT-7 failover on 429" $? "status=$CODE7 attempts=$ATT"
+
 section "AT-4/AT-5  OpenAI entry: non-streaming and incremental streaming"
 RESP=$(curl -sS -D "$WORK/h4" -o "$WORK/b4" -X POST -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
@@ -137,16 +201,6 @@ for ev in message_start content_block_start content_block_delta content_block_st
 done
 [[ "${FOUND:-1}" == "0" ]]
 check "AT-6 anthropic SSE sequence" $? "events=$(grep -c '^event:' "$WORK/b6")"
-
-section "AT-7  failover: a 429 on the first candidate falls through"
-curl -sS -D "$WORK/h7" -o "$WORK/b7" -X POST -H "Authorization: Bearer $KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":"hi"}]}' \
-  "$GW_URL/v1/chat/completions"
-CODE7=$(awk 'NR==1{print $2}' "$WORK/h7")
-ATT=$(grep -i '^x-gateway-attempts:' "$WORK/h7" | tr -d '\r' | cut -d' ' -f2)
-[[ "$CODE7" == "200" && "$ATT" -ge 2 ]]
-check "AT-7 failover on 429" $? "status=$CODE7 attempts=$ATT"
 
 section "AT-8  no usable model returns a structured error"
 EMPTY_CFG="$WORK/empty.json"
@@ -228,6 +282,69 @@ READY=$(curl -sS "$GW_URL/readyz" | python3 -c 'import sys,json;print(json.load(
 SERIES=$(curl -sS "$GW_URL/metrics" | grep -c '^gateway_')
 [[ "$HEALTH" == "200" && "$READY" == "True" && "$SERIES" -ge 10 ]]
 check "AT-14 health/ready/metrics" $? "health=$HEALTH ready=$READY series=$SERIES"
+
+section "AT-15 a named model is served as named, and a bad one is refused"
+# The model the request names must come back in the response header. This is the
+# assertion the old behaviour could not make: a substituted model also returned
+# 200, so "the client got what it asked for" was never actually checked.
+PIN_HDRS="$WORK/h15"
+PIN_CODE=$(curl -sS -D "$PIN_HDRS" -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock/beta:free","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions")
+PIN_MODEL=$(grep -i '^x-gateway-model:' "$PIN_HDRS" | tr -d '\r' | cut -d' ' -f2)
+[[ "$PIN_CODE" == "200" && "$PIN_MODEL" == "mock/beta:free" ]]
+check "AT-15a named model is served as named" $? "status=$PIN_CODE model=$PIN_MODEL"
+
+# A name that is not in the pool used to return 200 with an unrelated model. It
+# must now be a 404 the client can act on.
+GHOST_CODE=$(curl -sS -o "$WORK/b15b" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"vendor/does-not-exist:free","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions")
+GHOST_ERR=$(python3 -c 'import json;print(json.load(open("'"$WORK"'/b15b"))["error"].get("code",""))' 2>/dev/null)
+[[ "$GHOST_CODE" == "404" && "$GHOST_ERR" == "unknown_model" ]]
+check "AT-15b unknown model is a 404" $? "status=$GHOST_CODE code=$GHOST_ERR"
+
+# The retired virtual names must point at auto rather than read as a typo.
+OLD_CODE=$(curl -sS -o "$WORK/b15c" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"free:newest","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions")
+OLD_REPL=$(python3 -c 'import json;print(json.load(open("'"$WORK"'/b15c"))["error"].get("replacement",""))' 2>/dev/null)
+[[ "$OLD_CODE" == "503" && "$OLD_REPL" == "auto" ]]
+check "AT-15c retired virtual name names its replacement" $? "status=$OLD_CODE replacement=$OLD_REPL"
+
+# A model that exists and is healthy, but cannot do what was asked, must be a 400
+# naming the gap. This was the most dangerous shape of the old behaviour: the same
+# model answered 200 without tools and 200 with a *different* model when tools were
+# requested, so a client got a 200 and then failed at the tool call with nothing to
+# connect the two events.
+#
+# The fixture is mock/alpha:free, which is vision=false. It is deliberately not
+# mock/plain:free: that one is the permanently-429 model AT-7 needs, so a request
+# that reaches the upstream with it would 502 and the check would be measuring the
+# fixture, not the capability rule. The capability check runs before any upstream
+# call, which is why a 400 still works for a failing model — but the follow-up
+# request below would not.
+CAP_CODE=$(curl -sS -o "$WORK/b15d" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}]}' \
+  "$GW_URL/v1/chat/completions")
+CAP_MISSING=$(python3 -c 'import json;print(",".join(json.load(open("'"$WORK"'/b15d"))["error"].get("missing",[])))' 2>/dev/null)
+[[ "$CAP_CODE" == "400" && "$CAP_MISSING" == "vision" ]]
+check "AT-15d capability gap is a 400 naming it" $? "status=$CAP_CODE missing=$CAP_MISSING"
+
+# The same model without the requirement must still be served as itself, which is
+# what shows the rejection was about the requirement and not about the model.
+CAP_HDRS="$WORK/h15e"
+PLAIN_CODE=$(curl -sS -D "$CAP_HDRS" -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock/alpha:free","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions")
+PLAIN_MODEL=$(grep -i '^x-gateway-model:' "$CAP_HDRS" | tr -d '\r' | cut -d' ' -f2)
+[[ "$PLAIN_CODE" == "200" && "$PLAIN_MODEL" == "mock/alpha:free" ]]
+check "AT-15e same model without the requirement is served as itself" $? "status=$PLAIN_CODE model=$PLAIN_MODEL"
 
 section "summary"
 printf 'passed=%d failed=%d skipped=%d\n' "$PASS" "$FAIL" "$SKIP"

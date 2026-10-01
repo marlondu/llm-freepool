@@ -2,23 +2,31 @@ package router
 
 import "strings"
 
-// Virtual models are the built-in routing names: instead of naming a real model,
-// a client hands the gateway a policy and the gateway picks the entry (FR-4.7).
+// The gateway's virtual-model vocabulary.
 //
-// They live in one place on purpose. The same vocabulary is used to interpret an
-// incoming request and to advertise choices on GET /v1/models; two copies would
-// drift, and the drift would be silent — the gateway would happily accept a name
-// it does not advertise, or advertise a name it cannot route. Both failure modes
-// look like "the client is broken".
-const (
-	// VirtualAuto applies the configured default policy, which is
-	// newest-available-free-first (FR-5.1).
-	VirtualAuto = "auto"
-	// VirtualFree restricts candidates to free models, preferring the newest.
-	VirtualFree = "free"
-	// VirtualNewest is the newest-first policy spelled out.
-	VirtualNewest = "free:newest"
-)
+// There is exactly one name, `auto`, and it means "apply the configured default
+// policy" — newest available free model first (FR-5.1). An empty name counts as
+// the same thing, because a client that omits `model` is asking for the default.
+//
+// Earlier builds also advertised `free` and `free:newest`. They were **not**
+// different policies: IsVirtual returned the same candidate set for all three, and
+// the free-only filter came from the *configuration* (Policy.OnlyFree), never from
+// the requested name. FR-4.7 claimed `free` meant "only free and available" and
+// that distinction was never implemented. Collapsing the three names into one
+// states what the code actually did, and leaves clients one unambiguous way to ask
+// for routing.
+const VirtualAuto = "auto"
+
+// removedVirtualNames maps a name that used to be virtual to its replacement.
+//
+// They are kept as data rather than deleted outright because a client that had
+// `free` or `free:newest` configured is not broken by anything the gateway did —
+// it needs to be told, and "no such model" would read as a typo rather than as a
+// rename. See internal/gateway/server.go for the error this produces.
+var removedVirtualNames = map[string]string{
+	"free":        VirtualAuto,
+	"free:newest": VirtualAuto,
+}
 
 // VirtualModel describes one built-in routing name.
 type VirtualModel struct {
@@ -30,22 +38,14 @@ type VirtualModel struct {
 }
 
 // VirtualModels returns the built-in virtual models in the order they should be
-// advertised: the default policy first, then the two spellings that pin it down.
+// advertised.
 //
 // The list is a copy, so a caller cannot mutate the package-level table.
 func VirtualModels() []VirtualModel {
 	return []VirtualModel{
 		{
 			ID:          VirtualAuto,
-			Description: "gateway default: newest available free model (auto-selected per request)",
-		},
-		{
-			ID:          VirtualNewest,
-			Description: "newest available free model",
-		},
-		{
-			ID:          VirtualFree,
-			Description: "any available free model, newest preferred",
+			Description: "gateway default: newest available free model, auto-selected per request",
 		},
 	}
 }
@@ -56,10 +56,15 @@ func VirtualModels() []VirtualModel {
 // which is the same thing "auto" asks for explicitly. It is not advertised in
 // the model list, because a client cannot select a name it does not send.
 func IsVirtual(name string) bool {
-	switch strings.TrimSpace(name) {
-	case "", VirtualAuto, VirtualFree, VirtualNewest:
-		return true
-	default:
-		return false
-	}
+	return strings.TrimSpace(name) == "" || strings.TrimSpace(name) == VirtualAuto
+}
+
+// RemovedVirtual reports whether name was a virtual model in an earlier build and
+// returns what to use instead.
+//
+// This is separate from IsVirtual on purpose: a removed name must produce an error
+// naming its replacement, while a virtual name routes.
+func RemovedVirtual(name string) (replacement string, removed bool) {
+	replacement, removed = removedVirtualNames[strings.TrimSpace(name)]
+	return replacement, removed
 }

@@ -142,9 +142,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requirements := req.requirements()
-	cands, ok := filterByKey(s.Router.Candidates(requirements, req.Model), r)
+	cands, err := s.Router.Candidates(requirements, req.Model)
+	if err != nil {
+		// A concrete model that cannot be served is answered here rather than
+		// substituted (FR-5.10). Before this, every one of these cases returned 200
+		// with some other model and no signal to the client.
+		if u, ok := asUnavailable(err); ok {
+			s.Log.Warn("requested model unavailable",
+				"protocol", "openai", "model", u.Model, "kind", int(u.Kind), "reason", u.Error())
+			writeModelUnavailable(w, u)
+			return
+		}
+		s.Log.Error("routing failed", "protocol", "openai", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
+		return
+	}
+	cands, ok := filterByKey(cands, r)
 	if len(cands) == 0 {
-		if !ok && len(req.Model) >= 0 && s.keyScopeExcluded(r, requirements, req.Model) {
+		if !ok && s.keyScopeExcluded(r, requirements, req.Model) {
 			writeKeyScopeError(w, r)
 			return
 		}
@@ -243,7 +258,19 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requirements := anthropicRequirements(req)
-	cands, ok := filterByKey(s.Router.Candidates(requirements, req.Model), r)
+	cands, err := s.Router.Candidates(requirements, req.Model)
+	if err != nil {
+		if u, ok := asUnavailable(err); ok {
+			s.Log.Warn("requested model unavailable",
+				"protocol", "anthropic", "model", u.Model, "kind", int(u.Kind), "reason", u.Error())
+			writeAnthropicModelUnavailable(w, u)
+			return
+		}
+		s.Log.Error("routing failed", "protocol", "anthropic", "error", err)
+		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
+		return
+	}
+	cands, ok := filterByKey(cands, r)
 	if len(cands) == 0 {
 		if !ok && s.keyScopeExcluded(r, requirements, req.Model) {
 			writeKeyScopeError(w, r)
@@ -562,7 +589,12 @@ func (s *Server) keyScopeExcluded(r *http.Request, requirements router.Requireme
 	if !ok || len(key.ModelAllowlist) == 0 {
 		return false
 	}
-	return len(s.Router.Candidates(requirements, requested)) > 0
+	// A router error means the router already has an answer — the model does not
+	// exist, is quarantined, or cannot do what was asked. That is not a key-scope
+	// problem, and reporting it as one would replace a precise error with "your key
+	// is not allowed to use any model", which is both wrong and unactionable.
+	cands, err := s.Router.Candidates(requirements, requested)
+	return err == nil && len(cands) > 0
 }
 
 // writeKeyScopeError explains that the key's allowlist excluded every candidate.

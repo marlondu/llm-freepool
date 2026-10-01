@@ -22,6 +22,12 @@ func withSource(id string) entryOpt      { return func(e *pool.Entry) { e.Source
 func withState(s pool.State) entryOpt    { return func(e *pool.Entry) { e.State = s } }
 func withStats(s pool.Stats) entryOpt    { return func(e *pool.Entry) { e.Stats = s } }
 
+// withCreatedState composes the two attributes that decide whether an entry is
+// routable, for the map form that holds a single entryOpt.
+func withCreatedState(created int64, s pool.State) entryOpt {
+	return func(e *pool.Entry) { e.Created, e.State = created, s }
+}
+
 func buildPool(t *testing.T, specs map[string][]entryOpt) *pool.Pool {
 	t.Helper()
 	p := pool.New()
@@ -50,7 +56,14 @@ func newRouter(p *pool.Pool, weights Weights) *Router {
 	return New(Options{Pool: p, Weights: weights, Now: func() time.Time { return testNow }})
 }
 
-func order(cands []Candidate) []string {
+// order renders a candidate list as model ids.
+//
+// It takes the error as a trailing variadic so the many virtual-path tests can
+// pass Candidates' result straight through. Discarding it is safe *for those
+// tests only*: the virtual path never returns an error, which is the property
+// TestVirtualNamesRoute asserts. Tests that exercise the concrete-model path call
+// Candidates directly so they can assert on the *UnavailableError.
+func order(cands []Candidate, _ ...error) []string {
 	out := make([]string, len(cands))
 	for i, c := range cands {
 		out[i] = c.Entry.ModelID
@@ -279,29 +292,87 @@ func TestUnhealthySourceIsAvoided(t *testing.T) {
 	}
 }
 
-func TestRequestedModelIsPromoted(t *testing.T) {
+// TestConcreteModelIsPinnedToItsOwnName is the FR-5.10 behaviour that replaced
+// "promote the requested model and keep the rest as fallbacks".
+//
+// The deleted test asserted the opposite — that the other models stayed in the list
+// as fallbacks. That behaviour is what this change removes: a client that asked
+// for one model and silently received another had no way to notice.
+func TestConcreteModelIsPinnedToItsOwnName(t *testing.T) {
 	p := buildPool(t, map[string][]entryOpt{
 		"newest": {withCreated(3000)},
 		"picked": {withCreated(1000)},
 	})
 	r := newRouter(p, DefaultWeights())
 
-	got := order(r.Candidates(Requirements{}, "picked"))
-	if got[0] != "picked" {
-		t.Fatalf("order = %v, want the requested model first", got)
+	cands, err := r.Candidates(Requirements{}, "picked")
+	if err != nil {
+		t.Fatalf("Candidates = %v, want the requested model served", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("order = %v, want the others kept as fallbacks", got)
+	if got := order(cands); len(got) != 1 || got[0] != "picked" {
+		t.Fatalf("candidates = %v, want only the requested model", got)
 	}
+}
 
-	// An unknown request falls back to scoring.
-	if got := order(r.Candidates(Requirements{}, "vendor/unknown")); got[0] != "newest" {
-		t.Fatalf("order = %v, want the scored order for an unknown model", got)
+// TestConcreteModelWithNoPoolEntryIsAnError covers the case that used to return
+// HTTP 200 with an unrelated model: a name that is not in the pool at all.
+func TestConcreteModelWithNoPoolEntryIsAnError(t *testing.T) {
+	p := buildPool(t, map[string][]entryOpt{"newest": {withCreated(3000)}})
+	r := newRouter(p, DefaultWeights())
+
+	_, err := r.Candidates(Requirements{}, "vendor/unknown")
+	u, ok := err.(*UnavailableError)
+	if !ok {
+		t.Fatalf("err = %v (%T), want *UnavailableError", err, err)
 	}
-	// Aliases are not model names.
-	for _, alias := range []string{"auto", "free", "free:newest", ""} {
-		if got := order(r.Candidates(Requirements{}, alias)); got[0] != "newest" {
-			t.Fatalf("alias %q order = %v, want the scored order", alias, got)
+	if u.Kind != UnknownName {
+		t.Fatalf("Kind = %v, want UnknownName", u.Kind)
+	}
+	if u.Model != "vendor/unknown" {
+		t.Errorf("Model = %q, want the requested name", u.Model)
+	}
+}
+
+// TestVirtualNamesRoute is the regression guard for "auto is unchanged": it
+// asserts the scored order, which is what the virtual path has always done.
+func TestVirtualNamesRoute(t *testing.T) {
+	p := buildPool(t, map[string][]entryOpt{
+		"newest": {withCreated(3000)},
+		"old":    {withCreated(1000)},
+	})
+	r := newRouter(p, DefaultWeights())
+
+	for _, name := range []string{"auto", ""} {
+		cands, err := r.Candidates(Requirements{}, name)
+		if err != nil {
+			t.Fatalf("name %q: err = %v, want the scored order", name, err)
+		}
+		got := order(cands)
+		want := []string{"newest", "old"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("name %q order = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// TestRemovedVirtualNamesError covers the rename. It matters because a client
+// configured with "free" is not broken by anything the gateway did, and telling it
+// "no such model" would read as a typo.
+func TestRemovedVirtualNamesError(t *testing.T) {
+	p := buildPool(t, map[string][]entryOpt{"m": {withCreated(1000)}})
+	r := newRouter(p, DefaultWeights())
+
+	for _, name := range []string{"free", "free:newest"} {
+		_, err := r.Candidates(Requirements{}, name)
+		u, ok := err.(*UnavailableError)
+		if !ok {
+			t.Fatalf("name %q: err = %v (%T), want *UnavailableError", name, err, err)
+		}
+		if u.Kind != NameRemoved {
+			t.Errorf("name %q: Kind = %v, want NameRemoved", name, u.Kind)
+		}
+		if u.Replacement != VirtualAuto {
+			t.Errorf("name %q: Replacement = %q, want %q", name, u.Replacement, VirtualAuto)
 		}
 	}
 }
@@ -309,7 +380,10 @@ func TestRequestedModelIsPromoted(t *testing.T) {
 func TestScoreDetailIsRecorded(t *testing.T) {
 	p := buildPool(t, map[string][]entryOpt{"m": {withCreated(1000)}})
 	r := newRouter(p, DefaultWeights())
-	cands := r.Candidates(Requirements{}, "")
+	cands, err := r.Candidates(Requirements{}, "")
+	if err != nil {
+		t.Fatalf("Candidates = %v", err)
+	}
 	if len(cands) != 1 {
 		t.Fatalf("candidates = %v", cands)
 	}
@@ -322,7 +396,112 @@ func TestScoreDetailIsRecorded(t *testing.T) {
 
 func TestEmptyPoolReturnsNothing(t *testing.T) {
 	r := newRouter(pool.New(), DefaultWeights())
-	if got := r.Candidates(Requirements{}, "auto"); len(got) != 0 {
-		t.Fatalf("candidates = %v, want none", got)
+	if got, err := r.Candidates(Requirements{}, "auto"); err != nil || len(got) != 0 {
+		t.Fatalf("candidates = %v, err = %v, want none", got, err)
+	}
+}
+
+// buildSameModelPool constructs the one shape buildPool cannot express: the same
+// ModelID served by two upstreams. The pool is keyed by source::model, so this is
+// a legitimate pair, not a duplicate.
+func buildSameModelPool(t *testing.T, modelID string, opts map[string]entryOpt) *pool.Pool {
+	t.Helper()
+	p := pool.New()
+	for srcID, opt := range opts {
+		e := pool.Entry{
+			Source:        pool.Source{ID: srcID},
+			ModelID:       modelID,
+			Canonical:     strings.TrimSuffix(modelID, ":free"),
+			IsFree:        true,
+			State:         pool.StateAvailable,
+			Created:       1000,
+			ContextLength: 131072,
+		}
+		e.ID = pool.EntryID(srcID, modelID)
+		opt(&e)
+		p.Upsert(e)
+	}
+	return p
+}
+
+// TestSameModelOnTwoSourcesOffersBoth is the reason the pinned path keeps a
+// candidate list at all instead of resolving to one entry: two upstreams serving
+// the same model are interchangeable to the client, so the request may fail over
+// between them — but only between them.
+func TestSameModelOnTwoSourcesOffersBoth(t *testing.T) {
+	p := buildSameModelPool(t, "vendor/model:free", map[string]entryOpt{
+		"alpha": withCreated(1000),
+		"beta":  withCreated(2000),
+	})
+	r := newRouter(p, DefaultWeights())
+
+	cands, err := r.Candidates(Requirements{}, "vendor/model:free")
+	if err != nil {
+		t.Fatalf("Candidates = %v, want the requested model served", err)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("candidates = %v, want both sources offering the same model", order(cands))
+	}
+	// Newest first, same as any other ranking (D24: the pinned path reuses the
+	// scored order rather than inventing a new one).
+	if cands[0].Entry.Source.ID != "beta" {
+		t.Errorf("first candidate source = %q, want beta (newest)", cands[0].Entry.Source.ID)
+	}
+}
+
+// TestOneSourceQuarantinedStillRoutesOnTheOther is the partial-availability case,
+// and the reason the pinned path checks routability per entry instead of rejecting
+// the model outright. Rejecting here would take down a healthy upstream's model
+// because an unrelated one was sick.
+func TestOneSourceQuarantinedStillRoutesOnTheOther(t *testing.T) {
+	p := buildSameModelPool(t, "vendor/model:free", map[string]entryOpt{
+		"healthy": withCreated(2000),
+		"sick":    withCreatedState(1000, pool.StateQuarantined),
+	})
+	r := newRouter(p, DefaultWeights())
+
+	cands, err := r.Candidates(Requirements{}, "vendor/model:free")
+	if err != nil {
+		t.Fatalf("Candidates = %v, want the healthy source to serve it", err)
+	}
+	if len(cands) != 1 || cands[0].Entry.Source.ID != "healthy" {
+		t.Fatalf("candidates = %v, want only the healthy source", cands)
+	}
+}
+
+// TestCanonicalIsNotMatched pins D22: only the exact ModelID is honoured. The
+// Canonical slug is not in GET /v1/models, so a client cannot discover it, and
+// honouring it would make "the same model name" ambiguous — one slug would match
+// both the ":free" and the non-":free" entry of the same model.
+func TestCanonicalIsNotMatched(t *testing.T) {
+	p := buildPool(t, map[string][]entryOpt{
+		"vendor/model:free": {withCreated(1000)},
+	})
+	r := newRouter(p, DefaultWeights())
+
+	_, err := r.Candidates(Requirements{}, "vendor/model")
+	u, ok := err.(*UnavailableError)
+	if !ok {
+		t.Fatalf("err = %v (%T), want *UnavailableError", err, err)
+	}
+	if u.Kind != UnknownName {
+		t.Errorf("Kind = %v, want UnknownName: the canonical slug is not a requestable name", u.Kind)
+	}
+}
+
+// TestPinnedRequestIsTrimmed covers whitespace tolerance, which the virtual path
+// has always had: a client that sends " auto " means auto.
+func TestPinnedRequestIsTrimmed(t *testing.T) {
+	p := buildPool(t, map[string][]entryOpt{"m": {withCreated(1000)}})
+	r := newRouter(p, DefaultWeights())
+
+	for _, name := range []string{"m", " m "} {
+		cands, err := r.Candidates(Requirements{}, name)
+		if err != nil {
+			t.Fatalf("name %q: err = %v, want it served", name, err)
+		}
+		if len(cands) != 1 {
+			t.Fatalf("name %q: candidates = %v, want one", name, order(cands))
+		}
 	}
 }

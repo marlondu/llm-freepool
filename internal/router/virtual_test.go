@@ -24,9 +24,38 @@ func TestVirtualModelsMatchWhatTheRouterAccepts(t *testing.T) {
 // a request that omits "model" gets the default policy, the same thing "auto"
 // asks for.
 func TestIsVirtualAcceptsOmittedModel(t *testing.T) {
-	for _, name := range []string{"", "   ", VirtualAuto, VirtualFree, VirtualNewest, " auto "} {
+	for _, name := range []string{"", "   ", VirtualAuto, " auto "} {
 		if !IsVirtual(name) {
 			t.Errorf("IsVirtual(%q) = false, want true", name)
+		}
+	}
+}
+
+// TestRemovedVirtualNamesAreNotVirtual pins the boundary between the two
+// predicates. A removed name must NOT satisfy IsVirtual — it has to reach the
+// router and come back as an error carrying its replacement, not be silently
+// routed to something else.
+func TestRemovedVirtualNamesAreNotVirtual(t *testing.T) {
+	for _, name := range []string{"free", "free:newest", " free "} {
+		if IsVirtual(name) {
+			t.Errorf("IsVirtual(%q) = true, want false: a removed name must produce an error", name)
+		}
+		replacement, removed := RemovedVirtual(name)
+		if !removed {
+			t.Errorf("RemovedVirtual(%q) = false, want true", name)
+		}
+		if replacement != VirtualAuto {
+			t.Errorf("RemovedVirtual(%q) replacement = %q, want %q", name, replacement, VirtualAuto)
+		}
+	}
+}
+
+// TestRemovedVirtualIgnoresRealNames keeps the rename table from swallowing a
+// real model that happens to look like an old alias.
+func TestRemovedVirtualIgnoresRealNames(t *testing.T) {
+	for _, name := range []string{"openrouter/free", "qwen/qwen3.8-27b:free", "free:oldest"} {
+		if _, removed := RemovedVirtual(name); removed {
+			t.Errorf("RemovedVirtual(%q) = true, want false", name)
 		}
 	}
 }

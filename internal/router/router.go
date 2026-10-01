@@ -137,13 +137,42 @@ func (r *Router) Update(mutate func(*Options)) {
 	r.opts = normalise(r.opts)
 }
 
-// Candidates returns the ordered candidate list for a request.
-func (r *Router) Candidates(req Requirements, requested string) []Candidate {
+// Candidates returns the ordered candidate list for a request, or an
+// *UnavailableError when the request named a specific model that cannot be served.
+//
+// Two paths, and the difference between them is the whole point (FR-5.10):
+//
+//   - A **virtual** name (`auto`, or an omitted one) asks for a policy. The full
+//     pool is scored and the best entry wins, exactly as before.
+//
+//   - A **concrete** name asks for a model. The candidate list is narrowed to the
+//     entries with that exact ModelID — the same model on a different upstream, and
+//     nothing else. If none can serve the request, this returns an error rather
+//     than substituting a different model.
+//
+// The second path exists because the first one was answering a question nobody
+// asked. A client that configured `vendor/model-x` and got `vendor/model-y` back,
+// with HTTP 200 and no signal, has no way to notice: the substitution is invisible
+// from the client's side. The worst measured instance was a request for a
+// tool-capable model that was served a model without tool support, again 200.
+func (r *Router) Candidates(req Requirements, requested string) ([]Candidate, error) {
 	opts := r.Options()
 	if opts.Pool == nil {
-		return nil
+		return nil, nil
 	}
 	now := r.clock()
+
+	if replacement, removed := RemovedVirtual(requested); removed {
+		return nil, &UnavailableError{
+			Kind:        NameRemoved,
+			Model:       strings.TrimSpace(requested),
+			Replacement: replacement,
+		}
+	}
+
+	if !IsVirtual(requested) {
+		return r.candidatesForModel(req, strings.TrimSpace(requested), now, opts)
+	}
 
 	entries := opts.Pool.Candidates(pool.SelectOptions{
 		OnlyFree:          opts.OnlyFree,
@@ -154,7 +183,7 @@ func (r *Router) Candidates(req Requirements, requested string) []Candidate {
 		IncludeUnverified: opts.IncludeUnverified,
 	})
 	if len(entries) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	entries, breakerNotes := r.applyBreakers(entries, now, opts)
@@ -176,7 +205,102 @@ func (r *Router) Candidates(req Requirements, requested string) []Candidate {
 		out = append(out, Candidate{Entry: e, Score: score, Detail: detail})
 	}
 
-	// Pinned entries keep their precedence; everything else is ranked by score.
+	sortEntries(out)
+
+	return out, nil
+}
+
+// candidatesForModel implements the concrete-model path: narrow to the entries
+// that carry the requested name, and say precisely why if none of them can serve.
+//
+// The order of the checks is the order of how actionable each answer is for the
+// caller, and it deliberately runs *before* the breaker filter: "that model is
+// quarantined until 14:32" is more useful than "we tried it and got a 502".
+func (r *Router) candidatesForModel(req Requirements, requested string, now time.Time, opts Options) ([]Candidate, error) {
+	matches := opts.Pool.ByModelID(requested)
+	if len(matches) == 0 {
+		return nil, &UnavailableError{Kind: UnknownName, Model: requested}
+	}
+
+	capable := make([]pool.Entry, 0, len(matches))
+	missing := map[string]bool{}
+	for _, e := range matches {
+		var absent []string
+		if req.NeedTools && !e.Tools {
+			absent = append(absent, "tools")
+		}
+		if req.NeedVision && !e.Vision {
+			absent = append(absent, "vision")
+		}
+		if req.NeedJSON && !e.JSON {
+			absent = append(absent, "json")
+		}
+		if req.RequiredContext > 0 && e.ContextLength > 0 && e.ContextLength < req.RequiredContext {
+			absent = append(absent, "context")
+		}
+		if len(absent) > 0 {
+			for _, a := range absent {
+				missing[a] = true
+			}
+			continue
+		}
+		capable = append(capable, e)
+	}
+	if len(capable) == 0 {
+		return nil, &UnavailableError{Kind: LacksCapability, Model: requested, Missing: sortedKeys(missing)}
+	}
+
+	routable := make([]pool.Entry, 0, len(capable))
+	states := make([]StateInfo, 0, len(capable))
+	for _, e := range capable {
+		if e.State.Routable() && !e.Manual.Disabled && !e.Source.Disabled {
+			routable = append(routable, e)
+			continue
+		}
+		states = append(states, StateInfo{
+			Source: e.Source.ID,
+			State:  e.State,
+			Reason: e.StateReason,
+			// A disabled *state* counts as "an operator turned it off" just as much
+			// as the manual flag does, and the gateway maps that to 409 rather than
+			// 503. Leaving it out would report a deliberate decision as a transient
+			// condition and tell the client to retry something that will not change.
+			Disabled: e.Manual.Disabled || e.Source.Disabled || e.State == pool.StateDisabled,
+		})
+	}
+	if len(routable) == 0 {
+		return nil, &UnavailableError{Kind: NotRoutable, Model: requested, States: states, RetryAfter: backoffHint(capable, now)}
+	}
+
+	// From here the request is a normal one that happens to have a short candidate
+	// list: breakers, scoring and the attempt budget all behave as they do for a
+	// virtual request.
+	kept, breakerNotes := r.applyBreakers(routable, now, opts)
+
+	ctx := scoreContext{
+		weights:         opts.Weights,
+		requiredContext: req.RequiredContext,
+		now:             now,
+		entries:         kept,
+	}
+	ctx.observe()
+
+	out := make([]Candidate, 0, len(kept))
+	for _, e := range kept {
+		score, detail := ctx.score(e)
+		if note, ok := breakerNotes[e.ID]; ok {
+			detail = note + " " + detail
+		}
+		out = append(out, Candidate{Entry: e, Score: score, Detail: detail})
+	}
+	sortEntries(out)
+	return out, nil
+}
+
+// sortEntries orders candidates: operator pins first, then score, then newest.
+// Shared by both paths so a pinned model on two upstreams is chosen by the same
+// rules a virtual request would use.
+func sortEntries(out []Candidate) {
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Entry.Manual.Pinned != b.Entry.Manual.Pinned {
@@ -190,30 +314,51 @@ func (r *Router) Candidates(req Requirements, requested string) []Candidate {
 		}
 		return a.Entry.ID < b.Entry.ID
 	})
-
-	return r.promoteRequested(out, requested)
 }
 
-// promoteRequested floats an explicitly requested model to the front, keeping
-// the scored order behind it as fallbacks (FR-4.7).
-func (r *Router) promoteRequested(cands []Candidate, requested string) []Candidate {
-	requested = strings.TrimSpace(requested)
-	// A virtual model asks for a policy, not for an entry, so the scored order
-	// already is the answer. See virtual.go for the vocabulary.
-	if IsVirtual(requested) {
-		return cands
-	}
-
-	matches := make([]Candidate, 0, len(cands))
-	rest := make([]Candidate, 0, len(cands))
-	for _, c := range cands {
-		if c.Entry.ModelID == requested || c.Entry.Canonical == requested {
-			matches = append(matches, c)
+// backoffHint reports when the prober will next look at the entries that
+// blocked the request, so the caller can say "ask again in a bit" instead of
+// "this will never work".
+//
+// It is deliberately Health.NextProbeAt and not the backoff schedule: that field
+// is the moment the entry is scheduled to be re-evaluated, which is the only
+// honest answer available. It is a hint about *when we will check*, not a promise
+// that the model will be available then — a quarantined entry can fail its next
+// probe and go straight back to a longer backoff.
+//
+// A manually disabled entry has no scheduled probe, so it yields zero, and the
+// gateway reports "retrying will not help" rather than a delay that never arrives.
+func backoffHint(entries []pool.Entry, now time.Time) time.Duration {
+	var soonest time.Time
+	for _, e := range entries {
+		// A disabled entry is skipped even though it has a scheduled probe. The
+		// probe cannot make it routable while it is switched off, so offering a
+		// delay would contradict the same response's "retrying will not help" and
+		// teach the client to wait for something that never arrives.
+		if e.Manual.Disabled || e.Source.Disabled || e.State == pool.StateDisabled {
 			continue
 		}
-		rest = append(rest, c)
+		next := e.Health.NextProbeAt
+		if next.IsZero() || !next.After(now) {
+			continue
+		}
+		if soonest.IsZero() || next.Before(soonest) {
+			soonest = next
+		}
 	}
-	return append(matches, rest...)
+	if soonest.IsZero() {
+		return 0
+	}
+	return soonest.Sub(now)
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // applyBreakers drops entries whose breaker is open, unless that would leave
