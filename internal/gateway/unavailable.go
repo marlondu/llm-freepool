@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/routes"
 )
 
 // writeModelUnavailable turns a router.UnavailableError into the response a
@@ -144,4 +146,55 @@ func asUnavailable(err error) (*router.UnavailableError, bool) {
 // client sees one contract regardless of which endpoint it called.
 func writeAnthropicModelUnavailable(w http.ResponseWriter, err *router.UnavailableError) {
 	writeAnthropicError(w, unavailableStatus(err), unavailableCode(err), unavailableMessage(err))
+}
+
+// unavailableKindName is the wire spelling of a router.UnavailableKind, used as the
+// trace's `unavailable` field.
+//
+// It is a switch rather than a cast because UnavailableKind is an int enum: casting
+// would put "2" in the trace, which tells an operator reading the console nothing.
+// The names are also the error `code`s the client already sees, so a trace row and
+// a client-side error can be matched by eye.
+func unavailableKindName(kind router.UnavailableKind) string {
+	switch kind {
+	case router.UnknownName:
+		return "unknown_model"
+	case router.LacksCapability:
+		return "model_lacks_capability"
+	case router.NotRoutable:
+		return "model_unavailable"
+	case router.NameRemoved:
+		return "model_name_removed"
+	default:
+		return "model_unavailable"
+	}
+}
+
+// recordRefused writes a refused request to the trace and the request metrics
+// without billing the key.
+//
+// Without this the console could not see these requests at all, which is a
+// particular loss for the 503/409 kinds: a client stuck on a quarantined or
+// disabled model would produce no trace row, no attempt count and no status, and
+// the only evidence it ever existed was the client's own error log. The decision to
+// refuse is a routing outcome, so it belongs in the routing trace next to every
+// other one.
+func (s *Server) recordRefused(r *http.Request, protocol, requested string, stream bool, started time.Time, err *router.UnavailableError) {
+	decision := routes.Decision{
+		ID:             requestIDFrom(r.Context()),
+		At:             started,
+		Protocol:       protocol,
+		RequestedModel: requested,
+		Stream:         stream,
+		// No Chosen and no Candidates: nothing was tried. Leaving them empty is the
+		// honest record — a synthetic candidate list would suggest the gateway had
+		// options and gave up.
+		Status:      unavailableStatus(err),
+		LatencyMS:   s.clock().Sub(started).Milliseconds(),
+		Unavailable: unavailableKindName(err.Kind),
+	}
+	if key, ok := auth.KeyFrom(r.Context()); ok {
+		decision.KeyID = key.ID
+	}
+	s.recordDecision(decision)
 }

@@ -152,7 +152,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 		decision.Bytes = chosen.bytes
 		decision.LatencyMS = chosen.latencyMS
 		decision.TTFTMS = chosen.ttftMS
-		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, chosen, false)
+		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, chosen)
 		return
 	}
 
@@ -170,7 +170,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 
 	decision.Status = status
 	decision.LatencyMS = s.clock().Sub(started).Milliseconds()
-	s.finishRequest(r, decision, spec.bodyBytes, commitResult{}, true)
+	s.finishRequest(r, decision, spec.bodyBytes, commitResult{})
 }
 
 // commitResult carries what commit measured, for the route log and the key's
@@ -252,9 +252,17 @@ func (s *Server) commit(w http.ResponseWriter, resp *http.Response, cand pool.En
 		usageTokens: usageTokens, usageKnown: usageKnown}
 }
 
-// finishRequest records the route decision, charges the client key and updates
-// metrics (FR-10.1, FR-11.2, FR-11.4).
-func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, usage commitResult, failed bool) {
+// recordDecision writes the route decision to the trace and updates request
+// metrics, without touching key billing.
+//
+// It is separate from finishRequest because "recorded" and "charged" are genuinely
+// different questions. A request the router refused never reached an upstream, so it
+// consumed no model tokens; billing it the byte-based estimate would invent usage
+// out of nothing and inflate exactly the counters an operator watches to decide
+// whether a key is healthy. The decision still belongs in the trace, and the status
+// still belongs in the metrics — a client hammering a quarantined model has to be
+// visible somewhere, and it is not the bill.
+func (s *Server) recordDecision(decision routes.Decision) {
 	if s.RouteLog != nil {
 		s.RouteLog.Record(decision)
 	}
@@ -262,6 +270,12 @@ func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalB
 		s.Metrics.ObserveRequest(decision.Protocol, decision.Status,
 			float64(decision.LatencyMS)/1000.0)
 	}
+}
+
+// finishRequest records the route decision, charges the client key and updates
+// metrics (FR-10.1, FR-11.2, FR-11.4).
+func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, usage commitResult) {
+	s.recordDecision(decision)
 	if s.Keys != nil {
 		if key, ok := auth.KeyFrom(r.Context()); ok {
 			// Prefer what the upstream reported. The byte-based estimate exists
@@ -279,9 +293,6 @@ func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalB
 				s.Keys.Charge(key.ID, int64(estimateTokens(int(totalBytes))), true, s.clock())
 			}
 		}
-	}
-	if failed {
-		return
 	}
 }
 

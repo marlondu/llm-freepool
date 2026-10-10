@@ -43,6 +43,23 @@ type Decision struct {
 	Bytes          int64       `json:"bytes,omitempty"`
 	LatencyMS      int64       `json:"latency_ms,omitempty"`
 	TTFTMS         int64       `json:"ttft_ms,omitempty"`
+
+	// Unavailable names the router.UnavailableKind when the router refused the
+	// request rather than substituting a model (FR-5.10): "unknown_model",
+	// "model_lacks_capability", "model_disabled", "model_unavailable",
+	// "model_name_removed".
+	//
+	// It is recorded because without it the trace shows a bare 404 or 503 that is
+	// indistinguishable from a dozen other causes — the console cannot answer "why
+	// was this request refused", which is the one question an operator has when a
+	// pinned model starts failing.
+	//
+	// Only this fixed vocabulary goes in, never the human-readable message and never
+	// the per-source StateReason. Both are derived from upstream probe text, which
+	// is unbounded and outside our control; the reason a client was refused is
+	// already spelled out in the response it received. This is the same reasoning
+	// that keeps request and response bodies out of the trace (FR-10.3).
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // Log is a fixed-size ring of decisions indexable by request id.

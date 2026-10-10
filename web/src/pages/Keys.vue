@@ -60,7 +60,7 @@ const columns = computed(() => {
     { key: 'allow',    label: '白名单' },
     { key: 'rpm',      label: 'RPM',    align: 'right' },
     { key: 'cap',      label: '日上限', align: 'right' },
-    { key: 'requests', label: '今日请求', align: 'right' },
+    { key: 'requests', label: '今日请求', align: 'right', html: true },
     { key: 'tokens',   label: '今日 tokens', align: 'right' },
     { key: 'expires',  label: '过期' },
     { key: 'lastUsed', label: '最近使用' },
@@ -96,7 +96,12 @@ const rows = computed(() => {
         : '全部',
       rpm: k.rpm_limit || '—',
       cap: k.daily_token_cap || '—',
-      requests: (k.usage && k.usage.requests) || 0,
+      // 表头写的是「今日」，而服务端的计数是惰性翻日的：只有在下一个请求到来时才
+      // 重置到新的一天。所以一个安静的网关上，这个数字可能属于几天前——把 day 显示
+      // 出来，读者才能判断表头说的是不是真话。Users.vue 的「今日用量」已经这么做了，
+      // 两处必须一致，否则同一份数据在两个页面上给出不同的可信度。
+      requests: `${(k.usage && k.usage.requests) || 0}` +
+        (k.usage && k.usage.day ? ` <span class="muted-inline">${esc(k.usage.day)}</span>` : ''),
       tokens: (k.usage && k.usage.tokens) || 0,
       expires: k.expires_at ? fmtTime(k.expires_at) : '永久',
       lastUsed: fmtTime(k.last_used_at),

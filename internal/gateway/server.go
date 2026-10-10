@@ -150,6 +150,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if u, ok := asUnavailable(err); ok {
 			s.Log.Warn("requested model unavailable",
 				"protocol", "openai", "model", u.Model, "kind", int(u.Kind), "reason", u.Error())
+			s.recordRefused(r, "openai", req.Model, req.Stream, s.clock(), u)
 			writeModelUnavailable(w, u)
 			return
 		}
@@ -263,6 +264,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		if u, ok := asUnavailable(err); ok {
 			s.Log.Warn("requested model unavailable",
 				"protocol", "anthropic", "model", u.Model, "kind", int(u.Kind), "reason", u.Error())
+			s.recordRefused(r, "anthropic", req.Model, req.Stream, s.clock(), u)
 			writeAnthropicModelUnavailable(w, u)
 			return
 		}

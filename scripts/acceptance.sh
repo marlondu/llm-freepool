@@ -346,6 +346,31 @@ PLAIN_MODEL=$(grep -i '^x-gateway-model:' "$CAP_HDRS" | tr -d '\r' | cut -d' ' -
 [[ "$PLAIN_CODE" == "200" && "$PLAIN_MODEL" == "mock/alpha:free" ]]
 check "AT-15e same model without the requirement is served as itself" $? "status=$PLAIN_CODE model=$PLAIN_MODEL"
 
+section "AT-16 a refused request is still visible in the console"
+# The pinning errors answer the client but say nothing to the operator unless they
+# land in the request trace. This asserts they do: a client stuck on a model the
+# gateway will not serve must be findable in 请求追溯, with the reason code.
+curl -sS -o /dev/null -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"vendor/does-not-exist:free","messages":[{"role":"user","content":"hi"}]}' \
+  "$GW_URL/v1/chat/completions"
+sleep 1
+TRACE=$(curl -sS -H "Authorization: Bearer $ADMIN" \
+  "$GW_URL/admin/api/requests?since=1h&model=vendor%2Fdoes-not-exist%3Afree&limit=5")
+TRACE_ROW=$(printf '%s' "$TRACE" | python3 -c '
+import sys,json
+d=json.load(sys.stdin)
+rs=d.get("requests",[])
+if not rs:
+    print("no-row"); raise SystemExit
+r=rs[0]
+print("%s|%s|%s" % (r.get("status"), r.get("unavailable") or "-", r.get("chosen_model") or "-"))
+')
+TRACE_CODE=$(printf '%s' "$TRACE_ROW" | cut -d'|' -f1)
+TRACE_WHY=$(printf '%s' "$TRACE_ROW" | cut -d'|' -f2)
+TRACE_CHOSEN=$(printf '%s' "$TRACE_ROW" | cut -d'|' -f3)
+[[ "$TRACE_CODE" == "404" && "$TRACE_WHY" == "unknown_model" && "$TRACE_CHOSEN" == "-" ]]
+check "AT-16 refused request appears in the trace with its reason" $? "status=$TRACE_CODE unavailable=$TRACE_WHY chosen=$TRACE_CHOSEN"
+
 section "summary"
 printf 'passed=%d failed=%d skipped=%d\n' "$PASS" "$FAIL" "$SKIP"
 if [[ "$FAIL" -gt 0 ]]; then

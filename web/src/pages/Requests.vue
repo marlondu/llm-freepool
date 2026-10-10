@@ -99,11 +99,17 @@ const rows = computed(() => {
     attempts: (d.attempts || []).map((a) => esc(a.outcome)).join(' → ') || '—',
     // 状态码是这个表里最该被一眼看到的东西：5xx 与 4xx 要分开颜色，而 2xx 不该占视觉
     // 重量（绝大多数行都是它）。
-    status: Number(d.status) >= 500
+    //
+    // unavailable 是路由拒绝了这一个模型、而不是换个模型顶上的那些行（FR-5.10）。
+    // 光看状态码不够：404 既可能是模型不存在，也可能是别的环节坏在同一个码上，而这
+    // 两件事在客户端要做的处理完全不同。所以把原因码一起显示出来，用中性色，避免和
+    // 状态码抢视觉——它是补充说明，不是又一个结论。
+    status: (Number(d.status) >= 500
       ? `<span class="badge badge--danger">${esc(d.status)}</span>`
       : Number(d.status) >= 400
         ? `<span class="badge badge--warning">${esc(d.status)}</span>`
-        : `<span class="badge badge--success">${esc(d.status)}</span>`,
+        : `<span class="badge badge--success">${esc(d.status)}</span>`)
+      + (d.unavailable ? ` <span class="badge badge--neutral">${esc(d.unavailable)}</span>` : ''),
     latency: d.latency_ms ? `${d.latency_ms}ms` : '—',
     // 请求 id 可点，直接查详情。X-Request-Id 是客户端可控的，所以它已经由服务端限长并
     // 剥掉控制字符（FR-13.4），这里仍然转义——限长不等于安全。
