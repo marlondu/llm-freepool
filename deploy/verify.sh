@@ -124,7 +124,7 @@ fi
 # this check flagged the legitimate metric `gateway_api_keys` (a count of client
 # keys) and reported a false alarm.
 if curl -sS -m 10 -o /tmp/gw-metrics.$$ "$BASE/metrics" 2>/dev/null; then
-  pass "metrics" "public, $(grep -c '^[a-z]' /tmp/gw-metrics.$$) series"
+  pass "metrics" "public, $(grep -c '^[a-z]' /tmp/gw-metrics.$$ || true) series"
   if grep -qE 'sk-or-v1|sk-or1|sk-ant-|Bearer [A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{20,}' /tmp/gw-metrics.$$; then
     bad "metrics" "a credential-looking value appears in /metrics"
     grep -nE 'sk-or-v1|sk-or1|sk-ant-|Bearer [A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{20,}' /tmp/gw-metrics.$$ | head -3 | sed 's/^/     /'
@@ -514,7 +514,11 @@ fi
 if [[ -e "$STATE/tasks.jsonl" ]]; then
   if sudo -u llm-gateway test -w "$STATE/tasks.jsonl" 2>/dev/null \
      || [[ -w "$STATE/tasks.jsonl" ]]; then
-    failed=$(sudo grep -c '"error":' "$STATE"/tasks*.jsonl 2>/dev/null | awk -F: '{s+=$NF} END {print s+0}')
+    # grep -c exits 1 on zero matches ("no failures recorded" is the normal
+    # healthy state); under set -o pipefail that would kill the script, so ignore
+    # the counting grep's status — its output (one 0 per file) is still produced.
+    failed=$( { sudo grep -c '"error":' "$STATE"/tasks*.jsonl 2>/dev/null || true; } \
+      | awk -F: '{s+=$NF} END {print s+0}')
     pass "tasks writable" "$failed recorded failure(s) so far; the service can append"
   else
     bad "tasks writable" "$STATE/tasks.jsonl is not writable by llm-gateway: job failures will not be recorded"
