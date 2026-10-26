@@ -254,6 +254,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	sourceSnapshot := s.sourceRegistry()
+	nativeOnly := req.RequiresNativeThinking()
 	if unknown := unknownRequestFields(body, 5); len(unknown) > 0 {
 		s.Log.Debug("forwarding unrecognised request fields", "protocol", "anthropic", "fields", unknown)
 	}
@@ -282,17 +284,25 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
 		return
 	}
+	if nativeOnly {
+		cands = nativeAnthropicCandidates(sourceSnapshot, cands)
+		if len(cands) == 0 {
+			writeAnthropicError(w, http.StatusServiceUnavailable, "thinking_unavailable",
+				"extended thinking requires an Anthropic-native upstream, but no capable model is available")
+			return
+		}
+	}
 	s.logRoute("anthropic", req.Model, cands)
 
 	var openaiPayload []byte
 	prepare := func(cand pool.Entry) (string, []byte, error) {
-		openaiProto, anthropicProto := s.sourceProtocols(cand)
+		openaiProto, anthropicProto := sourceProtocolsFrom(sourceSnapshot, cand)
 		switch {
 		case anthropicProto:
 			// Native passthrough: only the model name changes (FR-6.4).
 			payload, err := rewriteModel(body, cand.ModelID)
 			return "/messages", payload, err
-		case openaiProto:
+		case openaiProto && !nativeOnly:
 			if openaiPayload == nil {
 				converted, dropped := translate.RequestToOpenAI(req)
 				if msg := translate.DescribeDropped(dropped); msg != "" {
@@ -312,7 +322,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
-		_, upstreamAnthropic := s.sourceProtocols(cand)
+		_, upstreamAnthropic := sourceProtocolsFrom(sourceSnapshot, cand)
 		if upstreamAnthropic {
 			// Native Messages passthrough (FR-6.4).
 			return copyFlush(out, resp.Body)
@@ -333,6 +343,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	s.serveCandidates(w, r, cands, attemptSpec{
 		clientProto: "anthropic",
+		sources:     sourceSnapshot,
 		requested:   req.Model,
 		bodyBytes:   int64(len(body)),
 		stream:      req.Stream,
@@ -581,6 +592,16 @@ func filterByKey(cands []router.Candidate, r *http.Request) ([]router.Candidate,
 		}
 	}
 	return allowed, len(allowed) > 0
+}
+
+func nativeAnthropicCandidates(reg *upstream.Registry, cands []router.Candidate) []router.Candidate {
+	native := make([]router.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if _, ok := sourceProtocolsFrom(reg, c.Entry); ok {
+			native = append(native, c)
+		}
+	}
+	return native
 }
 
 // keyScopeExcluded reports whether the pool had candidates that the presented

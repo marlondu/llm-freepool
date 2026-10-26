@@ -23,6 +23,9 @@ type attemptSpec struct {
 	// clientProto is used for logging and for the header it advertises.
 	clientProto string
 
+	// sources keeps protocol selection and the outbound call on one registry snapshot.
+	sources *upstream.Registry
+
 	// requested is the model name the client asked for (for the route log).
 	requested string
 
@@ -99,7 +102,10 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 		}
 
 		attemptStart := s.clock()
-		reg := s.sourceRegistry()
+		reg := spec.sources
+		if reg == nil {
+			reg = s.sourceRegistry()
+		}
 		if reg == nil {
 			lastErr = fmt.Errorf("no upstream registry configured")
 			continue
@@ -305,7 +311,10 @@ func (s *Server) observeAttempt(protocol, outcome string) {
 
 // sourceProtocols reports which wire formats a candidate's source accepts.
 func (s *Server) sourceProtocols(cand pool.Entry) (openai, anthropic bool) {
-	reg := s.sourceRegistry()
+	return sourceProtocolsFrom(s.sourceRegistry(), cand)
+}
+
+func sourceProtocolsFrom(reg *upstream.Registry, cand pool.Entry) (openai, anthropic bool) {
 	if reg == nil {
 		return false, false
 	}

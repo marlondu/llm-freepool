@@ -32,6 +32,13 @@ type Request struct {
 	Thinking      json.RawMessage `json:"thinking,omitempty"`
 }
 
+// ThinkingConfig is the stable subset of Anthropic's thinking configuration.
+type ThinkingConfig struct {
+	Type         string `json:"type"`
+	BudgetTokens *int   `json:"budget_tokens,omitempty"`
+	Display      string `json:"display,omitempty"`
+}
+
 // Message is one conversational turn.
 type Message struct {
 	Role    string          `json:"role"`
@@ -40,14 +47,20 @@ type Message struct {
 
 // Block is one content block. The fields used depend on Type:
 //
-//	text         -> Text
-//	image        -> Source
-//	tool_use     -> ID, Name, Input
-//	tool_result  -> ToolUseID, Content, IsError
+//	text              -> Text
+//	image             -> Source
+//	tool_use          -> ID, Name, Input
+//	tool_result       -> ToolUseID, Content, IsError
+//	thinking          -> Thinking, Signature
+//	redacted_thinking -> Data
 type Block struct {
 	Type string `json:"type"`
 
 	Text string `json:"text,omitempty"`
+
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
 
 	Source *ImageSource `json:"source,omitempty"`
 
@@ -136,7 +149,67 @@ func (r Request) Validate() error {
 			return fmt.Errorf("messages[%d].role must be 'user' or 'assistant'", i)
 		}
 	}
+	return r.validateThinking()
+}
+
+func (r Request) thinkingConfig() (*ThinkingConfig, error) {
+	if len(r.Thinking) == 0 {
+		return nil, nil
+	}
+	var cfg ThinkingConfig
+	if err := json.Unmarshal(r.Thinking, &cfg); err != nil {
+		return nil, fmt.Errorf("field 'thinking' must be an object: %w", err)
+	}
+	if cfg.Type == "" {
+		return nil, errors.New("field 'thinking.type' is required")
+	}
+	return &cfg, nil
+}
+
+func (r Request) validateThinking() error {
+	cfg, err := r.thinkingConfig()
+	if err != nil || cfg == nil {
+		return err
+	}
+	switch cfg.Type {
+	case "enabled":
+		if cfg.BudgetTokens == nil {
+			return errors.New("field 'thinking.budget_tokens' is required when thinking is enabled")
+		}
+		if *cfg.BudgetTokens < 1024 {
+			return errors.New("field 'thinking.budget_tokens' must be at least 1024")
+		}
+		if *cfg.BudgetTokens >= r.MaxTokens {
+			return errors.New("field 'thinking.budget_tokens' must be less than 'max_tokens'")
+		}
+	case "disabled", "adaptive":
+		if cfg.BudgetTokens != nil {
+			return fmt.Errorf("field 'thinking.budget_tokens' is not valid when thinking.type is %q", cfg.Type)
+		}
+	default:
+		return fmt.Errorf("field 'thinking.type' must be 'enabled', 'disabled', or 'adaptive', got %q", cfg.Type)
+	}
 	return nil
+}
+
+// RequiresNativeThinking reports whether lossless serving requires Anthropic Messages.
+func (r Request) RequiresNativeThinking() bool {
+	cfg, err := r.thinkingConfig()
+	if err == nil && cfg != nil && cfg.Type != "disabled" {
+		return true
+	}
+	for _, m := range r.Messages {
+		blocks, err := m.Blocks()
+		if err != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "thinking" || b.Type == "redacted_thinking" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Blocks decodes a message's content into blocks, promoting a bare string.

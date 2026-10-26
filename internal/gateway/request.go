@@ -38,6 +38,7 @@ var knownFields = map[string]bool{
 	"response_format": true, "seed": true, "stream_options": true,
 	"reasoning_effort": true, "service_tier": true, "metadata": true,
 	"modalities": true, "prediction": true, "store": true, "safety_identifier": true,
+	"thinking": true,
 }
 
 // requirements derives the routing constraints from a request (FR-5.2).

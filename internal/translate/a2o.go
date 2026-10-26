@@ -35,6 +35,14 @@ func RequestToOpenAI(req anthropic.Request) (OpenAIRequest, []string) {
 	if req.TopK != nil {
 		dropped = append(dropped, "top_k")
 	}
+	if len(req.Thinking) > 0 {
+		var cfg struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(req.Thinking, &cfg); err != nil || cfg.Type != "disabled" {
+			dropped = append(dropped, "thinking")
+		}
+	}
 
 	if system := req.SystemText(); system != "" {
 		out.Messages = append(out.Messages, OpenAIMessage{Role: "system", Content: system})

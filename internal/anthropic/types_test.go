@@ -35,6 +35,135 @@ func TestParseRejectsMissingFields(t *testing.T) {
 	}
 }
 
+func TestThinkingValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"enabled",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+			"",
+		},
+		{
+			"adaptive",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"adaptive","display":"omitted"},"messages":[{"role":"user","content":"hi"}]}`,
+			"",
+		},
+		{
+			"disabled",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			"",
+		},
+		{
+			"missing type",
+			`{"model":"m","max_tokens":2048,"thinking":{"budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+			"thinking.type",
+		},
+		{
+			"missing budget",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`,
+			"budget_tokens",
+		},
+		{
+			"budget below minimum",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1023},"messages":[{"role":"user","content":"hi"}]}`,
+			"at least 1024",
+		},
+		{
+			"budget equals max tokens",
+			`{"model":"m","max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+			"less than 'max_tokens'",
+		},
+		{
+			"disabled with budget",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"disabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+			"not valid",
+		},
+		{
+			"adaptive with budget",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"adaptive","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+			"not valid",
+		},
+		{
+			"malformed config",
+			`{"model":"m","max_tokens":2048,"thinking":true,"messages":[{"role":"user","content":"hi"}]}`,
+			"must be an object",
+		},
+		{
+			"unknown type",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"bogus"},"messages":[{"role":"user","content":"hi"}]}`,
+			"thinking.type",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.body))
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Parse: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequiresNativeThinking(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"ordinary", `{"model":"m","max_tokens":2048,"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"disabled", `{"model":"m","max_tokens":2048,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, false},
+		{"enabled", `{"model":"m","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`, true},
+		{"adaptive", `{"model":"m","max_tokens":2048,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`, true},
+		{
+			"history thinking",
+			`{"model":"m","max_tokens":2048,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"sig"}]}]}`,
+			true,
+		},
+		{
+			"history redacted thinking with disabled config",
+			`{"model":"m","max_tokens":2048,"thinking":{"type":"disabled"},"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]}`,
+			true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := Parse([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if got := req.RequiresNativeThinking(); got != tc.want {
+				t.Fatalf("RequiresNativeThinking() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestThinkingBlockFields(t *testing.T) {
+	m := Message{Role: "assistant", Content: json.RawMessage(`[
+		{"type":"thinking","thinking":"reasoning","signature":"opaque-signature"},
+		{"type":"redacted_thinking","data":"opaque-encrypted-data"}
+	]`)}
+	blocks, err := m.Blocks()
+	if err != nil {
+		t.Fatalf("Blocks: %v", err)
+	}
+	if blocks[0].Thinking != "reasoning" || blocks[0].Signature != "opaque-signature" {
+		t.Fatalf("thinking block = %+v", blocks[0])
+	}
+	if blocks[1].Data != "opaque-encrypted-data" {
+		t.Fatalf("redacted thinking block = %+v", blocks[1])
+	}
+}
+
 func TestSystemText(t *testing.T) {
 	tests := []struct {
 		name   string

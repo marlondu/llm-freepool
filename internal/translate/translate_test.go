@@ -22,6 +22,7 @@ func TestRequestToOpenAIBasics(t *testing.T) {
 			{Role: "assistant", Content: json.RawMessage(`"hi"`)},
 		},
 		Metadata: json.RawMessage(`{"user_id":"u-1"}`),
+		Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":256}`),
 	}
 
 	out, dropped := RequestToOpenAI(req)
@@ -46,6 +47,9 @@ func TestRequestToOpenAIBasics(t *testing.T) {
 	}
 	if msg := droppedMessage(dropped); !strings.Contains(msg, "top_k") {
 		t.Errorf("dropped = %v, want top_k reported (FR-6.9)", dropped)
+	}
+	if msg := droppedMessage(dropped); !strings.Contains(msg, "thinking") {
+		t.Errorf("dropped = %v, want thinking reported (FR-6.9)", dropped)
 	}
 }
 

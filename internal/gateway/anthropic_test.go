@@ -7,8 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"llm-api-gateway/internal/anthropic"
 	"llm-api-gateway/internal/pool"
@@ -32,8 +34,10 @@ func routerFor(p *pool.Pool) *router.Router {
 // anthropicMock is a relay that serves both wire formats, so tests can drive
 // the passthrough path and the translation path against the same endpoint.
 type anthropicMock struct {
-	gotPath string
-	gotBody []byte
+	gotPath        string
+	gotBody        []byte
+	nativeResponse string
+	nativeEvents   []string
 }
 
 func (m *anthropicMock) handler() http.Handler {
@@ -48,6 +52,10 @@ func (m *anthropicMock) handler() http.Handler {
 		_ = json.Unmarshal(m.gotBody, &req)
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
+			if m.nativeResponse != "" {
+				_, _ = io.WriteString(w, m.nativeResponse)
+				return
+			}
 			_, _ = io.WriteString(w, `{
 				"id":"msg_native","type":"message","role":"assistant","model":"native-model",
 				"content":[{"type":"text","text":"native reply"}],
@@ -58,32 +66,36 @@ func (m *anthropicMock) handler() http.Handler {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		f := w.(http.Flusher)
-		for _, ev := range []string{
-			`event: message_start
+		events := m.nativeEvents
+		if events == nil {
+			events = []string{
+				`event: message_start
 data: {"type":"message_start","message":{"id":"msg_native","type":"message","role":"assistant","model":"native-model","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}
 
 `,
-			`event: content_block_start
+				`event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
 
 `,
-			`event: content_block_delta
+				`event: content_block_delta
 data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"native"}}
 
 `,
-			`event: content_block_stop
+				`event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 `,
-			`event: message_delta
+				`event: message_delta
 data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
 
 `,
-			`event: message_stop
+				`event: message_stop
 data: {"type":"message_stop"}
 
 `,
-		} {
+			}
+		}
+		for _, ev := range events {
 			_, _ = io.WriteString(w, ev)
 			f.Flush()
 		}
@@ -262,6 +274,232 @@ func TestMessagesNativePassthrough(t *testing.T) {
 	}
 }
 
+func TestMessagesNativeThinkingContract(t *testing.T) {
+	nativeResponse := `{"id":"msg_thinking","type":"message","role":"assistant","model":"vendor/model:free","content":[{"type":"thinking","thinking":"summary","signature":"new-signature"},{"type":"redacted_thinking","data":"new-redacted-data"},{"type":"text","text":"answer"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":20,"output_tokens":12,"output_tokens_details":{"thinking_tokens":7}}}`
+	mock := &anthropicMock{nativeResponse: nativeResponse}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	gw, _ := newAnthropicServer(t, srv.URL, []string{upstream.ProtocolAnthropic},
+		entry("vendor/model:free", 1000, true, pool.StateAvailable))
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048,"display":"summarized"},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"prior reasoning","signature":"prior-signature"},{"type":"redacted_thinking","data":"prior-redacted-data"},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}]}`
+	resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, raw)
+	}
+	if string(raw) != nativeResponse {
+		t.Fatalf("response changed in transit:\n got: %s\nwant: %s", raw, nativeResponse)
+	}
+
+	var sent, want map[string]any
+	if err := json.Unmarshal(mock.gotBody, &sent); err != nil {
+		t.Fatalf("decode upstream request: %v", err)
+	}
+	wantBody := strings.Replace(body, `"model":"auto"`, `"model":"vendor/model:free"`, 1)
+	if err := json.Unmarshal([]byte(wantBody), &want); err != nil {
+		t.Fatalf("decode expected request: %v", err)
+	}
+	if !reflect.DeepEqual(sent, want) {
+		t.Fatalf("upstream request changed fields other than model:\n got: %+v\nwant: %+v", sent, want)
+	}
+
+	var decoded anthropic.Response
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if decoded.Content[0].Thinking != "summary" || decoded.Content[0].Signature != "new-signature" {
+		t.Fatalf("thinking block = %+v", decoded.Content[0])
+	}
+	if decoded.Content[1].Data != "new-redacted-data" {
+		t.Fatalf("redacted thinking block = %+v", decoded.Content[1])
+	}
+}
+
+func TestServeCandidatesUsesSourceSnapshot(t *testing.T) {
+	nativeMock := &anthropicMock{}
+	nativeUpstream := httptest.NewServer(nativeMock.handler())
+	defer nativeUpstream.Close()
+	e := entry("vendor/model:free", 1000, true, pool.StateAvailable)
+	gw, _ := newAnthropicServer(t, nativeUpstream.URL, []string{upstream.ProtocolAnthropic}, e)
+	snapshot := gw.sourceRegistry()
+
+	replacementMock := &anthropicMock{}
+	replacementUpstream := httptest.NewServer(replacementMock.handler())
+	defer replacementUpstream.Close()
+	replacement := upstream.NewRegistry()
+	replacementSource := upstream.NewSource("src", "replacement", replacementUpstream.URL,
+		[]*upstream.Key{upstream.NewKey("k", "k")}, 0)
+	replacementSource.SetProtocols([]string{upstream.ProtocolOpenAI})
+	replacement.Add(replacementSource)
+
+	prepared := make(chan struct{})
+	release := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gw.serveCandidates(recorder, httptest.NewRequest(http.MethodPost, "/v1/messages", nil),
+			[]router.Candidate{{Entry: e}}, attemptSpec{
+				clientProto: "anthropic",
+				sources:     snapshot,
+				prepare: func(pool.Entry) (string, []byte, error) {
+					close(prepared)
+					<-release
+					return "/messages", []byte(anthropicBody), nil
+				},
+				write: func(out io.Writer, resp *http.Response, _ pool.Entry) (int64, error) {
+					return copyFlush(out, resp.Body)
+				},
+			})
+	}()
+
+	select {
+	case <-prepared:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach the outbound handoff")
+	}
+	gw.SetSources(replacement)
+	close(release)
+	released = true
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not finish")
+	}
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if nativeMock.gotPath != "/messages" {
+		t.Fatalf("snapshot upstream path = %q, want /messages", nativeMock.gotPath)
+	}
+	if replacementMock.gotPath != "" {
+		t.Fatalf("replacement upstream received %s after the snapshot was taken", replacementMock.gotPath)
+	}
+}
+
+func TestMessagesThinkingSkipsOpenAICandidates(t *testing.T) {
+	openAIMock := &anthropicMock{}
+	openAIUpstream := httptest.NewServer(openAIMock.handler())
+	defer openAIUpstream.Close()
+	nativeMock := &anthropicMock{}
+	nativeUpstream := httptest.NewServer(nativeMock.handler())
+	defer nativeUpstream.Close()
+
+	p := pool.New()
+	openAIEntry := entry("vendor/model:free", 2000, true, pool.StateAvailable)
+	openAIEntry.ID = pool.EntryID("openai", openAIEntry.ModelID)
+	openAIEntry.Source.ID = "openai"
+	nativeEntry := entry("vendor/model:free", 1000, true, pool.StateAvailable)
+	nativeEntry.ID = pool.EntryID("native", nativeEntry.ModelID)
+	nativeEntry.Source.ID = "native"
+	p.Upsert(openAIEntry)
+	p.Upsert(nativeEntry)
+
+	reg := upstream.NewRegistry()
+	openAISource := upstream.NewSource("openai", "openai", openAIUpstream.URL,
+		[]*upstream.Key{upstream.NewKey("k", "k")}, 0)
+	openAISource.SetProtocols([]string{upstream.ProtocolOpenAI})
+	reg.Add(openAISource)
+	nativeSource := upstream.NewSource("native", "native", nativeUpstream.URL,
+		[]*upstream.Key{upstream.NewKey("k", "k")}, 0)
+	nativeSource.SetProtocols([]string{upstream.ProtocolAnthropic})
+	reg.Add(nativeSource)
+
+	gw := &Server{
+		Router: routerFor(p), Pool: p, Log: discardLog(), MaxAttempts: 2, MaxBodyBytes: 1 << 20,
+	}
+	gw.SetSources(reg)
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`
+	resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if openAIMock.gotPath != "" {
+		t.Fatalf("OpenAI-only candidate received %s, want no request", openAIMock.gotPath)
+	}
+	if nativeMock.gotPath != "/messages" {
+		t.Fatalf("native upstream path = %q, want /messages", nativeMock.gotPath)
+	}
+}
+
+func TestMessagesThinkingRejectsOpenAIOnlySource(t *testing.T) {
+	mock := &anthropicMock{}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+	gw, _ := newAnthropicServer(t, srv.URL, []string{upstream.ProtocolOpenAI},
+		entry("vendor/model:free", 1000, true, pool.StateAvailable))
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			"enabled",
+			`{"model":"auto","max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			"adaptive",
+			`{"model":"auto","max_tokens":2048,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			"history thinking",
+			`{"model":"auto","max_tokens":2048,"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reasoning","signature":"sig"}]}]}`,
+		},
+		{
+			"history redacted thinking",
+			`{"model":"auto","max_tokens":2048,"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"opaque"}]}]}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock.gotPath = ""
+			resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, body = %s, want 503", resp.StatusCode, raw)
+			}
+			if !strings.Contains(string(raw), "thinking_unavailable") {
+				t.Fatalf("body = %s, want thinking_unavailable", raw)
+			}
+			if mock.gotPath != "" {
+				t.Fatalf("upstream path = %q, want no upstream request", mock.gotPath)
+			}
+		})
+	}
+}
+
 // TestMessagesStreamingTranslation covers the SSE mapping in the translated
 // direction (FR-6.7).
 func TestMessagesStreamingTranslation(t *testing.T) {
@@ -351,31 +589,206 @@ func TestMessagesStreamingPassthrough(t *testing.T) {
 	}
 }
 
+func TestMessagesNativeThinkingStreamContract(t *testing.T) {
+	events := []string{
+		`event: message_start
+data: {"type":"message_start","message":{"id":"msg_thinking","type":"message","role":"assistant","model":"vendor/model:free","content":[],"usage":{"input_tokens":20,"output_tokens":0}}}
+
+`,
+		`event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+`,
+		`event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"summary"}}
+
+`,
+		`event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque-signature"}}
+
+`,
+		`event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+		`event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque-redacted-data"}}
+
+`,
+		`event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+`,
+		`event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+`,
+		`event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"answer"}}
+
+`,
+		`event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+`,
+		`event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12,"output_tokens_details":{"thinking_tokens":7}}}
+
+`,
+		`event: message_stop
+data: {"type":"message_stop"}
+
+`,
+	}
+	mock := &anthropicMock{nativeEvents: events}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+	gw, _ := newAnthropicServer(t, srv.URL, []string{upstream.ProtocolAnthropic},
+		entry("vendor/model:free", 1000, true, pool.StateAvailable))
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","max_tokens":2048,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`
+	resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read stream: %v", err)
+	}
+	if got, want := string(raw), strings.Join(events, ""); got != want {
+		t.Fatalf("stream changed in transit:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestMessagesNativeThinkingStreamIsIncremental(t *testing.T) {
+	release := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/messages" {
+			http.Error(w, "wrong path", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"id":"msg_thinking","type":"message","role":"assistant","model":"vendor/model:free","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first"}}
+
+`)
+		flusher.Flush()
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, `event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque-signature"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		flusher.Flush()
+	}))
+	defer upstreamServer.Close()
+
+	gw, _ := newAnthropicServer(t, upstreamServer.URL, []string{upstream.ProtocolAnthropic},
+		entry("vendor/model:free", 1000, true, pool.StateAvailable))
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+	client := &http.Client{Timeout: 2 * time.Second}
+	body := `{"model":"auto","max_tokens":2048,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`
+	resp, err := client.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	var prefix strings.Builder
+	for !strings.Contains(prefix.String(), `"thinking_delta"`) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read before releasing upstream: %v; received %q", err, prefix.String())
+		}
+		prefix.WriteString(line)
+	}
+	close(release)
+	released = true
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read remainder: %v", err)
+	}
+	stream := prefix.String() + string(rest)
+	if !strings.Contains(stream, `"signature_delta"`) || !strings.Contains(stream, `"opaque-signature"`) {
+		t.Fatalf("stream = %q, want the signature delta", stream)
+	}
+	if !strings.Contains(stream, "event: message_stop") {
+		t.Fatalf("stream = %q, want message_stop", stream)
+	}
+}
+
 // TestMessagesValidationUsesAnthropicEnvelope covers FR-6.8 for the new entry.
 func TestMessagesValidationUsesAnthropicEnvelope(t *testing.T) {
 	gw, _ := newAnthropicServer(t, "http://127.0.0.1:1", []string{upstream.ProtocolOpenAI})
 	public := httptest.NewServer(gw.Routes())
 	defer public.Close()
 
-	body := `{"model":"auto","messages":[{"role":"user","content":"hi"}]}` // no max_tokens
-	resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("post: %v", err)
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"no max tokens", `{"model":"auto","messages":[{"role":"user","content":"hi"}]}`, "max_tokens"},
+		{
+			"unknown thinking type",
+			`{"model":"auto","max_tokens":2048,"thinking":{"type":"bogus"},"messages":[{"role":"user","content":"hi"}]}`,
+			"thinking.type",
+		},
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", resp.StatusCode)
-	}
-	var e anthropic.Error
-	if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if e.Type != "error" || e.Error.Type != "invalid_request_error" {
-		t.Fatalf("error = %+v, want the Anthropic envelope", e)
-	}
-	if !strings.Contains(e.Error.Message, "max_tokens") {
-		t.Errorf("message = %q, want it to name max_tokens", e.Error.Message)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Post(public.URL+"/v1/messages", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400", resp.StatusCode)
+			}
+			var e anthropic.Error
+			if err := json.NewDecoder(resp.Body).Decode(&e); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if e.Type != "error" || e.Error.Type != "invalid_request_error" {
+				t.Fatalf("error = %+v, want the Anthropic envelope", e)
+			}
+			if !strings.Contains(e.Error.Message, tc.want) {
+				t.Errorf("message = %q, want it to name %s", e.Error.Message, tc.want)
+			}
+		})
 	}
 }
 
