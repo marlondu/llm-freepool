@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "state_dir": "state",
+  "server": {
+    "bind": "127.0.0.1",
+    "port": 8787
+  },
+  "sources": [
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "type": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key_env": "OPENROUTER_API_KEY",
+      "extra_api_key_envs": null,
+      "extra_headers": null,
+      "protocols": [
+        "openai",
+        "anthropic"
+      ],
+      "enabled": true,
+      "rpm_limit": 0,
+      "weight": 0,
+      "free_rules": {
+        "allowlist": null,
+        "denylist": null,
+        "enable_name_rule": false,
+        "deny_nonzero_request_price": false,
+        "assume_all_free": false,
+        "exclude_id_patterns": null
+      }
+    },
+    {
+      "id": "modelscope",
+      "name": "ModelScope API-Inference",
+      "type": "modelscope",
+      "base_url": "https://api-inference.modelscope.cn/v1",
+      "api_key_env": "MODELSCOPE_API_KEY",
+      "extra_api_key_envs": null,
+      "extra_headers": null,
+      "protocols": [
+        "openai"
+      ],
+      "enabled": false,
+      "rpm_limit": 10,
+      "weight": -0.5,
+      "free_rules": {
+        "allowlist": null,
+        "denylist": null,
+        "enable_name_rule": false,
+        "deny_nonzero_request_price": false,
+        "assume_all_free": true,
+        "exclude_id_patterns": [
+          "-Image",
+          "Embedding",
+          "rerank"
+        ]
+      }
+    }
+  ],
+  "probe": {
+    "enabled": true,
+    "daily_l2_limit_per_source": 10,
+    "concurrency": 3,
+    "timeout_ms": 20000,
+    "trust_l1": true,
+    "levels": [
+      "L0",
+      "L1",
+      "L2"
+    ],
+    "interval_seconds": 600
+  },
+  "policy": {
+    "only_free": true,
+    "require_probe_pass": true,
+    "max_attempts": 2,
+    "weights": {
+      "newest": 0.35,
+      "success": 0.25,
+      "latency": 0.2,
+      "context_fit": 0.1,
+      "manual": 0.1,
+      "target_latency_ms": 5000,
+      "recent_fail_window_seconds": 600
+    },
+    "penalties": {
+      "rate_limit": 0.5,
+      "recent_fail": 0.3
+    },
+    "breaker": {
+      "min_samples": 5,
+      "error_rate": 0.6,
+      "cooldown_seconds": 120,
+      "max_cooldown_seconds": 900,
+      "probe_window_seconds": 15
+    }
+  },
+  "schedule": {
+    "discover_seconds": 1800,
+    "probe_seconds": 600,
+    "persist_seconds": 30
+  },
+  "security": {
+    "max_body_bytes": 8388608,
+    "log_payloads": false,
+    "event_retention_days": 30,
+    "event_max_bytes": 8388608,
+    "trace_retention_days": 7,
+    "trace_max_bytes": 8388608,
+    "job_retention_days": 7,
+    "job_max_bytes": 8388608,
+    "login_failures": 5,
+    "login_backoff_seconds": 2,
+    "login_backoff_max_seconds": 900,
+    "login_ip_failures": 20,
+    "login_backoff_decay_seconds": 1800
+  }
+}

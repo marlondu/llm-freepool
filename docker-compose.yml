@@ -1,0 +1,47 @@
+# Minimal Compose setup: the gateway plus the local mock relay, so the stack can
+# be exercised end to end without spending upstream quota.
+#
+#   docker compose up --build
+#   docker compose exec gateway gateway keys -config /home/gw/config.json -action create -label demo
+#
+# For a real deployment, drop the mockupstream service and set OPENROUTER_API_KEY
+# (and a fixed GW_ADMIN_TOKEN) in an .env file next to this file.
+
+services:
+  gateway:
+    build: .
+    image: llm-api-gateway:dev
+    container_name: gw
+    # GW_HOST_PORT lets the stack coexist with a gateway already bound to 8787.
+    ports:
+      - "${GW_HOST_PORT:-8787}:8787"
+    # -probe-on-start spends a few upstream requests once, which is what turns
+    # freshly discovered candidates into routable models (FR-5.1 rule 5). Drop
+    # the flag if you would rather wait for the scheduled probe cycle.
+    command: ["serve", "-config", "/home/gw/config.json", "-discover-on-start", "-probe-on-start"]
+    environment:
+      # Secrets are passed as environment variables, never baked into the image.
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GW_ADMIN_TOKEN: ${GW_ADMIN_TOKEN:-}
+      GW_STATE_DIR: /home/gw/state
+      GW_BIND: 0.0.0.0
+      GW_PORT: "8787"
+    volumes:
+      - ./container/config.json:/home/gw/config.json:ro
+      - gw-state:/home/gw/state
+    depends_on:
+      - mockupstream
+    restart: unless-stopped
+
+  # Zero-quota exercise target. Remove for a real deployment.
+  mockupstream:
+    build: .
+    image: llm-api-gateway:dev
+    container_name: gw-mock
+    entrypoint: ["/usr/local/bin/mockupstream"]
+    command: ["-addr", "0.0.0.0:9099", "-fail-model", "mock/alpha:free"]
+    expose:
+      - "9099"
+
+volumes:
+  gw-state:
