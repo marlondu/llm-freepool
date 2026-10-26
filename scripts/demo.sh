@@ -182,7 +182,8 @@ cat > "$WORK/config-native.json" <<EOF2
     "id": "mock-native",
     "type": "openai_compatible",
     "base_url": "http://$MOCK_ADDR",
-    "protocols": ["openai", "anthropic"]
+    "protocols": ["openai", "anthropic"],
+    "count_tokens": true
   }],
   "probe": { "daily_l2_limit_per_source": 3 },
   "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 }

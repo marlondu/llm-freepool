@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"llm-api-gateway/internal/anthropic"
+	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/upstream"
@@ -101,6 +102,13 @@ data: {"type":"message_stop"}
 		}
 	})
 
+	mux.HandleFunc("POST /messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
+		m.gotPath = "/messages/count_tokens"
+		m.gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"input_tokens":123}`)
+	})
+
 	mux.HandleFunc("POST /chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		m.gotPath = "/chat/completions"
 		m.gotBody, _ = io.ReadAll(r.Body)
@@ -156,6 +164,15 @@ func newAnthropicServer(t *testing.T, mockURL string, protocols []string, entrie
 	}
 	srv.SetSources(reg)
 	return srv, p
+}
+
+func enableCountTokens(t *testing.T, srv *Server) {
+	t.Helper()
+	src, ok := srv.Sources().Get("src")
+	if !ok {
+		t.Fatal("test source is not registered")
+	}
+	src.CountTokens = true
 }
 
 const anthropicBody = `{
@@ -271,6 +288,185 @@ func TestMessagesNativePassthrough(t *testing.T) {
 	}
 	if got.ID != "msg_native" || got.Content[0].Text != "native reply" {
 		t.Fatalf("response = %+v, want the upstream message unchanged", got)
+	}
+}
+
+func TestCountTokensNativeContract(t *testing.T) {
+	mock := &anthropicMock{}
+	upstreamServer := httptest.NewServer(mock.handler())
+	defer upstreamServer.Close()
+	modelEntry := entry("vendor/model:free", 1000, true, pool.StateAvailable)
+	modelEntry.Tools = true
+	gw, _ := newAnthropicServer(t, upstreamServer.URL, []string{upstream.ProtocolAnthropic}, modelEntry)
+	enableCountTokens(t, gw)
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","system":"be terse","thinking":{"type":"enabled","budget_tokens":1024},"cache_control":{"type":"ephemeral"},"tools":[{"name":"lookup","description":"find facts","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hello"}]}`
+	resp, err := http.Post(public.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, raw)
+	}
+	if string(raw) != `{"input_tokens":123}` {
+		t.Fatalf("response changed in transit: %s", raw)
+	}
+	if mock.gotPath != "/messages/count_tokens" {
+		t.Fatalf("upstream path = %q, want /messages/count_tokens", mock.gotPath)
+	}
+
+	var sent, want map[string]any
+	if err := json.Unmarshal(mock.gotBody, &sent); err != nil {
+		t.Fatalf("decode upstream request: %v", err)
+	}
+	wantBody := strings.Replace(body, `"model":"auto"`, `"model":"vendor/model:free"`, 1)
+	if err := json.Unmarshal([]byte(wantBody), &want); err != nil {
+		t.Fatalf("decode expected request: %v", err)
+	}
+	if !reflect.DeepEqual(sent, want) {
+		t.Fatalf("upstream request changed fields other than model:\n got: %+v\nwant: %+v", sent, want)
+	}
+	if got := resp.Header.Get(HeaderModel); got != "vendor/model:free" {
+		t.Errorf("%s = %q", HeaderModel, got)
+	}
+	if got := resp.Header.Get(HeaderSource); got != "src" {
+		t.Errorf("%s = %q", HeaderSource, got)
+	}
+}
+
+func TestCountTokensRequiresDeclaredNativeCapability(t *testing.T) {
+	tests := []struct {
+		name        string
+		protocols   []string
+		countTokens bool
+	}{
+		{name: "OpenAI only", protocols: []string{upstream.ProtocolOpenAI}, countTokens: true},
+		{name: "endpoint not declared", protocols: []string{upstream.ProtocolAnthropic}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &anthropicMock{}
+			upstreamServer := httptest.NewServer(mock.handler())
+			defer upstreamServer.Close()
+			gw, _ := newAnthropicServer(t, upstreamServer.URL, tc.protocols,
+				entry("vendor/model:free", 1000, true, pool.StateAvailable))
+			src, _ := gw.Sources().Get("src")
+			src.CountTokens = tc.countTokens
+			public := httptest.NewServer(gw.Routes())
+			defer public.Close()
+
+			body := `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`
+			resp, err := http.Post(public.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			defer resp.Body.Close()
+			raw, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, body = %s, want 503", resp.StatusCode, raw)
+			}
+			if !strings.Contains(string(raw), "count_tokens_unavailable") {
+				t.Fatalf("body = %s, want count_tokens_unavailable", raw)
+			}
+			if mock.gotPath != "" {
+				t.Fatalf("incapable upstream received %s", mock.gotPath)
+			}
+		})
+	}
+}
+
+func TestCountTokensHonorsKeyAllowlist(t *testing.T) {
+	mock := &anthropicMock{}
+	upstreamServer := httptest.NewServer(mock.handler())
+	defer upstreamServer.Close()
+	gw, _ := newAnthropicServer(t, upstreamServer.URL, []string{upstream.ProtocolAnthropic},
+		entry("vendor/model:free", 1000, true, pool.StateAvailable))
+	enableCountTokens(t, gw)
+
+	keys := auth.NewStore("")
+	secret, _, err := keys.Create(auth.CreateOptions{Label: "restricted", ModelAllowlist: []string{"other/model"}})
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+	key, err := keys.Authenticate(secret)
+	if err != nil {
+		t.Fatalf("authenticate key: %v", err)
+	}
+	public := httptest.NewServer(authMiddleware(key, gw.Routes()))
+	defer public.Close()
+
+	resp, err := http.Post(public.URL+"/v1/messages/count_tokens", "application/json",
+		strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "model_not_allowed") {
+		t.Fatalf("status = %d, body = %s, want 403 model_not_allowed", resp.StatusCode, raw)
+	}
+	if mock.gotPath != "" {
+		t.Fatalf("upstream received %s for a key-filtered request", mock.gotPath)
+	}
+}
+
+func TestCountTokensSkipsOpenAICandidates(t *testing.T) {
+	openAIMock := &anthropicMock{}
+	openAIUpstream := httptest.NewServer(openAIMock.handler())
+	defer openAIUpstream.Close()
+	nativeMock := &anthropicMock{}
+	nativeUpstream := httptest.NewServer(nativeMock.handler())
+	defer nativeUpstream.Close()
+
+	p := pool.New()
+	openAIEntry := entry("vendor/model:free", 2000, true, pool.StateAvailable)
+	openAIEntry.ID = pool.EntryID("openai", openAIEntry.ModelID)
+	openAIEntry.Source.ID = "openai"
+	nativeEntry := entry("vendor/model:free", 1000, true, pool.StateAvailable)
+	nativeEntry.ID = pool.EntryID("native", nativeEntry.ModelID)
+	nativeEntry.Source.ID = "native"
+	p.Upsert(openAIEntry)
+	p.Upsert(nativeEntry)
+
+	reg := upstream.NewRegistry()
+	openAISource := upstream.NewSource("openai", "openai", openAIUpstream.URL,
+		[]*upstream.Key{upstream.NewKey("k", "k")}, 0)
+	openAISource.SetProtocols([]string{upstream.ProtocolOpenAI})
+	openAISource.CountTokens = true
+	reg.Add(openAISource)
+	nativeSource := upstream.NewSource("native", "native", nativeUpstream.URL,
+		[]*upstream.Key{upstream.NewKey("k", "k")}, 0)
+	nativeSource.SetProtocols([]string{upstream.ProtocolAnthropic})
+	nativeSource.CountTokens = true
+	reg.Add(nativeSource)
+
+	gw := &Server{Router: routerFor(p), Pool: p, Log: discardLog(), MaxAttempts: 2, MaxBodyBytes: 1 << 20}
+	gw.SetSources(reg)
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	body := `{"model":"auto","messages":[{"role":"user","content":"hello"}]}`
+	resp, err := http.Post(public.URL+"/v1/messages/count_tokens", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if openAIMock.gotPath != "" {
+		t.Fatalf("OpenAI-only candidate received %s, want no request", openAIMock.gotPath)
+	}
+	if nativeMock.gotPath != "/messages/count_tokens" {
+		t.Fatalf("native upstream path = %q, want /messages/count_tokens", nativeMock.gotPath)
 	}
 }
 

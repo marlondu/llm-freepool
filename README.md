@@ -202,6 +202,13 @@ state/backups/         每次覆盖前的带时间戳备份（默认保留 7 份
 | OpenAI | 含 `openai` | 原样转发到 `/chat/completions` |
 | OpenAI | 仅 `anthropic` | 请求 O→A、响应 A→O |
 
+包含 `thinking.type=enabled/adaptive` 或历史 thinking 块的请求只走 Anthropic 原生候选，
+避免翻译时丢失签名与加密思考块。`POST /v1/messages/count_tokens` 同样只走原生候选，
+且源必须显式配置 `"count_tokens": true`（默认 false）；该能力不会从 `protocols` 自动推断。
+计数请求不要求 `max_tokens`，只改写模型名并透传上游的精确 `input_tokens`，正常计 RPM 和请求轨迹，
+但不扣客户端 Key 的每日推理 Token 额度。`model="auto"` 的实际计数模型见 `X-Gateway-Model`；
+需要计数与生成严格使用同一模型时，两者都应使用同一个具名模型。
+
 翻译覆盖的字段（FR-6.5/6.6/6.7）：
 
 - 结构差异：Anthropic 的 `system` 提升为 OpenAI 的 system 消息；Anthropic 把 `tool_result`

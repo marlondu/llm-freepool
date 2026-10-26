@@ -147,6 +147,10 @@ type Source struct {
 	// a client request can be passed through or must be translated (FR-6.4).
 	Protocols []string
 
+	// CountTokens declares support for /messages/count_tokens, which is not
+	// implied by Anthropic Messages protocol support.
+	CountTokens bool
+
 	// RPM caps gateway-side request rate for this source. 0 disables it.
 	RPM int
 

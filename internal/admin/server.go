@@ -315,6 +315,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"base_url":       src.BaseURL,
 			"enabled":        src.IsEnabled(),
 			"protocols":      src.EffectiveProtocols(),
+			"count_tokens":   src.CountTokens,
 			"rpm_limit":      src.RPM,
 			"credentials":    len(src.Secrets()),
 			"missing_secret": missing,

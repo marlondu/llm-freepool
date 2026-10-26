@@ -186,6 +186,42 @@ func TestServedRequestStillRecordsAndCharges(t *testing.T) {
 	}
 }
 
+func TestCountTokensRecordsWithoutChargingTokenBudget(t *testing.T) {
+	mock := &anthropicMock{}
+	upstreamServer := httptest.NewServer(mock.handler())
+	defer upstreamServer.Close()
+	srv, log, keys := tracedServer(t, []pool.Entry{
+		capableEntry("mock/one:free", 1000, pool.StateAvailable),
+	}, upstreamServer.URL)
+	src, _ := srv.Sources().Get("src")
+	src.SetProtocols([]string{upstream.ProtocolAnthropic})
+	src.CountTokens = true
+	url, keyID := serveTraced(t, srv, keys)
+
+	resp, err := http.Post(url+"/v1/messages/count_tokens", "application/json",
+		strings.NewReader(`{"model":"mock/one:free","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	after, ok := keys.Get(keyID)
+	if !ok {
+		t.Fatal("key disappeared")
+	}
+	if after.Usage.Requests != 0 || after.Usage.Tokens != 0 {
+		t.Errorf("usage = %+v, want zero token-budget charge", after.Usage)
+	}
+	decision := lastDecision(t, log)
+	if decision.Status != http.StatusOK || decision.Chosen != "mock/one:free" {
+		t.Errorf("decision = %+v, want the successful count_tokens route", decision)
+	}
+}
+
 // TestUnavailableKindsAreNamedInTheTrace pins the vocabulary. The trace is read by
 // humans during an incident; "2" tells them nothing, and a kind that silently
 // serialised as the zero value would make every refusal look like unknown_model.

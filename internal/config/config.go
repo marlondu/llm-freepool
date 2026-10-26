@@ -86,6 +86,10 @@ type Source struct {
 	// (FR-6.4).
 	Protocols []string `json:"protocols"`
 
+	// CountTokens explicitly declares support for /messages/count_tokens. Protocol
+	// support alone is insufficient because many Anthropic-compatible relays omit it.
+	CountTokens bool `json:"count_tokens"`
+
 	// Enabled defaults to true; use a pointer so "absent" differs from false.
 	Enabled *bool `json:"enabled"`
 
@@ -574,6 +578,15 @@ func (c *Config) Validate() error {
 			case upstream.ProtocolOpenAI, upstream.ProtocolAnthropic:
 			default:
 				problems = append(problems, where+": unknown protocol "+p)
+			}
+		}
+		if s.CountTokens {
+			native := false
+			for _, p := range s.EffectiveProtocols() {
+				native = native || p == upstream.ProtocolAnthropic
+			}
+			if !native {
+				problems = append(problems, where+": count_tokens requires the anthropic protocol")
 			}
 		}
 	}

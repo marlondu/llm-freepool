@@ -119,7 +119,7 @@ cat > "$WORK/config.json" <<EOF
   "state_dir": "$WORK/state",
   "server": { "bind": "127.0.0.1", "port": 8794 },
   "sources": [{ "id": "mock", "type": "openai_compatible", "base_url": "http://$MOCK_ADDR",
-                "protocols": ["openai", "anthropic"], "rpm_limit": 0 }],
+                "protocols": ["openai", "anthropic"], "count_tokens": true, "rpm_limit": 0 }],
   "probe": { "enabled": true, "daily_l2_limit_per_source": 6, "concurrency": 3 },
   "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 },
   "security": { "require_client_key": true, "admin_token_env": "GW_ADMIN_TOKEN" }
@@ -201,6 +201,15 @@ for ev in message_start content_block_start content_block_delta content_block_st
 done
 [[ "${FOUND:-1}" == "0" ]]
 check "AT-6 anthropic SSE sequence" $? "events=$(grep -c '^event:' "$WORK/b6")"
+
+CODE6C=$(curl -sS -D "$WORK/h6c" -o "$WORK/b6c" -w '%{http_code}' -X POST \
+  -H "x-api-key: $KEY" -H 'anthropic-version: 2023-06-01' -H 'Content-Type: application/json' \
+  -d '{"model":"auto","system":"be terse","messages":[{"role":"user","content":"count this"}]}' \
+  "$GW_URL/v1/messages/count_tokens")
+COUNT6C=$(python3 -c 'import json;print(json.load(open("'"$WORK"'/b6c"))["input_tokens"])' 2>/dev/null)
+MODEL6C=$(grep -i '^x-gateway-model:' "$WORK/h6c" | tr -d '\r' | cut -d' ' -f2)
+[[ "$CODE6C" == "200" && "$COUNT6C" -gt 0 && -n "$MODEL6C" ]]
+check "AT-6b count_tokens without max" $? "status=$CODE6C input_tokens=$COUNT6C model=$MODEL6C"
 
 section "AT-8  no usable model returns a structured error"
 EMPTY_CFG="$WORK/empty.json"

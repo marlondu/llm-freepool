@@ -35,6 +35,45 @@ func TestParseRejectsMissingFields(t *testing.T) {
 	}
 }
 
+func TestParseCountTokens(t *testing.T) {
+	valid := `{"model":"m","thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}`
+	req, err := ParseCountTokens([]byte(valid))
+	if err != nil {
+		t.Fatalf("ParseCountTokens without max_tokens: %v", err)
+	}
+	if req.Model != "m" || len(req.Messages) != 1 || req.PromptBytes() == 0 {
+		t.Fatalf("request = %+v", req)
+	}
+
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"not json", `{`, "invalid JSON"},
+		{"no messages", `{"model":"m","messages":[]}`, "messages"},
+		{"bad role", `{"model":"m","messages":[{"role":"system","content":"hi"}]}`, "role"},
+		{
+			"budget below minimum",
+			`{"model":"m","thinking":{"type":"enabled","budget_tokens":1023},"messages":[{"role":"user","content":"hi"}]}`,
+			"at least 1024",
+		},
+		{
+			"unknown thinking type",
+			`{"model":"m","thinking":{"type":"bogus"},"messages":[{"role":"user","content":"hi"}]}`,
+			"thinking.type",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseCountTokens([]byte(tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestThinkingValidation(t *testing.T) {
 	tests := []struct {
 		name string

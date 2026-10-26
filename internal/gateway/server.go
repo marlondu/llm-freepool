@@ -74,6 +74,7 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 	mux.HandleFunc("POST /v1/messages", s.handleMessages)
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleCountTokens)
 	mux.HandleFunc("GET /v1/models", s.ModelsHandler)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -359,6 +360,85 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleCountTokens proxies exact counting to sources that explicitly support it
+// (FR-6.2). A local byte estimate is not a model's token count and is never a
+// substitute for this endpoint.
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_body", "failed to read request body: "+err.Error())
+		return
+	}
+	req, err := anthropic.ParseCountTokens(body)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	sourceSnapshot := s.sourceRegistry()
+	if unknown := unknownRequestFields(body, 5); len(unknown) > 0 {
+		s.Log.Debug("forwarding unrecognised request fields", "protocol", "anthropic.count_tokens", "fields", unknown)
+	}
+
+	requirements := router.Requirements{
+		NeedTools:       req.HasTools(),
+		NeedVision:      req.HasVision(),
+		RequiredContext: estimateTokens(req.PromptBytes()),
+	}
+	cands, err := s.Router.Candidates(requirements, req.Model)
+	if err != nil {
+		if u, ok := asUnavailable(err); ok {
+			s.Log.Warn("requested model unavailable",
+				"protocol", "anthropic.count_tokens", "model", u.Model, "kind", int(u.Kind), "reason", u.Error())
+			s.recordRefused(r, "anthropic", req.Model, false, s.clock(), u)
+			writeAnthropicModelUnavailable(w, u)
+			return
+		}
+		s.Log.Error("routing failed", "protocol", "anthropic.count_tokens", "error", err)
+		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
+		return
+	}
+	cands, ok := filterByKey(cands, r)
+	if len(cands) == 0 {
+		if !ok && s.keyScopeExcluded(r, requirements, req.Model) {
+			writeKeyScopeError(w, r)
+			return
+		}
+		s.logNoCandidate("anthropic.count_tokens", req.Model, requirements)
+		writeAnthropicError(w, http.StatusServiceUnavailable, "no_model", s.noModelMessage())
+		return
+	}
+	cands = countTokensCandidates(sourceSnapshot, cands)
+	if len(cands) == 0 {
+		writeAnthropicError(w, http.StatusServiceUnavailable, "count_tokens_unavailable",
+			"token counting requires an upstream with explicit count_tokens support, but no capable model is available")
+		return
+	}
+	s.logRoute("anthropic.count_tokens", req.Model, cands)
+
+	prepare := func(cand pool.Entry) (string, []byte, error) {
+		if !sourceSupportsCountTokens(sourceSnapshot, cand) {
+			return "", nil, fmt.Errorf("source %s does not support count_tokens", cand.Source.ID)
+		}
+		payload, err := rewriteModel(body, cand.ModelID)
+		return "/messages/count_tokens", payload, err
+	}
+	write := func(out io.Writer, resp *http.Response, _ pool.Entry) (int64, error) {
+		return copyFlush(out, resp.Body)
+	}
+
+	s.serveCandidates(w, r, cands, attemptSpec{
+		clientProto: "anthropic",
+		sources:     sourceSnapshot,
+		requested:   req.Model,
+		bodyBytes:   int64(len(body)),
+		prepare:     prepare,
+		contentType: func(pool.Entry) string { return "application/json" },
+		write:       write,
+		writeError:  writeAnthropicError,
+		noCharge:    true,
+	})
+}
+
 // --- shared logging helpers ---
 
 func (s *Server) logRoute(protocol, requested string, cands []router.Candidate) {
@@ -602,6 +682,24 @@ func nativeAnthropicCandidates(reg *upstream.Registry, cands []router.Candidate)
 		}
 	}
 	return native
+}
+
+func countTokensCandidates(reg *upstream.Registry, cands []router.Candidate) []router.Candidate {
+	capable := make([]router.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if sourceSupportsCountTokens(reg, c.Entry) {
+			capable = append(capable, c)
+		}
+	}
+	return capable
+}
+
+func sourceSupportsCountTokens(reg *upstream.Registry, cand pool.Entry) bool {
+	if reg == nil {
+		return false
+	}
+	src, ok := reg.Get(cand.Source.ID)
+	return ok && src.CountTokens && src.Supports(upstream.ProtocolAnthropic)
 }
 
 // keyScopeExcluded reports whether the pool had candidates that the presented

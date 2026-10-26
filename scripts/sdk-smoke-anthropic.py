@@ -9,6 +9,7 @@ Checks, in order:
   2. streaming: the Anthropic event sequence arrives incrementally
   3. tool calling is forwarded and the reply parses
   4. the gateway's routing headers are visible to the SDK
+  5. count_tokens works when GATEWAY_COUNT_TOKENS=1
 
 Together with scripts/sdk-smoke.py this covers AT-4/AT-5 for both protocols.
 """
@@ -109,11 +110,26 @@ def main() -> int:
         assert served, "the gateway did not report which model served the request"
         return f"served={served} attempts={attempts}"
 
+    def count_tokens():
+        raw = client.messages.with_raw_response.count_tokens(
+            model=MODEL,
+            system="Be terse.",
+            messages=[{"role": "user", "content": "Count this prompt"}],
+        )
+        result = raw.parse()
+        assert result.input_tokens > 0, "input_tokens must be positive"
+        assert raw.headers.get("x-gateway-model"), "missing count_tokens routing header"
+        return f"input_tokens={result.input_tokens} served={raw.headers.get('x-gateway-model')}"
+
     print(f"gateway: {BASE_URL} (model={MODEL})")
     check("non-streaming /v1/messages", non_streaming)
     check("streaming /v1/messages", streaming)
     check("tool calling forwarded", tools)
     check("routing headers visible", headers)
+    if os.environ.get("GATEWAY_COUNT_TOKENS") == "1":
+        check("count_tokens", count_tokens)
+    else:
+        print("SKIP  count_tokens (set GATEWAY_COUNT_TOKENS=1 on a declared source)")
 
     if failures:
         print(f"\n{len(failures)} check(s) failed: {', '.join(failures)}")

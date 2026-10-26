@@ -36,6 +36,9 @@ type attemptSpec struct {
 	// stream mirrors the client's stream flag, for the route log.
 	stream bool
 
+	// noCharge records the request without spending the client key's token budget.
+	noCharge bool
+
 	// prepare returns the upstream path and body for a candidate. Returning an
 	// error skips that candidate (failover continues).
 	prepare func(cand pool.Entry) (path string, payload []byte, err error)
@@ -158,7 +161,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 		decision.Bytes = chosen.bytes
 		decision.LatencyMS = chosen.latencyMS
 		decision.TTFTMS = chosen.ttftMS
-		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, chosen)
+		s.finishRequest(r, decision, spec.bodyBytes+chosen.bytes, chosen, spec.noCharge)
 		return
 	}
 
@@ -176,7 +179,7 @@ func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands [
 
 	decision.Status = status
 	decision.LatencyMS = s.clock().Sub(started).Milliseconds()
-	s.finishRequest(r, decision, spec.bodyBytes, commitResult{})
+	s.finishRequest(r, decision, spec.bodyBytes, commitResult{}, spec.noCharge)
 }
 
 // commitResult carries what commit measured, for the route log and the key's
@@ -278,10 +281,13 @@ func (s *Server) recordDecision(decision routes.Decision) {
 	}
 }
 
-// finishRequest records the route decision, charges the client key and updates
-// metrics (FR-10.1, FR-11.2, FR-11.4).
-func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, usage commitResult) {
+// finishRequest records the route decision, charges the client key when requested,
+// and updates metrics (FR-10.1, FR-11.2, FR-11.4).
+func (s *Server) finishRequest(r *http.Request, decision routes.Decision, totalBytes int64, usage commitResult, noCharge bool) {
 	s.recordDecision(decision)
+	if noCharge {
+		return
+	}
 	if s.Keys != nil {
 		if key, ok := auth.KeyFrom(r.Context()); ok {
 			// Prefer what the upstream reported. The byte-based estimate exists

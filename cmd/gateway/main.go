@@ -294,6 +294,7 @@ func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string)
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
 		src.Type = s.Type
 		src.SetProtocols(s.EffectiveProtocols())
+		src.CountTokens = s.CountTokens
 		for name, value := range s.ExtraHeaders {
 			if src.Headers == nil {
 				src.Headers = map[string][]string{}

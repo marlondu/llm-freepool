@@ -117,6 +117,16 @@ func main() {
 		log.Printf("streamed %d chunks for %s", *chunks, req.Model)
 	})
 
+	mux.HandleFunc("POST /messages/count_tokens", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"input_tokens": 42})
+		log.Printf("count_tokens for %s", req.Model)
+	})
+
 	mux.HandleFunc("POST /messages", func(w http.ResponseWriter, r *http.Request) {
 		// Native Anthropic Messages endpoint, so the demo can exercise both the
 		// passthrough path (protocols include "anthropic") and the translation

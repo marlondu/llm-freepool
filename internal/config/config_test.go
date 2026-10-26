@@ -298,6 +298,26 @@ func TestModelScopeSourceIsAccepted(t *testing.T) {
 	}
 }
 
+func TestCountTokensSourceConfig(t *testing.T) {
+	path := write(t, `{"sources":[{
+		"id":"claude","type":"anthropic_compatible","base_url":"https://anthropic.example/v1","count_tokens":true
+	}]}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load count_tokens source: %v", err)
+	}
+	if !cfg.Sources[0].CountTokens {
+		t.Fatal("count_tokens capability was dropped during load")
+	}
+
+	path = write(t, `{"sources":[{
+		"id":"openai","type":"openai_compatible","base_url":"https://openai.example/v1","count_tokens":true
+	}]}`)
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "count_tokens requires") {
+		t.Fatalf("Load OpenAI-only count_tokens source error = %v", err)
+	}
+}
+
 // TestSourceTypeVocabularyMatchesCatalog prevents the two type vocabularies
 // from drifting: internal/config aliases the catalog constants, and this test
 // fails loudly if that aliasing is ever replaced by duplicated literals.

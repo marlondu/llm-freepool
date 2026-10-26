@@ -40,7 +40,7 @@ cat > "$WORK/config.json" <<EOF2
   "state_dir": "$WORK/state",
   "server": { "bind": "127.0.0.1", "port": 8792 },
   "sources": [{ "id": "mock", "type": "openai_compatible", "base_url": "http://$MOCK_ADDR",
-                "protocols": ["openai", "anthropic"], "rpm_limit": 0 }],
+                "protocols": ["openai", "anthropic"], "count_tokens": true, "rpm_limit": 0 }],
   "probe": { "daily_l2_limit_per_source": 10 },
   "security": { "require_client_key": true, "admin_token_env": "GW_ADMIN_TOKEN" }
 }

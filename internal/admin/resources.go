@@ -39,6 +39,7 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 			"base_url":       src.BaseURL,
 			"enabled":        src.IsEnabled(),
 			"protocols":      src.EffectiveProtocols(),
+			"count_tokens":   src.CountTokens,
 			"rpm_limit":      src.RPM,
 			"weight":         src.Weight,
 			"extra_headers":  src.ExtraHeaders,
@@ -70,6 +71,7 @@ type sourceRequest struct {
 	RPM             int               `json:"rpm_limit"`
 	Weight          float64           `json:"weight"`
 	Protocols       []string          `json:"protocols"`
+	CountTokens     *bool             `json:"count_tokens"`
 	FreeRules       *config.FreeRules `json:"free_rules"`
 }
 
@@ -103,6 +105,7 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 			APIKeyEnv: req.APIKeyEnv, ExtraAPIKeyEnvs: req.ExtraAPIKeyEnvs,
 			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
 			Protocols: req.Protocols, Enabled: req.Enabled,
+			CountTokens: req.CountTokens != nil && *req.CountTokens,
 		}
 		if req.FreeRules != nil {
 			src.FreeRules = *req.FreeRules
@@ -112,6 +115,9 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 				src.Enabled = req.Enabled
 				if src.Enabled == nil {
 					src.Enabled = cfg.Sources[i].Enabled
+				}
+				if req.CountTokens == nil {
+					src.CountTokens = cfg.Sources[i].CountTokens
 				}
 				cfg.Sources[i] = src
 				return nil
@@ -1153,10 +1159,14 @@ func (s *Server) upsertSource(req sourceRequest) error {
 		src := config.Source{
 			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
 			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols, RPM: req.RPM,
+			CountTokens: req.CountTokens != nil && *req.CountTokens,
 		}
 		for i := range cfg.Sources {
 			if cfg.Sources[i].ID == req.ID {
 				src.Enabled = cfg.Sources[i].Enabled
+				if req.CountTokens == nil {
+					src.CountTokens = cfg.Sources[i].CountTokens
+				}
 				cfg.Sources[i] = src
 				return nil
 			}

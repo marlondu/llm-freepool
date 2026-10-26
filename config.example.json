@@ -18,6 +18,7 @@
         "openai",
         "anthropic"
       ],
+      "count_tokens": false,
       "enabled": true,
       "rpm_limit": 0,
       "weight": 0,

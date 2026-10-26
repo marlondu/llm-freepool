@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"llm-api-gateway/internal/auth"
+	"llm-api-gateway/internal/config"
 )
 
 func testLogger() logger {
@@ -242,5 +243,15 @@ func TestKeysCreateEchoesItsLimits(t *testing.T) {
 	}
 	if view.RPM != 20 || view.DailyTokenCap != 150000 {
 		t.Fatalf("stored limits = rpm %d / cap %d, want 20 / 150000", view.RPM, view.DailyTokenCap)
+	}
+}
+
+func TestBuildRegistryCarriesCountTokensCapability(t *testing.T) {
+	reg, _ := buildRegistry(config.Config{Sources: []config.Source{{
+		ID: "claude", Type: config.TypeAnthropicOnly, BaseURL: "http://upstream", CountTokens: true,
+	}}}, quietLogger())
+	src, ok := reg.Get("claude")
+	if !ok || !src.CountTokens {
+		t.Fatal("buildRegistry dropped the count_tokens capability")
 	}
 }

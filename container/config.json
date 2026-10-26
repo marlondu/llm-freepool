@@ -9,6 +9,7 @@
       "type": "openai_compatible",
       "base_url": "http://mockupstream:9099",
       "protocols": ["openai", "anthropic"],
+      "count_tokens": true,
       "rpm_limit": 120
     }
   ],

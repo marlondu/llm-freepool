@@ -32,6 +32,17 @@ type Request struct {
 	Thinking      json.RawMessage `json:"thinking,omitempty"`
 }
 
+// CountTokensRequest is a POST /v1/messages/count_tokens body. Unlike Messages,
+// this endpoint does not require max_tokens (FR-6.2).
+type CountTokensRequest struct {
+	Model      string          `json:"model"`
+	System     json.RawMessage `json:"system,omitempty"`
+	Messages   []Message       `json:"messages"`
+	Tools      []Tool          `json:"tools,omitempty"`
+	ToolChoice *ToolChoice     `json:"tool_choice,omitempty"`
+	Thinking   json.RawMessage `json:"thinking,omitempty"`
+}
+
 // ThinkingConfig is the stable subset of Anthropic's thinking configuration.
 type ThinkingConfig struct {
 	Type         string `json:"type"`
@@ -113,6 +124,11 @@ type Usage struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
+// CountTokensResponse is the exact token count returned by the upstream model.
+type CountTokensResponse struct {
+	InputTokens int `json:"input_tokens"`
+}
+
 // Stop reasons.
 const (
 	StopEndTurn   = "end_turn"
@@ -134,30 +150,57 @@ func Parse(body []byte) (Request, error) {
 	return req, nil
 }
 
+// ParseCountTokens decodes and validates a count_tokens request body.
+func ParseCountTokens(body []byte) (CountTokensRequest, error) {
+	var req CountTokensRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return CountTokensRequest{}, fmt.Errorf("invalid JSON body: %w", err)
+	}
+	if err := req.Validate(); err != nil {
+		return CountTokensRequest{}, err
+	}
+	return req, nil
+}
+
 // Validate reports request-level problems that must become a 400.
 func (r Request) Validate() error {
-	if len(r.Messages) == 0 {
-		return errors.New("field 'messages' is required and must not be empty")
+	if err := validateMessages(r.Messages); err != nil {
+		return err
 	}
 	if r.MaxTokens <= 0 {
 		// max_tokens is required by the Messages API, unlike OpenAI's optional
 		// max_tokens — this is a common source of 400s when clients migrate.
 		return errors.New("field 'max_tokens' is required and must be greater than 0")
 	}
-	for i, m := range r.Messages {
+	return validateThinking(r.Thinking, &r.MaxTokens)
+}
+
+// Validate reports count_tokens request problems that must become a 400.
+func (r CountTokensRequest) Validate() error {
+	if err := validateMessages(r.Messages); err != nil {
+		return err
+	}
+	return validateThinking(r.Thinking, nil)
+}
+
+func validateMessages(messages []Message) error {
+	if len(messages) == 0 {
+		return errors.New("field 'messages' is required and must not be empty")
+	}
+	for i, m := range messages {
 		if m.Role != "user" && m.Role != "assistant" {
 			return fmt.Errorf("messages[%d].role must be 'user' or 'assistant'", i)
 		}
 	}
-	return r.validateThinking()
+	return nil
 }
 
-func (r Request) thinkingConfig() (*ThinkingConfig, error) {
-	if len(r.Thinking) == 0 {
+func thinkingConfig(raw json.RawMessage) (*ThinkingConfig, error) {
+	if len(raw) == 0 {
 		return nil, nil
 	}
 	var cfg ThinkingConfig
-	if err := json.Unmarshal(r.Thinking, &cfg); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("field 'thinking' must be an object: %w", err)
 	}
 	if cfg.Type == "" {
@@ -166,8 +209,8 @@ func (r Request) thinkingConfig() (*ThinkingConfig, error) {
 	return &cfg, nil
 }
 
-func (r Request) validateThinking() error {
-	cfg, err := r.thinkingConfig()
+func validateThinking(raw json.RawMessage, maxTokens *int) error {
+	cfg, err := thinkingConfig(raw)
 	if err != nil || cfg == nil {
 		return err
 	}
@@ -179,7 +222,7 @@ func (r Request) validateThinking() error {
 		if *cfg.BudgetTokens < 1024 {
 			return errors.New("field 'thinking.budget_tokens' must be at least 1024")
 		}
-		if *cfg.BudgetTokens >= r.MaxTokens {
+		if maxTokens != nil && *cfg.BudgetTokens >= *maxTokens {
 			return errors.New("field 'thinking.budget_tokens' must be less than 'max_tokens'")
 		}
 	case "disabled", "adaptive":
@@ -194,11 +237,15 @@ func (r Request) validateThinking() error {
 
 // RequiresNativeThinking reports whether lossless serving requires Anthropic Messages.
 func (r Request) RequiresNativeThinking() bool {
-	cfg, err := r.thinkingConfig()
+	return requiresNativeThinking(r.Thinking, r.Messages)
+}
+
+func requiresNativeThinking(raw json.RawMessage, messages []Message) bool {
+	cfg, err := thinkingConfig(raw)
 	if err == nil && cfg != nil && cfg.Type != "disabled" {
 		return true
 	}
-	for _, m := range r.Messages {
+	for _, m := range messages {
 		blocks, err := m.Blocks()
 		if err != nil {
 			continue
@@ -258,17 +305,27 @@ func (r Request) SystemText() string {
 }
 
 // PromptBytes estimates the request's prompt size, used for the context filter.
-func (r Request) PromptBytes() int {
-	total := len(r.System)
-	for _, m := range r.Messages {
+func (r Request) PromptBytes() int { return promptBytes(r.System, r.Messages) }
+
+// PromptBytes estimates the count_tokens prompt size for the context filter.
+func (r CountTokensRequest) PromptBytes() int { return promptBytes(r.System, r.Messages) }
+
+func promptBytes(system json.RawMessage, messages []Message) int {
+	total := len(system)
+	for _, m := range messages {
 		total += len(m.Content)
 	}
 	return total
 }
 
 // HasVision reports whether any message carries an image block.
-func (r Request) HasVision() bool {
-	for _, m := range r.Messages {
+func (r Request) HasVision() bool { return hasVision(r.Messages) }
+
+// HasVision reports whether a count_tokens request carries an image block.
+func (r CountTokensRequest) HasVision() bool { return hasVision(r.Messages) }
+
+func hasVision(messages []Message) bool {
+	for _, m := range messages {
 		blocks, err := m.Blocks()
 		if err != nil {
 			continue
@@ -285,6 +342,9 @@ func (r Request) HasVision() bool {
 
 // HasTools reports whether the request offers tools.
 func (r Request) HasTools() bool { return len(r.Tools) > 0 }
+
+// HasTools reports whether the count_tokens request offers tools.
+func (r CountTokensRequest) HasTools() bool { return len(r.Tools) > 0 }
 
 // Error is the Anthropic error envelope (FR-6.8).
 type Error struct {

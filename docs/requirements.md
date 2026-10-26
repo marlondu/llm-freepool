@@ -208,7 +208,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | 编号 | 需求 | 优先级 |
 |---|---|---|
 | FR-6.1 | OpenAI 兼容端点：`POST /v1/chat/completions`（含 `stream=true`、`tools`、`tool_choice`、`response_format`、`stop`、`n=1`）、`GET /v1/models`、`GET /v1/models/{id}`；`POST /v1/completions` 为 P2 | P0 |
-| FR-6.2 | Anthropic 兼容端点：`POST /v1/messages`（含 `stream=true`、`tools`、`system`）、`POST /v1/messages/count_tokens` 为 P2 | P0 |
+| FR-6.2 | Anthropic 兼容端点：`POST /v1/messages`（含 `stream=true`、`tools`、`system`）、`POST /v1/messages/count_tokens`（P2 已实现） | P0 |
 | FR-6.3 | 鉴权兼容：OpenAI 侧读 `Authorization: Bearer <gw-key>`；Anthropic 侧读 `x-api-key: <gw-key>`，接受并透传 `anthropic-version`（缺省按 `2023-06-01`）与 `anthropic-beta` | P0 |
 | FR-6.4 | **翻译策略：原生直通优先**——若上游支持与入站相同的协议（如 OpenRouter 同时提供 `/v1/chat/completions` 与 `/v1/messages`），则**不做字段翻译**，直接改写模型名转发，最大限度避免语义损耗；仅当上游不支持目标协议时才启用翻译器 | P0 |
 | FR-6.5 | 请求字段映射（翻译路径）：<br>`messages[role=system]` ↔ Anthropic 顶层 `system`<br>`max_tokens` / `max_completion_tokens` ↔ Anthropic 必填 `max_tokens`（OpenAI 未提供时填默认值，可取 min(1024, 模型上限)）<br>`stop` ↔ `stop_sequences`<br>`top_k`（Anthropic 有、OpenAI 无）→ 丢弃并记 warning<br>`tools[{type:function,function:{name,description,parameters}}]` ↔ `tools[{name,description,input_schema}]`<br>`tool_choice` ↔ Anthropic `tool_choice`（`auto`/`any`/`tool`） | P0 |
@@ -414,6 +414,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | GET | `/v1/models` | OpenAI 兼容模型列表（`?scope=available\|all\|free`） |
 | GET | `/v1/models/{id}` | 单模型信息 |
 | POST | `/v1/messages` | Anthropic 兼容（`stream`、`tools`、`system`） |
+| POST | `/v1/messages/count_tokens` | Anthropic 精确输入 Token 计数（源需显式声明能力） |
 | GET | `/healthz`, `/readyz` | 健康检查 |
 
 **响应头（诊断用，非标准）**：`X-Gateway-Model`、`X-Gateway-Source`、`X-Gateway-Attempts`、`X-Request-Id`
