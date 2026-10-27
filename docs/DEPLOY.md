@@ -1,8 +1,8 @@
 # 部署方案（远程服务器）
 
 本文记录 llm-api-gateway 在远程服务器上的部署形态、安装/升级流程、日常运维、
-故障排查与加固建议。所有"实测"数据来自 2026-09-26 对 `admin@112.126.66.21`
-的真实部署与验证。
+故障排查与加固建议。当前"实测"数据来自 2026-10-27 对 `root@123.57.151.189`
+的真实升级与验证；该主机使用 root SSH 密钥免密登录。
 
 ---
 
@@ -10,12 +10,12 @@
 
 | 项 | 值 |
 |---|---|
-| 系统 | Ubuntu 24.04.2 LTS (Noble)，kernel 6.8.0-63 |
+| 系统 | Ubuntu 24.04.5 LTS (Noble)，kernel 6.8.0-139-generic |
 | 架构 / CPU | x86_64 / 2 vCPU |
-| 内存 / 磁盘 | 894 MB（可用 531 MB）/ 30 GB（已用 2.9 GB） |
-| 工具链 | **无 Go、无 Docker**（因此走交叉编译 + 静态二进制） |
-| init | systemd（running），`sudo` 免密 |
-| 原有服务 | 无（部署前仅 22 端口在听，无同名 unit） |
+| 内存 / 磁盘 | 1.7 GiB（可用 1.2 GiB）/ 40 GB（已用 2.8 GB） |
+| 工具链 | **无 Go、无 Docker、无 Node**（因此走交叉编译 + 静态二进制） |
+| init / 登录 | systemd（running）；root SSH 密钥免密登录 |
+| 升级前服务 | `llm-api-gateway` `509c486` active/enabled；nginx active，反向代理已配置 |
 | 防火墙 | ufw inactive，iptables INPUT ACCEPT |
 
 因为目标机没有 Go 也没有 Docker，**不能**用 `make build` 在远端编译，也不能用
@@ -89,7 +89,7 @@ cp bin/gateway bin/mockupstream tmp/bundle/bin/
 cp deploy/{install.sh,verify.sh,setkey.sh,llm-api-gateway.service} tmp/bundle/deploy/
 cp config.example.json README.md tmp/bundle/
 (cd tmp/bundle && tar czf ../bundle.tar.gz .)
-scp tmp/bundle.tar.gz admin@<host>:/tmp/
+scp tmp/bundle.tar.gz root@<host>:/tmp/
 ```
 
 远端：
@@ -112,7 +112,7 @@ sudo systemctl restart llm-api-gateway
 ### 3.2 填密钥（只经 stdin，不进 argv/历史/日志）
 
 ```bash
-printf 'OPENROUTER_API_KEY=%s\n' "$KEY" | ssh admin@<host> 'sudo bash ~/deploy/setkey.sh'
+printf 'OPENROUTER_API_KEY=%s\n' "$KEY" | ssh root@<host> 'sudo bash ~/deploy/setkey.sh'
 ```
 
 `setkey.sh` 逐字替换 `env` 里的 `OPENROUTER_API_KEY` 一行，保留
@@ -151,22 +151,22 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 > 不会。不加载就会看到"no credential is set"这种**假告警**，把排查引向不存在
 > 的问题。
 
-### 4.1 本次真实部署的验证结果
+### 4.1 本次真实升级的验证结果（2026-10-27）
 
 | 项 | 结果 |
 |---|---|
-| 构建身份 | `dcfe7a9 (dcfe7a9e5bc1) go1.27.1`，静态链接 `CGO_ENABLED=0` |
-| systemd | active + enabled，`NRestarts=0` |
+| 构建身份 | `770602d (770602d9c8b0) go1.27.1`，静态链接 `CGO_ENABLED=0` |
+| systemd | active + enabled，`NRestarts=0`，部署后无 warning 日志 |
 | check-config | 0 error / 0 warning |
-| check-key | `label=sk-or-v1-32d...a4d free_tier=false remaining=3.0000 limit=3.0000` |
-| 发现 | OpenRouter 458 条目录 → 21 条免费（18 available / 1 candidate / 2 quarantined） |
-| OpenAI 入口 | `POST /v1/chat/completions` → **200**，`X-Gateway-Source: openrouter`，`X-Gateway-Model: stealth/space-bunny-alpha`，`cost: 0`，TTFT 1.8–3.5 s |
-| Anthropic 入口 | `POST /v1/messages`（`x-api-key`）→ **200**，`type: message`，`stop_reason: end_turn`，`cost: 0` |
-| SSH 隧道 | 本地 18787 → 远端 8787 全部端点可用，隧道内真实推理 200 |
-| 持久化 | 重启后 `pool restored entries=21`；`space-bunny-alpha CALLS=3 OK%=100 p50=1903ms` 保留 |
-| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 39 条序列无凭据；状态文件 0600/0700 属主 `llm-gateway` |
-| 配置落盘 | `PUT /admin/api/policy` → **200**，`config.json` mtime 更新并生成 `backups/config-*.json`；有效策略值与改前逐项一致（回写无损） |
-| 隔离 | `/etc/llm-api-gateway` 对服务账户不可写（凭据目录无法被篡改） |
+| check-key | `label=sk-or-v1-32d...a4d free_tier=false remaining=3.0000 limit=3.0000`；不耗推理额度 |
+| 池状态 | 20 个条目：15 available / 2 degraded / 3 quarantined；重启后保留 |
+| 完整验证 | `/opt/llm-api-gateway/deploy/verify.sh` 全部通过 |
+| 公网反代 | `http://123.57.151.189/healthz` 与 `/readyz` 均 200，版本为 `770602d` |
+| count_tokens | 匿名请求 401；认证后、未声明上游能力时返回 503 `count_tokens_unavailable`，未调用推理 |
+| SSH | `BatchMode=yes` 下 root 密钥免密登录成功 |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway` |
+| 配置与隔离 | 状态目录和配置可写，`/etc/llm-api-gateway` 对服务账户不可写；已有配置与密钥未被升级覆盖 |
+| 回滚 | 旧二进制、VERSION、deploy 脚本和 systemd unit 备份在 `/root/deploy-backups/509c486-20261027154119` |
 
 `/admin/` 匿名返回 200 是**设计如此**：那只是控制台的静态外壳（8.5 KB HTML，
 不含任何数据），数据全部来自需要令牌的 `/admin/api/*`。
@@ -182,11 +182,11 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 1. **SSH 隧道**（管理面专用，无需开放端口）
 
    ```bash
-   ssh -N -L 8787:127.0.0.1:8787 admin@112.126.66.21
+   ssh -N -L 8787:127.0.0.1:8787 root@123.57.151.189
    # 浏览器打开 http://127.0.0.1:8787/admin/ 即为控制台
    ```
 
-2. **反向代理 + TLS**（推理流量走公网）—— 见 §5.1
+2. **反向代理**（推理流量走公网；当前 HTTP，可选 TLS）—— 见 §5.1
 
 3. 改单元里的 `-bind` 直接对外监听 —— **不推荐**：等于把一个能花你上游额度的
    端点直接暴露在无 TLS 的明文链路上。
@@ -195,19 +195,19 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 
 ```bash
 sudo ./deploy/nginx/install-deps.sh                    # nginx + certbot(snap, 需 >= 5.4)
-sudo ./deploy/nginx/issue-cert.sh 112.126.66.21         # 先 staging 再生产
+sudo ./deploy/nginx/issue-cert.sh 123.57.151.189         # 先 staging 再生产
 ```
 
 | 项 | 值 |
 |---|---|
-| 对外地址 | `http://112.126.66.21/v1`（**明文 HTTP，未启用 TLS**） |
+| 对外地址 | `http://123.57.151.189/v1`（**明文 HTTP，未启用 TLS**） |
 | 暴露路径 | `/v1/*`、`/admin/*`、`/healthz`、`/readyz`、`/metrics` |
 | 未暴露 | 其余路径 → 404（防止网关新增端点时被顺手发布） |
 | 鉴权 | `/v1/*` 需客户端密钥；`/admin/*` 需 `GW_ADMIN_TOKEN` + CSRF 头 |
 | 限流 | 推理每 IP `30r/s` burst 20；管理面 `5r/s` burst 10；超限 **429** |
 | 审计日志 | `/var/log/nginx/llm-api-gateway.access.log` 含 `model` / `src` / `attempts` / `rid` |
-| 防火墙 | ufw：默认 deny incoming，仅 22 / 80 |
-| 证书 | 磁盘上仍留有一张 6 天的 Let's Encrypt IP 证书（未启用），见下 |
+| 监听 / 防火墙 | 仅 22 / 80 在听；UFW 当前为 **inactive** |
+| TLS | 未配置，443 连接拒绝；旧证书有效期说明已过期，不能作为当前状态依据 |
 
 **当前是明文 HTTP，这是运维方的选择，不是疏漏。** 代价写在配置注释里，这里再列一次：
 
@@ -219,13 +219,9 @@ sudo ./deploy/nginx/issue-cert.sh 112.126.66.21         # 先 staging 再生产
 
 可接受的前提是流量可信（专线 / VPN / 内网），或者这把密钥视为一次性、可随时轮换。
 
-**要恢复 TLS**（证书还在，10-04 前有效，两步）：
-
-```bash
-# 1. 把 deploy/nginx/tls-server-block.conf 里的 server{} 追加到站点配置
-# 2. 把 :80 的 location / 改成跳转：location / { return 301 https://$host$request_uri; }
-sudo nginx -t && sudo systemctl reload nginx
-```
+**要启用 TLS**：先重新签发一张当前有效的 IP 证书，再把
+`deploy/nginx/tls-server-block.conf` 里的 `server{}` 加入站点配置；最后执行
+`sudo nginx -t && sudo systemctl reload nginx`。不要继续依赖旧配置注释里的证书日期。
 
 `/v1/models` 等路径在 HTTPS 下同样可用，无需改动网关。
 
@@ -544,25 +540,27 @@ sudo -u llm-gateway $G tasks    -config $C -failed -since 168h
 
 **后来补上的**（相对本文早期版本）：
 
-- ufw 已启用（默认 deny incoming），只放行 22 / 80 / 443
+- root SSH 密钥免密登录已验证（`BatchMode=yes`），无需交互式口令
 - 客户端密钥已限速：`rpm=20`（对齐上游免费档上限）+ `daily_token_cap=150000`
 - 旧的无限制密钥已撤销（其明文曾出现在对话记录里，不宜继续有效）
 - 公网访问日志带 `X-Gateway-*` 审计字段，可回答"这次请求到底用了哪个模型"
 
 **仍建议补的**（按性价比排序）：
 
-1. **证书续期监控**：6 天证书靠 timer 静默续期，timer 一旦停就要 6 天后才发现。
-   把 `verify.sh` 的 certificate 检查挂到 cron，或对 `/healthz` 做外部探活
-2. **状态备份**：`/var/lib/llm-api-gateway` 只有轮转副本（现 21 个文件、428 KB）。
+1. **启用 TLS 与防火墙**：当前公网管理面和推理面均为明文 HTTP，UFW 为 inactive。
+   先限制暴露面，再签发有效证书并启用 443。
+2. **证书续期监控**：启用 TLS 后，把 `verify.sh` 的 certificate 检查挂到 cron，
+   或对 `/healthz` 做外部探活。
+3. **状态备份**：`/var/lib/llm-api-gateway` 只有轮转副本。
    加一条每日 cron 打包到异地，密钥文件 `env` 单独加密备份。
-3. **磁盘水位告警**：状态目录会缓慢增长（探测轨迹、备份轮转），当前用量可忽略，
-   但 30 GB 的盘值得一条 80% 告警。
-4. **上游额度告警**：`check-key` 可读到 `limit_remaining`。免费额度耗尽会表现为
+4. **磁盘水位告警**：状态目录会缓慢增长（探测轨迹、备份轮转），当前用量可忽略，
+   但 40 GB 的盘值得一条 80% 告警。
+5. **上游额度告警**：`check-key` 可读到 `limit_remaining`。免费额度耗尽会表现为
    大量 429/402 与熔断，建议把 `gateway_pool_entries{state="quarantined"}` 与
    请求失败率接进告警。
-5. **给探测设上限**：`probe.daily_l2_limit_per_source`（当前 10）是唯一会花额度的
+6. **给探测设上限**：`probe.daily_l2_limit_per_source`（当前 10）是唯一会花额度的
    开关。OpenRouter 侧 L1 免费（端点统计）所以大多数探测不花钱，但 L2 会。
-6. 若日后要接 ModelScope：先 `export MODELSCOPE_API_KEY=...` 写进 `env`，再把
+7. 若日后要接 ModelScope：先 `export MODELSCOPE_API_KEY=...` 写进 `env`，再把
    `config.json` 里那个源 `enabled: true`，并复核 L2 预算（该站无 L1，每次探测
    都花额度）。见 `docs/SOURCES.md`。
 
