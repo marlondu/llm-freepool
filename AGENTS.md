@@ -175,14 +175,3 @@ make serve      # 起服务
   ≥$10 后 1000 请求/日），因此**探测必须受预算约束**（FR-3.2），不得为验证乱打请求。
 - 协议：OpenAI `/v1/chat/completions`；Anthropic `/v1/messages`（OpenRouter 两种都提供，
   故 FR-6.4 优先"原生直通"而非翻译）。
-
-## 历史（决策留痕）
-
-本工作区原本是 **Mojo 开发工作区**（目录名 `mojo`）；2026-09-20 定案改用 Go，
-Mojo 项目（uv + `max[all]` 骨架）及全部 Mojo 工具残留物（`.pi/skills/`、`skills/`、
-mojo-docs 的 `.mcp.json`）已彻底删除，目录也在 2026-09-22 更名为
-`llm-api-gateway`。本仓现为纯 Go 项目。
-
-Mojo 调研结论仍保留在文档中作为决策留痕：`docs/requirements.md` §8.1 与 §13 附录 A、
-`docs/tech-spike.md` §4。若后续需要本地推理或自定义 GPU kernel，Mojo + MAX 仍是正确
-选择，可作为独立项目重新引入。

@@ -36,7 +36,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 - N1 不做多租户 / 用户体系（只有单个管理员视角 + 网关 API key）
 - N2 不做计费、账单、成本核算（仅供免费模型使用）
 - N3 不做高可用集群 / 分布式部署（单进程单机）
-- N4 不做模型微调、训练、本地推理（不是 MAX 的 serve 场景）
+- N4 不做模型微调、训练、本地推理
 - N5 不做 embeddings / 图像生成 / 语音（除非后续提出，见 Q2）
 - N6 不做请求/响应内容的长期存储（只存统计与元数据，不存对话内容）
 
@@ -486,7 +486,7 @@ POST   /admin/api/login              POST /admin/api/logout
 
 **结论：Go 1.27（单进程、单二进制、零第三方依赖）。**
 
-**为什么放弃 Mojo**（完整调研留痕见 §14 附录 A）：本项目的需求剖面是纯 IO 编排——HTTP 服务端+客户端、TLS、SSE 流式反代、定时任务、JSON、静态页面托管——而这恰是 Mojo 生态最薄弱处：Mojo 1.0 stdlib **没有**网络/HTTP/JSON/TLS（`std.net` 不存在），`async` 能解析但未完成，线程需 FFI；唯一可用的全栈网络库 flare 需要 pixi + conda 编译 C 依赖；同类库 lightbug_http 已于 2026-05 归档。Mojo 的优势区间（GPU 内核、数值计算、MAX 推理）与本项目无关。
+**为什么是 Go**：本项目的需求剖面是纯 IO 编排——HTTP 服务端+客户端、TLS、SSE 流式反代、定时任务、JSON、静态页面托管。Go 的 stdlib 把这些全部覆盖（`net/http`、`crypto/tls`、`http.Flusher`、`encoding/json`、`go:embed`），静态链接产出单二进制（NFR-5），并发模型天然适配流式转发（NFR-1），且零第三方依赖（D10）。
 
 **语言对比（对照本项目需求剖面）**：
 
@@ -511,7 +511,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | G3 服务端 + SSE 流式透传不缓冲 | ✅ mock 400ms/块 → 观测间隔 403/399/403ms；另有确定性 gated 测试 |
 | G4 后台周期任务不阻塞请求路径 | ✅ 5s 间隔任务按期执行；`Start()` <100ms 返回；任务不自我并发 |
 
-**被否决的方案**：① 全 Mojo + flare（生态风险高，需放弃 uv 改用 pixi + conda FFI 构建）；② Python + Mojo 核心（Mojo 成分被稀释，收益不明）；③ 二开 new-api / LiteLLM（AGPL 或许可受限，且**均未做「免费模型自动发现 + 最新优先」**这一核心差异化）。
+**被否决的方案**：二开 new-api / LiteLLM（AGPL 或许可受限，且**均未做「免费模型自动发现 + 最新优先」**这一核心差异化）。
 
 ### 8.2 其它决策
 
@@ -594,41 +594,13 @@ POST   /admin/api/login              POST /admin/api/logout
 | Q2 | 是否需要 embeddings / 图像 / 语音端点？ | 影响协议层范围 |
 | Q3 | 是否需要多用户（各自独立的网关 key 与配额）？ | 影响鉴权与限额设计（FR-10） |
 | Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-api-gateway.service`+`deploy/install.sh`（systemd 支持开机自启） |
-| Q5 | ~~D1 是否接受从 uv 切换到 pixi（方案 A）~~ | ✅ **已解决**：改用 **Go 1.27**（§8.1），Mojo 项目已移除 |
-| Q6 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
-| Q7 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |
-| Q8 | 探测预算默认值是否按"50 请求/日"账号设定（即 L2 每日 ≤10）？ | 影响 FR-3.2 默认参数 |
+| Q5 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
+| Q6 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |
+| Q7 | 探测预算默认值是否按"50 请求/日"账号设定（即 L2 每日 ≤10）？ | 影响 FR-3.2 默认参数 |
 
 ---
 
-## 13. 附录 A：Mojo 生态调研（决策留痕）
-
-> 本节记录 2026-09-19 的调研结果，用于解释 §8.1 “为什么放弃 Mojo”。技术上已不再约束本项目，仅作决策证明保留。
-
-| 能力 | Mojo 1.0 stdlib | 结论 |
-|---|---|---|
-| TCP/UDP socket、DNS、TLS | ❌ 无（`std.net` 不存在，仅有 `std.subprocess` 等；socket 仍是 roadmap 提案） | 必须依赖第三方库或 C FFI |
-| HTTP 服务端 / 客户端 / SSE | ❌ 无 | 同上 |
-| JSON 解析 | ❌ 无 | 需第三方库 |
-| 定时器 | ⚠️ 有 `std.time.sleep`/`global_perf_counter_ns`；无 stdlib 定时器 | 需自建循环或依赖库 |
-| 线程 / async | ⚠️ `async def`/`await` 能解析但未完成，勿用；线程需 FFI | 后台任务需特殊处理 |
-
-**当时评估的候选库**：
-
-| 库 | 作用 | 状态 | 与 Mojo 1.0 稳定版兼容 | 备注 |
-|---|---|---|---|---|
-| flare | 全栈网络：HTTP/1.1+2+3 服务端与客户端、TLS、SSE、流式代理面、连接池、重试、Prometheus 指标、TestClient | 活跃（v0.10.0） | ✅ `mojo >=1.0.0,<2.0.0` | 需 **pixi**（conda 依赖 OpenSSL/zlib/brotli + 激活期编译 FFI 包装）；客户端流式下载 ALPN 固定 http/1.1 |
-| floki | HTTP 客户端（libcurl） | 活跃（v0.4.0） | ✅ `mojo >=1.0.0,<1.1.0` | 需 libcurl C shim（`curl_wrapper`），仅客户端 |
-| EmberJson | JSON 库（纯 Mojo） | 活跃 | 未验证 | — |
-| lightbug_http | HTTP 框架 | ❌ **已于 2026-05-12 归档** | 不建议采用 | README 指向 flare/floki/EmberJson |
-
-**当时的 M0 门槛（四项）与结局**：前两项（工具链跑通、真实目录抓取）与第三项（SSE 转发）在 Go 下均轻松达成；第四项（后台任务）在 Mojo 下需依赖反应堆定时器/子进程/pthread FFI，而 Go 下即 `goroutine + ticker`。该差异是本次语言切换的直接依据。
-
-> 附注：Mojo/MAX 在 **GPU 内核与推理服务** 场景仍然是对的选择（工作区已无 Mojo 技能；若后续项目需要推理，可作为独立项目重新引入）。若后续需要本地推理或自定义 kernel，Mojo 仍可作为独立项目重新引入。
-
----
-
-## 14. 参考资料
+## 13. 参考资料
 
 - OpenRouter Models API（目录、`pricing`、免费变体）：<https://openrouter.ai/docs/guides/overview/models>
 - OpenRouter 模型变体与 `:free` 语义：<https://openrouter.ai/docs/guides/routing/model-variants/overview>
@@ -636,13 +608,6 @@ POST   /admin/api/login              POST /admin/api/logout
 - OpenRouter 速率与额度限制（免费档 20/分、50/日；充值 >$10 后 1000/日；`429`/`402` 处理）：<https://openrouter.ai/docs/api_reference/limits>
 - Anthropic Messages API 与流式事件：<https://platform.claude.com/docs/en/build-with-claude/streaming>
 - OpenAI Chat Completions 与 SSE 流式：<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/>
-- Mojo 模块与包：<https://mojolang.org/docs/manual/packages.md>
-- Mojo C FFI：<https://mojolang.org/docs/manual/c-ffi/>
-- flare（Mojo 全栈网络库，能力清单）：<https://github.com/ehsanmok/flare> · `docs/features.md`
-- floki（Mojo HTTP 客户端）：<https://github.com/thatstoasty/floki>
-- lightbug_http（**已归档**，替代关系说明）：<https://github.com/Lightbug-HQ/lightbug_http>
-- EmberJson（纯 Mojo JSON）：<https://github.com/bgreni/EmberJson>
-- flare（Mojo 全栈网络库）：<https://github.com/ehsanmok/flare>
 - Go 1.27 版本下载（官方 tarball）：<https://go.dev/dl/>
 - Go `net/http` 与 `httputil.ReverseProxy`（流式反代参考）：<https://pkg.go.dev/net/http/httputil>
 - new-api（Go 网关，架构参考）：<https://github.com/Calcium-Ion/new-api>
