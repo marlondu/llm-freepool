@@ -44,6 +44,7 @@ build: $(BIN)/.console-stamp
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
 
 $(BIN)/.console-stamp: $(CONSOLE_SOURCES)
+	@mkdir -p $(BIN)
 	@if [ -z "$(CONSOLE_SOURCES)" ] && [ -f internal/web/dist/index.html ]; then \
 		touch $@; \
 	else \
