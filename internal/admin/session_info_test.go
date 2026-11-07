@@ -344,3 +344,50 @@ func containsString(list []string, want string) bool {
 	}
 	return false
 }
+
+// TestSessionProbeWithoutCookieIsAnonymous pins the one deliberate difference
+// between this route and the rest of /admin/api: a caller with no session cookie at
+// all gets 200 {"authenticated": false} instead of 401.
+//
+// The console calls this route on every page load to decide whether to render the
+// login card. A 401 there is correct, but the browser logs every failed response as
+// a console error, so the login screen — the calmest page in the product — carried
+// one red line, and T28 had to whitelist it (docs/requirements-20260929.md, T19).
+// Answering the question instead of refusing it removes the noise without weakening
+// anything: a cookie that exists but does not verify still 401s, because that is a
+// real session ending rather than a caller who never had one.
+func TestSessionProbeWithoutCookieIsAnonymous(t *testing.T) {
+	s, _ := matrixServer(t)
+
+	rec := call(t, s, http.MethodGet, "/admin/api/session", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("anonymous /session = %d, want 200 (body %s)", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Authenticated *bool    `json:"authenticated"`
+		Capabilities  []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("anonymous /session body is not JSON: %v (%s)", err, rec.Body.String())
+	}
+	if body.Authenticated == nil || *body.Authenticated {
+		t.Errorf("authenticated = %v, want an explicit false: the console keys off "+
+			"this field, and an absent one would have to be guessed", body.Authenticated)
+	}
+	if len(body.Capabilities) != 0 {
+		t.Errorf("capabilities = %v, want none for an anonymous caller", body.Capabilities)
+	}
+}
+
+// TestSessionProbeWithForgedCookieIsStill401 is the other half of the rule: the
+// friendly answer above must not extend to a cookie that was sent but does not
+// verify. That is a session that ended, and the console has to fall back to the
+// login form instead of rendering an empty console.
+func TestSessionProbeWithForgedCookieIsStill401(t *testing.T) {
+	s, _ := matrixServer(t)
+
+	rec := call(t, s, http.MethodGet, "/admin/api/session", auth.SessionCookie+"=forged", "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged cookie on /session = %d, want 401", rec.Code)
+	}
+}

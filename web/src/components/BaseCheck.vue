@@ -1,4 +1,6 @@
 <script setup>
+import { computed, useId } from 'vue'
+
 // 一个带标签的复选框。
 //
 // 它看起来是"三行就能写完"的东西，但**表单里散落着手搓的复选框就已经是三份了**
@@ -9,17 +11,24 @@
 // 所以它要和旁边的输入框**同一基线**。而输入框的高度 = padding(7px*2) + 行高，
 // 复选框只有 16px，所以要往下压一点才齐。写成 7px 是量出来的，换了字号就得重量——
 // 这是它该被收进组件而不是各处手搓的另一个理由。
-defineProps({
+const props = defineProps({
   modelValue: { type: Boolean, default: false },
   label:     { type: String, required: true },
   disabled:  { type: Boolean, default: false },
+  // Same reason as BaseSelect: the checkbox itself must carry the name, not the
+  // wrapping <label>. A bare checkbox is what Chrome reports as an unnamed field.
+  id:        { type: String, default: '' },
 })
 const emit = defineEmits(['update:modelValue'])
+
+const autoId = useId()
+const controlId = computed(() => props.id || autoId)
 </script>
 
 <template>
   <label class="check" :class="{ 'is-disabled': disabled }">
     <input
+      :id="controlId"
       type="checkbox"
       :checked="modelValue"
       :disabled="disabled"

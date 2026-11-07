@@ -72,8 +72,18 @@ async function fetchSession() {
   session.loading = true
   session.error = ''
   try {
-    session.me = await api('/session')
-    session.state = session.me.must_change_password ? 'must-change' : 'ready'
+    const me = await api('/session')
+    // 服务端对"浏览器根本没有会话 cookie"这种情况回 200 + authenticated:false，
+    // 而不是 401：401 会被浏览器记成一条 console error，而首屏那条红色恰好是
+    // 每次验收都要人肉排除的噪声。cookie 存在但验不过的仍然是 401（那是真的
+    // "会话没了"），走下面的分支。
+    if (me && me.authenticated === false) {
+      session.me = null
+      session.state = 'anonymous'
+    } else {
+      session.me = me
+      session.state = me.must_change_password ? 'must-change' : 'ready'
+    }
   } catch (err) {
     if (err instanceof ApiError && err.isUnauthenticated) {
       session.me = null

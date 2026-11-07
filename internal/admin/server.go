@@ -221,6 +221,30 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 		return guard(need, true, h)
 	}
 
+	// The console probes the session route on every page load to learn whether
+	// anyone is signed in. With no session cookie at all, "nobody" is the answer,
+	// and answering 401 made the browser log a console error on the login screen —
+	// the single line T28 had to whitelist (docs/requirements-20260929.md, T19).
+	// So the no-cookie case answers 200 with authenticated:false. A cookie that
+	// exists but does not verify still goes through the guard and gets 401: that
+	// is a real "your session ended", and the console must act on it.
+	//
+	// The route stays in the permission matrix and still declares CapSelfService,
+	// because the authenticated path is unchanged; only the case where there is
+	// nobody to authorize is answered here.
+	sessionProbe := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if _, err := r.Cookie(auth.SessionCookie); err != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"authenticated": false,
+					"capabilities":  []string{},
+				})
+				return
+			}
+			h(w, r)
+		}
+	}
+
 	// The one endpoint a forced-change account may reach (FR-14.3). It is a real
 	// route rather than part of the guard, because the guard's job is to decide
 	// whether a given request is allowed through, not to invent endpoints.
@@ -251,8 +275,10 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// Who am I, and what may I do. Declared with CapSelfService, which both roles
 	// hold: every signed-in caller needs to render its own interface, and the console
 	// gets its answers from here rather than from a role table in JavaScript
-	// (FR-14.12). It is a read, so it is not audited — the console polls it.
-	mux.HandleFunc("GET /admin/api/session", read(CapSelfService, s.handleSession))
+	// (FR-14.12). It is a read, so it is not audited — the console polls it. An
+	// anonymous caller with no cookie at all is answered by sessionProbe with 200
+	// instead of 401; see the comment on that closure.
+	mux.HandleFunc("GET /admin/api/session", sessionProbe(read(CapSelfService, s.handleSession)))
 
 	// Reading the directory is a separate capability from changing it: a deployment
 	// may well want an operator who can see the accounts and their key counts but
