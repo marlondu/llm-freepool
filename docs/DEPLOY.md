@@ -171,6 +171,25 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 `/admin/` 匿名返回 200 是**设计如此**：那只是控制台的静态外壳（8.5 KB HTML，
 不含任何数据），数据全部来自需要令牌的 `/admin/api/*`。
 
+### 4.2 本次真实升级的验证结果（2026-11-11，具名策略）
+
+升级内容：具名路由策略（FR-4.7）的配置、路由、管理 API 与控制台两栏编辑页。
+沿用 §3.1 的交叉编译 + `install.sh` 流程，已有 `config.json` 与 `env` 未被覆盖
+（升级前另存了 `/root/config.json.bak-20261111210304`）。
+
+| 项 | 结果 |
+|---|---|
+| 构建身份 | `89d48f9 (89d48f9179c5) go1.27.3`，`GOOS=linux GOARCH=amd64`，静态链接 |
+| check-scripts / test | 本地通过（含 `internal/admin` 能力矩阵与策略 API 用例） |
+| systemd | active + enabled，重启后无 warning 日志 |
+| check-config | 0 error / **1 warning**：`source modelscope no credential is set`；这是该源未配密钥的既有状态，与本次升级无关 |
+| check-key | openrouter `remaining=3.0000 limit=3.0000`；modelscope 目录公开、凭据待首次请求验证；均不耗推理额度 |
+| 完整验证 | `sudo /opt/llm-api-gateway/deploy/verify.sh` 全部通过，退出码 0 |
+| 公网反代 | `/healthz`、`/readyz` 200，版本 `89d48f9`；`/admin/` 200 |
+| 策略 API | `GET /admin/api/policies` 返回 `default=auto`，`policies[0]` 为内建 `auto`（不可删除） |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway` |
+| 回滚 | 如需回退到 `fe8d6d8`，重新部署该版本的 bundle 即可；旧二进制不认识 `policies` 键，回退前先确认配置里尚未写入具名策略 |
+
 ---
 
 ## 5. 访问方式
