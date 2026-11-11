@@ -14,17 +14,21 @@ import (
 
 // OpenAIRequest is a chat completions request.
 type OpenAIRequest struct {
-	Model         string          `json:"model"`
-	Messages      []OpenAIMessage `json:"messages"`
-	MaxTokens     *int            `json:"max_tokens,omitempty"`
-	Temperature   *float64        `json:"temperature,omitempty"`
-	TopP          *float64        `json:"top_p,omitempty"`
-	Stop          []string        `json:"stop,omitempty"`
-	Stream        bool            `json:"stream,omitempty"`
-	StreamOptions *StreamOptions  `json:"stream_options,omitempty"`
-	Tools         []OpenAITool    `json:"tools,omitempty"`
-	ToolChoice    any             `json:"tool_choice,omitempty"`
-	User          string          `json:"user,omitempty"`
+	Model             string            `json:"model"`
+	Messages          []OpenAIMessage   `json:"messages"`
+	MaxTokens         *int              `json:"max_tokens,omitempty"`
+	Temperature       *float64          `json:"temperature,omitempty"`
+	TopP              *float64          `json:"top_p,omitempty"`
+	Stop              []string          `json:"stop,omitempty"`
+	Stream            bool              `json:"stream,omitempty"`
+	StreamOptions     *StreamOptions    `json:"stream_options,omitempty"`
+	Tools             []OpenAITool      `json:"tools,omitempty"`
+	ToolChoice        any               `json:"tool_choice,omitempty"`
+	ResponseFormat    json.RawMessage   `json:"response_format,omitempty"`
+	ParallelToolCalls *bool             `json:"parallel_tool_calls,omitempty"`
+	ReasoningEffort   string            `json:"reasoning_effort,omitempty"`
+	Metadata          map[string]string `json:"metadata,omitempty"`
+	User              string            `json:"user,omitempty"`
 }
 
 // StreamOptions asks the relay to report usage on a streamed response.
