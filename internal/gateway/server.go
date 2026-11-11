@@ -59,7 +59,8 @@ type Server struct {
 	Now func() time.Time
 }
 
-// Routes builds the HTTP handler for the compatible APIs (FR-6.1, FR-6.2).
+// Routes builds the HTTP handler for the compatible APIs (FR-6.1, FR-6.2,
+// FR-6.11).
 func (s *Server) Routes() http.Handler {
 	if s.Log == nil {
 		s.Log = slog.Default()
@@ -73,6 +74,7 @@ func (s *Server) Routes() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("POST /v1/responses", s.handleResponses)
 	mux.HandleFunc("POST /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleCountTokens)
 	mux.HandleFunc("GET /v1/models", s.ModelsHandler)
