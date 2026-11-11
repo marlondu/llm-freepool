@@ -680,20 +680,7 @@ func discoveredState(cfg config.Config) pool.State {
 // A missing sub-object means "use the defaults"; a present one is taken
 // literally so individual terms can be switched off with 0.
 func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
-	weights := router.DefaultWeights()
-	if w := cfg.Policy.Weights; w != nil {
-		weights.Newest = w.Newest
-		weights.Success = w.Success
-		weights.Latency = w.Latency
-		weights.ContextFit = w.ContextFit
-		weights.Manual = w.Manual
-		weights.TargetLatencyMS = w.TargetLatencyMS
-		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
-	}
-	if p := cfg.Policy.Penalties; p != nil {
-		weights.PenaltyRateLimit = p.RateLimit
-		weights.PenaltyRecentFail = p.RecentFail
-	}
+	weights := policyWeights(cfg.Policy)
 
 	breaker := pool.DefaultBreakerPolicy()
 	if b := cfg.Policy.Breaker; b != nil {
@@ -714,6 +701,60 @@ func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
 		}
 	}
 	return weights, breaker
+}
+
+// policyWeights projects one policy's weights and penalties onto the router's
+// Weights. The breaker is deliberately absent: it is deployment-wide state that
+// lives on pool entries, not on a policy.
+func policyWeights(p config.Policy) router.Weights {
+	weights := router.DefaultWeights()
+	if w := p.Weights; w != nil {
+		weights.Newest = w.Newest
+		weights.Success = w.Success
+		weights.Latency = w.Latency
+		weights.ContextFit = w.ContextFit
+		weights.Manual = w.Manual
+		weights.TargetLatencyMS = w.TargetLatencyMS
+		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
+	}
+	if pen := p.Penalties; pen != nil {
+		weights.PenaltyRateLimit = pen.RateLimit
+		weights.PenaltyRecentFail = pen.RecentFail
+	}
+	return weights
+}
+
+// buildPolicies projects the configuration onto the router's named policy list.
+//
+// The default policy is first and always present, which is what makes "auto"
+// stable: it exists even in a config written before named policies did. Named
+// policies follow in file order, and that order is what /v1/models advertises.
+func buildPolicies(cfg config.Config) []router.Policy {
+	out := make([]router.Policy, 0, 1+len(cfg.Policies))
+	out = append(out, toRouterPolicy(cfg.Policy, router.DefaultPolicyName, router.DefaultPolicyDescription))
+	for _, np := range cfg.Policies {
+		out = append(out, toRouterPolicy(np.Policy, np.Name, np.Description))
+	}
+	return out
+}
+
+func toRouterPolicy(p config.Policy, name, description string) router.Policy {
+	sources := p.Sources
+	if len(sources) > 0 {
+		sources = append([]string(nil), sources...)
+	}
+	return router.Policy{
+		Name:              name,
+		Description:       description,
+		Weights:           policyWeights(p),
+		OnlyFree:          p.FreeOnly(),
+		IncludeUnverified: !p.ProbeRequired(),
+		MaxAttempts:       p.MaxAttempts,
+		RequireTools:      p.ToolsRequired(),
+		RequireVision:     p.VisionRequired(),
+		MinContext:        p.MinContext,
+		Sources:           sources,
+	}
 }
 
 // --- probing ---
@@ -1678,6 +1719,7 @@ func cmdServe(args []string) error {
 		Weights:           weights,
 		OnlyFree:          cfg.Policy.FreeOnly(),
 		IncludeUnverified: !cfg.Policy.ProbeRequired(),
+		Policies:          buildPolicies(cfg),
 		MinSourceSamples:  breakerPolicy.MinSamples,
 		SourceErrorRate:   breakerPolicy.ErrorRate,
 	})
@@ -1712,11 +1754,21 @@ func cmdServe(args []string) error {
 	var adminSrv *admin.Server
 	updateConfig := func(mutate func(*config.Config) error) error {
 		cfgMu.Lock()
-		if err := mutate(cfgPtr); err != nil {
+		// Mutate a copy first and validate it before it becomes live. Without this,
+		// a rejected edit would still have changed the running configuration (the
+		// handler's mutation had already landed), so the API would report an error
+		// while the gateway behaved as if it had succeeded.
+		next := cfgPtr.Clone()
+		if err := mutate(&next); err != nil {
 			cfgMu.Unlock()
 			return err
 		}
-		snapshot := *cfgPtr
+		if err := next.Validate(); err != nil {
+			cfgMu.Unlock()
+			return err
+		}
+		*cfgPtr = next
+		snapshot := next
 		cfgMu.Unlock()
 
 		// Persist through the state abstraction rather than calling config.Save

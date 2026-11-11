@@ -71,6 +71,17 @@ type Options struct {
 	// policy.require_probe_pass and defaults to off (FR-5.1 rule 5).
 	IncludeUnverified bool
 
+	// Policies are the named routing policies, in advertised order. The first is
+	// the default. They are treated as an immutable snapshot: Update replaces the
+	// whole slice and no element is ever mutated in place, which is what makes a
+	// shallow copy under Options() safe.
+	//
+	// Empty is a valid state: normalise synthesises a single "auto" policy from
+	// Weights/OnlyFree/IncludeUnverified, so callers that only know those fields
+	// keep the pre-named-policy behaviour. A list that lacks "auto" gets it
+	// prepended, because an omitted model name resolves to it (FR-4.7).
+	Policies []Policy
+
 	// Source-level breaker (FR-5.4): a source whose observed error rate is at
 	// least SourceErrorRate over MinSourceSamples requests is avoided while
 	// other sources are usable.
@@ -95,22 +106,51 @@ func New(opts Options) *Router {
 
 // normalise fills the defaults that keep a zero option usable.
 func normalise(opts Options) Options {
-	if opts.Weights == (Weights{}) {
-		opts.Weights = DefaultWeights()
-	}
-	if opts.Weights.TargetLatencyMS <= 0 {
-		opts.Weights.TargetLatencyMS = DefaultWeights().TargetLatencyMS
-	}
-	if opts.Weights.RecentFailWindow <= 0 {
-		opts.Weights.RecentFailWindow = DefaultWeights().RecentFailWindow
-	}
+	opts.Weights = normaliseWeights(opts.Weights)
 	if opts.MinSourceSamples <= 0 {
 		opts.MinSourceSamples = 5
 	}
 	if opts.SourceErrorRate <= 0 {
 		opts.SourceErrorRate = 0.6
 	}
+
+	if len(opts.Policies) == 0 {
+		opts.Policies = []Policy{defaultPolicy(opts)}
+	} else if !hasDefaultPolicy(opts.Policies) {
+		// An omitted "model" resolves to DefaultPolicyName, so a router without
+		// that policy would reject the request every client sends before it has
+		// chosen one. Prepending is what makes "auto always exists" true no matter
+		// how the caller built the list.
+		opts.Policies = append([]Policy{defaultPolicy(opts)}, opts.Policies...)
+	}
+	for i := range opts.Policies {
+		opts.Policies[i].Weights = normaliseWeights(opts.Policies[i].Weights)
+	}
 	return opts
+}
+
+func hasDefaultPolicy(policies []Policy) bool {
+	for _, p := range policies {
+		if p.Name == DefaultPolicyName {
+			return true
+		}
+	}
+	return false
+}
+
+// normaliseWeights repairs the two fields where zero is not a usable value. The
+// weight terms are left alone: zero there is a decision (switch the term off).
+func normaliseWeights(w Weights) Weights {
+	if w == (Weights{}) {
+		w = DefaultWeights()
+	}
+	if w.TargetLatencyMS <= 0 {
+		w.TargetLatencyMS = DefaultWeights().TargetLatencyMS
+	}
+	if w.RecentFailWindow <= 0 {
+		w.RecentFailWindow = DefaultWeights().RecentFailWindow
+	}
+	return w
 }
 
 // Candidate is one scored entry.
@@ -170,17 +210,23 @@ func (r *Router) Candidates(req Requirements, requested string) ([]Candidate, er
 		}
 	}
 
-	if !IsVirtual(requested) {
-		return r.candidatesForModel(req, strings.TrimSpace(requested), now, opts)
+	if pol, ok := r.policyLocked(requested); ok {
+		return r.candidatesForPolicy(req, pol, now, opts)
 	}
+	return r.candidatesForModel(req, strings.TrimSpace(requested), now, opts)
+}
 
+// candidatesForPolicy implements the virtual path: score the whole pool with one
+// policy's filters and weights (FR-5.1).
+func (r *Router) candidatesForPolicy(req Requirements, pol Policy, now time.Time, opts Options) ([]Candidate, error) {
 	entries := opts.Pool.Candidates(pool.SelectOptions{
-		OnlyFree:          opts.OnlyFree,
-		NeedTools:         req.NeedTools,
-		NeedVision:        req.NeedVision,
+		OnlyFree:          pol.OnlyFree,
+		NeedTools:         req.NeedTools || pol.RequireTools,
+		NeedVision:        req.NeedVision || pol.RequireVision,
 		NeedJSON:          req.NeedJSON,
-		MinContext:        req.RequiredContext,
-		IncludeUnverified: opts.IncludeUnverified,
+		MinContext:        max(req.RequiredContext, pol.MinContext),
+		IncludeUnverified: pol.IncludeUnverified,
+		Sources:           pol.Sources,
 	})
 	if len(entries) == 0 {
 		return nil, nil
@@ -189,8 +235,8 @@ func (r *Router) Candidates(req Requirements, requested string) ([]Candidate, er
 	entries, breakerNotes := r.applyBreakers(entries, now, opts)
 
 	ctx := scoreContext{
-		weights:         opts.Weights,
-		requiredContext: req.RequiredContext,
+		weights:         pol.Weights,
+		requiredContext: max(req.RequiredContext, pol.MinContext),
 		now:             now,
 		entries:         entries,
 	}

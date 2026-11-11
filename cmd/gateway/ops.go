@@ -69,6 +69,9 @@ func (o *adminOps) ApplyConfig() error {
 		opts.IncludeUnverified = !cfg.Policy.ProbeRequired()
 		opts.MinSourceSamples = breakerPolicy.MinSamples
 		opts.SourceErrorRate = breakerPolicy.ErrorRate
+		// Replacing the whole slice (rather than editing elements) is what keeps
+		// the snapshot safe for concurrent readers; see router.Options.Policies.
+		opts.Policies = buildPolicies(cfg)
 	})
 
 	// Probing parameters that the prober reads per run.

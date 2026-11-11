@@ -642,6 +642,11 @@ type SelectOptions struct {
 	NeedJSON   bool
 	MinContext int
 
+	// Sources restricts candidates to these source ids. Empty means every source.
+	// A policy uses it to pin itself to one upstream (say, an account with a
+	// larger daily quota).
+	Sources []string
+
 	// IncludeUnverified allows candidate/quarantined states in. FR-5.1 requires
 	// it off for normal routing.
 	IncludeUnverified bool
@@ -658,6 +663,9 @@ func (p *Pool) Candidates(opts SelectOptions) []Entry {
 	out := make([]Entry, 0, len(p.entries))
 	for _, e := range p.entries {
 		if e.Manual.Disabled || e.State == StateDisabled || e.Source.Disabled {
+			continue
+		}
+		if len(opts.Sources) > 0 && !containsString(opts.Sources, e.Source.ID) {
 			continue
 		}
 		if opts.OnlyFree && !e.IsFree {
@@ -695,6 +703,17 @@ func (p *Pool) Candidates(opts SelectOptions) []Entry {
 		return strings.Compare(a.ID, b.ID) < 0
 	})
 	return out
+}
+
+// containsString reports whether list holds want. Used by the source allowlist;
+// the slices are tiny (a handful of source ids), so a scan is cheaper than a map.
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ProbeQueueOptions selects what the prober should look at next.

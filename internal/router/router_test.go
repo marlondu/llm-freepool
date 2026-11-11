@@ -371,8 +371,8 @@ func TestRemovedVirtualNamesError(t *testing.T) {
 		if u.Kind != NameRemoved {
 			t.Errorf("name %q: Kind = %v, want NameRemoved", name, u.Kind)
 		}
-		if u.Replacement != VirtualAuto {
-			t.Errorf("name %q: Replacement = %q, want %q", name, u.Replacement, VirtualAuto)
+		if u.Replacement != DefaultPolicyName {
+			t.Errorf("name %q: Replacement = %q, want %q", name, u.Replacement, DefaultPolicyName)
 		}
 	}
 }

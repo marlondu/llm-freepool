@@ -226,23 +226,33 @@ func checkSources(r *checkReport, cfg config.Config) {
 
 // checkPolicy validates the routing configuration the router will actually use.
 func checkPolicy(r *checkReport, cfg config.Config) {
-	weights, breaker := routingConfig(cfg)
-	sum := weights.Newest + weights.Success + weights.Latency + weights.ContextFit + weights.Manual
-	switch {
-	case sum <= 0:
-		r.fail("policy", "all score weights are zero; routing would have no preference")
-	case cfg.Policy.MaxAttempts < 1:
-		r.fail("policy", "policy.max_attempts must be at least 1")
-	default:
-		r.ok("policy", fmt.Sprintf("max_attempts=%d, weight sum=%.2f, only_free=%v, require_probe_pass=%v",
-			cfg.Policy.MaxAttempts, sum, cfg.Policy.FreeOnly(), cfg.Policy.ProbeRequired()))
+	_, breaker := routingConfig(cfg)
+	policies := buildPolicies(cfg)
+
+	for _, p := range policies {
+		label := "policy " + p.Name
+		sum := p.Weights.Newest + p.Weights.Success + p.Weights.Latency + p.Weights.ContextFit + p.Weights.Manual
+		switch {
+		case sum <= 0:
+			r.fail(label, "all score weights are zero; routing would have no preference")
+		case p.MaxAttempts < 1:
+			r.fail(label, "max_attempts must be at least 1")
+		}
+		if !p.OnlyFree {
+			r.warn(label, "only_free is off: paid models may serve traffic")
+		}
+		if p.IncludeUnverified {
+			r.warn(label, "require_probe_pass is off: unverified models may serve traffic")
+		}
 	}
+
+	first := policies[0]
+	r.ok("policy", fmt.Sprintf("%d policies (default=%s, max_attempts=%d, weight sum=%.2f, only_free=%v, require_probe_pass=%v)",
+		len(policies), first.Name, first.MaxAttempts,
+		first.Weights.Newest+first.Weights.Success+first.Weights.Latency+first.Weights.ContextFit+first.Weights.Manual,
+		first.OnlyFree, !first.IncludeUnverified))
 	r.ok("breaker", fmt.Sprintf("min_samples=%d error_rate=%.2f cooldown=%s max=%s",
 		breaker.MinSamples, breaker.ErrorRate, breaker.BaseCooldown, breaker.MaxCooldown))
-
-	if !cfg.Policy.ProbeRequired() {
-		r.warn("policy", "require_probe_pass is off: unverified models may serve traffic")
-	}
 }
 
 // checkProbe reports the quota budget the probing may spend (FR-3.2).

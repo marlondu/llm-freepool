@@ -79,6 +79,10 @@ type testServerOptions struct {
 	entries     []pool.Entry
 	// strict keeps unverified entries out of routing (the production default).
 	strict bool
+	// policies are the named routing policies. Empty means the synthesised
+	// default policy only, which is what a config without a `policies` array
+	// produces.
+	policies []router.Policy
 }
 
 func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
@@ -95,6 +99,7 @@ func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
 		Pool:              p,
 		Weights:           router.DefaultWeights(),
 		IncludeUnverified: !opts.strict,
+		Policies:          opts.policies,
 	})
 	srv := &Server{
 		Router:       rt,
@@ -288,10 +293,9 @@ func TestNoModelInPool(t *testing.T) {
 
 // TestModelListOnlyExposesRoutableModels covers FR-4.6.
 //
-// The list also carries the built-in virtual models (auto, free, free:newest),
-// which are routing policies rather than pool entries. This test is about the
-// catalog half of the list, so it compares only the real entries — see
-// virtual_models_test.go for the policy half.
+// The list also carries the routing policies (auto and any named policy), which
+// are not pool entries. This test is about the catalog half of the list, so it
+// compares only the real entries — see policy_models_test.go for the policy half.
 func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	srv, _ := newTestServer(t, testServerOptions{
 		upstreamURL: "http://127.0.0.1:1",
@@ -333,11 +337,14 @@ func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	}
 }
 
-// realModelIDs returns the ids of catalog entries, skipping the virtual models.
+// realModelIDs returns the ids of catalog entries, skipping the routing policies,
+// which the list carries first. `owned_by` is the marker: the gateway sets it on
+// policies only, so this stays correct when a policy is named after a source's
+// model.
 func realModelIDs(l modelList) []string {
 	out := make([]string, 0, len(l.Data))
 	for _, e := range l.Data {
-		if router.IsVirtual(e.ID) {
+		if e.OwnedBy == virtualModelOwner {
 			continue
 		}
 		out = append(out, e.ID)

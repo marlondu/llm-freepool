@@ -723,61 +723,23 @@ func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		OnlyFree         *bool                   `json:"only_free"`
-		RequireProbePass *bool                   `json:"require_probe_pass"`
-		MaxAttempts      *int                    `json:"max_attempts"`
-		Weights          *config.WeightsConfig   `json:"weights"`
-		Penalties        *config.PenaltiesConfig `json:"penalties"`
-		Breaker          *config.BreakerConfig   `json:"breaker"`
-		Probe            *struct {
-			Enabled      *bool `json:"enabled"`
-			DailyL2Limit *int  `json:"daily_l2_limit_per_source"`
-			TrustL1      *bool `json:"trust_l1"`
-			Concurrency  *int  `json:"concurrency"`
-		} `json:"probe"`
-	}
+	// The legacy route edits the default policy in the old response shape. The
+	// field-by-field work is shared with PUT /policies/{name} so the two cannot
+	// disagree about what a given field means.
+	var req policyUpdate
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
 
 	err := s.withConfig(func(cfg *config.Config) error {
-		if req.OnlyFree != nil {
-			cfg.Policy.OnlyFree = req.OnlyFree
+		if req.Description != nil {
+			return fmt.Errorf("the default policy's description is built in")
 		}
-		if req.RequireProbePass != nil {
-			cfg.Policy.RequireProbePass = req.RequireProbePass
+		if err := applyPolicyUpdate(&cfg.Policy, req); err != nil {
+			return err
 		}
-		if req.MaxAttempts != nil {
-			if *req.MaxAttempts < 1 {
-				return fmt.Errorf("max_attempts must be at least 1")
-			}
-			cfg.Policy.MaxAttempts = *req.MaxAttempts
-		}
-		if req.Weights != nil {
-			cfg.Policy.Weights = req.Weights
-		}
-		if req.Penalties != nil {
-			cfg.Policy.Penalties = req.Penalties
-		}
-		if req.Breaker != nil {
-			cfg.Policy.Breaker = req.Breaker
-		}
-		if req.Probe != nil {
-			if req.Probe.Enabled != nil {
-				cfg.Probe.Enabled = req.Probe.Enabled
-			}
-			if req.Probe.DailyL2Limit != nil {
-				cfg.Probe.DailyL2Limit = req.Probe.DailyL2Limit
-			}
-			if req.Probe.TrustL1 != nil {
-				cfg.Probe.TrustL1 = req.Probe.TrustL1
-			}
-			if req.Probe.Concurrency != nil {
-				cfg.Probe.Concurrency = *req.Probe.Concurrency
-			}
-		}
+		applyProbeUpdate(&cfg.Probe, req.Probe)
 		return nil
 	})
 	if err != nil {

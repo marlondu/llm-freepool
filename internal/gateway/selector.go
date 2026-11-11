@@ -48,13 +48,13 @@ const virtualModelOwner = "gateway"
 // is what clients pick from, so advertising an unverified model would invite
 // failures (FR-4.6).
 //
-// The built-in virtual models are listed first and unconditionally (FR-4.6,
-// FR-4.7). They are not pool entries, so no scope filter applies to them, and
-// they stay listed even when the pool is empty: a client picking a model from
-// this list is choosing a routing policy, and that choice remains valid whether
-// or not a probe has succeeded yet. Hiding them would leave an agent client with
-// nothing to select on a fresh install, which is exactly the moment the default
-// policy is most useful.
+// The routing policies are listed first and unconditionally (FR-4.6, FR-4.7).
+// They are not pool entries, so no scope filter applies to them, and they stay
+// listed even when the pool is empty: a client picking a model from this list is
+// choosing a routing policy, and that choice remains valid whether or not a
+// probe has succeeded yet. Hiding them would leave an agent client with nothing
+// to select on a fresh install, which is exactly the moment the default policy is
+// most useful.
 func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
 	opts := s.Router.Options()
 	sel := pool.SelectOptions{OnlyFree: opts.OnlyFree}
@@ -63,18 +63,18 @@ func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := opts.Pool.Candidates(sel)
 
-	virtual := router.VirtualModels()
-	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries)+len(virtual))}
-	for _, v := range virtual {
+	policies := s.Router.Policies()
+	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries)+len(policies))}
+	for _, p := range policies {
 		// created stays 0: these are not catalog entries and have no release
 		// date. Inventing one would misreport how old a model is, and a client
 		// sorting by this field would rank a policy above every real model.
 		list.Data = append(list.Data, modelListEntry{
-			ID:          v.ID,
+			ID:          p.Name,
 			Object:      "model",
 			Created:     0,
 			OwnedBy:     virtualModelOwner,
-			Description: v.Description,
+			Description: p.Description,
 		})
 	}
 	for _, e := range entries {

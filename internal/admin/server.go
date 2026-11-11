@@ -306,6 +306,15 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// Reading the effective policy is a pool read, so `user` may see it: the matrix
 	// gives ordinary accounts the pool, and hiding the weights they are being routed
 	// by would only make support harder. Changing them is a separate capability.
+	//
+	// /policy is the pre-named-policy shape: one policy, plus the deployment-wide
+	// breaker and probe sections. /policies is the real list (FR-4.7). The alias is
+	// kept because scripts and the old console call it, and because an edit to
+	// "auto" is exactly what it does.
+	mux.HandleFunc("GET /admin/api/policies", read(CapViewPool, s.handlePoliciesList))
+	mux.HandleFunc("POST /admin/api/policies", write(CapEditPolicy, s.handlePolicyCreate))
+	mux.HandleFunc("PUT /admin/api/policies/{name}", write(CapEditPolicy, s.handlePolicyUpdate))
+	mux.HandleFunc("DELETE /admin/api/policies/{name}", write(CapEditPolicy, s.handlePolicyDelete))
 	mux.HandleFunc("GET /admin/api/policy", read(CapViewPool, s.handlePolicyGet))
 	mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 
