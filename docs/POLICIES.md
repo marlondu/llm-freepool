@@ -1,6 +1,7 @@
 # 具名路由策略（policy = virtual model）设计
 
-> 状态：**设计提案，未实现**。本文回答"现状是什么、要改成什么、怎么改、有哪些取舍"。
+> 状态：**已实现**（后端第 1–2 步、控制台第 3–5 步、文档第 6 步；实施记录见 §12）。
+> 本文回答"现状是什么、要改成什么、怎么改、有哪些取舍"。
 > 涉及 FR-4.6 / FR-4.7 / FR-5.1 / FR-5.2 / FR-8.5 / FR-14.6 / D8，并修正一条现存缺陷
 > （`max_attempts` 改了不生效）。
 
@@ -544,11 +545,12 @@ mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
    **已完成。**
 2. ~~**管理 API**（`admin`）：四个路由、矩阵、审计、`ApplyConfig` 重建策略集合。~~
    **已完成。**
-3. **控制台·策略页**：两栏布局、策略选择、新建/删除、全局设置折叠。
-4. **控制台·代码示例**：`clipboard.js`、四个 tab、URL 深链接。
-5. **控制台·模型池页**：策略卡片。
-6. **文档**：`docs/requirements.md` FR-4.6/4.7/5.x/D8 更新；
-   `docs/REAL_ENV.md` 的模型列表；`README.md` 的调用示例补一句"策略名同样是合法 model"。
+3. ~~**控制台·策略页**：两栏布局、策略选择、新建/删除、全局设置折叠。~~ **已完成。**
+4. ~~**控制台·代码示例**：`clipboard.js`、四个 tab、URL 深链接。~~ **已完成。**
+5. ~~**控制台·模型池页**：策略卡片。~~ **已完成。**
+6. ~~**文档**：`docs/requirements.md` FR-4.6/4.7/5.x/D8 更新；
+   `docs/REAL_ENV.md` 的模型列表；`README.md` 的调用示例补一句"策略名同样是合法 model"。~~
+   **已完成。**
 
 每步都可以单独跑 `make fmt vet test`，第 2 步后加 `make race`，第 4 步后 `make acceptance`。
 
@@ -613,3 +615,46 @@ mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 `internal/router/virtual_test.go`、`internal/gateway/policy_models_test.go`、
 `internal/admin/policies_test.go`。`make fmt vet test`、`make acceptance`、
 `make loadtest` 均通过。
+
+---
+
+## 13. 实施记录（第 3–6 步，2026-11-11）
+
+1. **策略页是"左配置 + 右代码"，右侧 sticky。** 代码示例纯前端拼接，只读
+   `window.location.origin`，不请求 `/admin/api/keys`，也不把任何真实密钥写进 DOM——
+   示例里的密钥永远是 `<你的网关密钥>`。base_url 之所以取 `location.origin` 而不是配置：
+   控制台本身就在网关的 origin 下，开发时（Vite 代理）也与生产一致。
+2. **保存语义照抄旧页面的两条规则**（顶层按组 diff；组内任何叶子变了就整组发）。
+   表单上不显示的 `target_latency_ms` / `recent_fail_window_seconds` /
+   `breaker.probe_window_seconds` 从 GET 的 effective 值原样带回，否则整组替换会把它们
+   清零。`description` 只在具名策略上可编辑：`auto` 的说明是内置的，后端会拒绝。
+3. **全局设置折叠区编辑 `breaker` + `probe`，但保存走 `PUT /policies/auto`。**
+   两者是部署级设置，服务端只接受挂在默认策略上；把它们放在策略选择器之外，是为了
+   让人一眼看出"这一块不随策略切换"。
+4. **未保存改动会拦三次**：切换策略、新建、删除。拦截用的是 `confirm.js` 的对话框，
+   不是原生 `confirm()`。删除的正文明确写着"仍在用这个名字的客户端会开始收到
+   unknown_model；不会自动改投 auto"——这是服务端的行为，界面不该说得比它更乐观。
+5. **`clipboard.js` 收走了第三份复制实现。** 明文 HTTP 下 `navigator.clipboard`
+   不存在，三段降级此前在 `Keys.vue` 与 `Users.vue` 各抄一遍，策略页的代码示例差一点
+   成为第三份。第三段（选中内容让人按 Ctrl+C）是唯一在所有环境都成立的办法，
+   所以调用方拿到 `false` 时要提示"已选中，请按 Ctrl+C"，而不是"复制失败"。
+6. **顺手修掉 `BaseSelect` 的多选回显缺陷。** 它原来把 `modelValue` 绑到
+   `<select :value>`，而 Vue 的做法是 `el.value = value`；`<select multiple>` 的 value
+   是字符串，数组会变成 `"a,b"`，匹配不到任何 option——**已保存的多选项一个都不显示**。
+   `Sources.vue` 的协议多选早就有这个隐患；新的源白名单会让它变成"打开一次、保存一次
+   就把白名单清空"。现在每个 `<option>` 用 `:selected` 判断，单选/多选同一套。
+7. **模型池页的策略卡片只读、不轮询。** 它回答的是"客户端能填哪些 model"，所以放在
+   表格**上方**；徽标表示"这项要求被打开了"，不表示池里一定有满足它的模型，卡片底部
+   写明了这一点。没有 `policy:edit` 的人仍然看得到卡片（`pool:read` 就够），链接文案
+   从"编辑"变成"查看"，指向同一个深链接 `#/policy?name=<name>`。
+8. **`gateway-access.json` 只改了 `policy-form` 的 label**（"路由策略的新建 / 编辑 /
+   删除"）。没有新增能力：查看策略仍是 `pool:read`，改动仍是 `policy:edit`。
+9. **`scripts/web-dev.sh` 的一个 macOS bash 3.2 坑**：`$STATE_DIR，日志` 里的全角逗号
+   会被当成变量名的一部分，`set -u` 下报 `STATE_DIR<garbage>: unbound variable`。
+   第一次真正走到"启动网关"分支才暴露（此前总是复用已运行的实例）。改成 `${STATE_DIR}`。
+10. **浏览器验证**：本机 chrome-devtools MCP 以 `--autoConnect` 启动，只认默认 profile
+    的 `DevToolsActivePort` 或 `127.0.0.1:9222`，两者在本机都不可用；改用同一个 Chrome
+    的调试端口直接驱动（CDP），跑真实渲染、真实 console 与网络。43 条断言覆盖：
+    默认策略可见、脏标记、保存/重载、全局设置、新建（视觉+上下文+源白名单）、多选
+    回显、切换拦截、删除、四个代码 tab、复制反馈、模型池卡片与深链接；console 0 错误、
+    网络 0 失败。截图保存在会话临时目录，不入库。

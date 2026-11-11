@@ -106,7 +106,7 @@ export ANTHROPIC_API_KEY="gw-..."          # 第 2 步生成的密钥
 |---|---|
 | Base URL / 端点 | `http://127.0.0.1:8787/v1` |
 | API Key | `gw-...` |
-| 模型 | `auto`（最新可用免费模型）、`free:newest`、`free`，或池中任意具体 model id |
+| 模型 | `auto`（默认策略：最新可用免费模型），或控制台「路由策略」里任意具名策略（如 `vision`），或池中任意具体 model id。`free` / `free:newest` 已退役，仍会返回 `503 model_name_removed` 并提示改用 `auto` |
 
 ### 3.3 官方 SDK
 

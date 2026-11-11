@@ -21,6 +21,21 @@ const autoId = useId()
 const controlId = computed(() => props.id || autoId)
 const emit = defineEmits(['update:modelValue'])
 
+// 选中项由每个 <option> 的 selected 决定，而不是把数组绑到 <select> 的 value 上。
+//
+// Vue 对 `:value` 的处理是 `el.value = value`，而 `<select multiple>` 的 value 是
+// 一个**字符串**：数组会被拼成 "a,b"，匹配不到任何 option，于是已保存的多选项一个
+// 都不显示。组件看起来正常（选项都在），只是保存过的值不见了；而这里下一次保存
+// 用的正是控件里的值——静默把白名单清空。
+const selected = computed(() => {
+  const v = props.modelValue
+  if (Array.isArray(v)) return v.map(String)
+  return [String(v)]
+})
+function isSelected(value) {
+  return selected.value.includes(String(value))
+}
+
 function onChange(e) {
   if (!props.multiple) { emit('update:modelValue', e.target.value); return }
   // selectedOptions 而不是 e.target.value：后者在多选下只返回**第一项**。
@@ -34,12 +49,17 @@ function onChange(e) {
     <select
       :id="controlId"
       class="field__select"
-      :value="modelValue"
       :disabled="disabled"
       :multiple="multiple"
       @change="onChange"
     >
-      <option v-for="o in options" :key="o.value" :value="o.value" :disabled="o.disabled">
+      <option
+        v-for="o in options"
+        :key="o.value"
+        :value="o.value"
+        :selected="isSelected(o.value)"
+        :disabled="o.disabled"
+      >
         {{ o.label }}
       </option>
     </select>

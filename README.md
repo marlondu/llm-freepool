@@ -61,6 +61,10 @@ curl -N -H 'Content-Type: application/json' \
   http://127.0.0.1:8787/v1/chat/completions
 ```
 
+`auto` 是默认路由策略的名字。控制台「路由策略」里新建的每个策略也是一个合法 `model`：
+把上面的 `auto` 换成策略名（如 `vision`）就按那套开关、硬约束与权重选模型。
+`GET /v1/models` 会把它们排在最前，`owned_by="gateway"`。
+
 响应头说明实际用了什么：
 
 ```

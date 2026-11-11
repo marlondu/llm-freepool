@@ -116,7 +116,7 @@
       "id": "policy-form",
       "cap": "policy:edit",
       "kind": "form",
-      "label": "路由策略编辑"
+      "label": "路由策略的新建 / 编辑 / 删除"
     },
     {
       "id": "user-form",

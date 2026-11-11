@@ -38,7 +38,9 @@ DEV_TOKEN="${WEB_DEV_TOKEN:-web-dev-local-token}"
 if curl -sf -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
   echo "==> 已有网关在 127.0.0.1:$PORT 上运行，复用它（不会另起一个）"
 else
-  echo "==> 启动网关（state 目录 $STATE_DIR，日志 $LOG）"
+  # 这里的花括号不是装饰：bash 3.2（macOS）会把紧跟其后的多字节字符算进变量名，
+  # 于是 "$STATE_DIR，日志" 在 `set -u` 下报 `STATE_DIR<garbage>: unbound variable`。
+  echo "==> 启动网关（state 目录 ${STATE_DIR}，日志 ${LOG}）"
   echo "    配置用 $STATE_DIR/config.json 的副本——仓库里的 config.example.json 不会被改"
   # 配置用**副本**，不直接指向 config.example.json。
   #
