@@ -296,12 +296,21 @@ func TestResponseFromOpenAI(t *testing.T) {
 			}, FinishReason: "tool_calls"}},
 		}
 		out := ResponseFromOpenAI(chat, ResponseToResponsesOptions(parseResponses(t, `{"model":"auto","input":"hi"}`), "vendor/model"))
-		if len(out.Output) != 1 {
+		if len(out.Output) != 2 {
 			t.Fatalf("output = %+v", out.Output)
 		}
-		call, ok := out.Output[0].(responses.FunctionCallItem)
+		// The assistant turn leads, even when it carries no text, so a client
+		// walking output[] by type can attach the call to its turn.
+		turn, ok := out.Output[0].(responses.MessageItem)
 		if !ok {
 			t.Fatalf("output[0] = %T", out.Output[0])
+		}
+		if turn.Type != "message" || turn.Role != "assistant" {
+			t.Fatalf("turn = %+v", turn)
+		}
+		call, ok := out.Output[1].(responses.FunctionCallItem)
+		if !ok {
+			t.Fatalf("output[1] = %T", out.Output[1])
 		}
 		if call.Type != "function_call" || call.CallID != "call_9" || call.Name != "f" || call.Arguments != "{}" {
 			t.Fatalf("call = %+v", call)

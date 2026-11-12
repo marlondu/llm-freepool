@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end acceptance run for AT-1..AT-14 (docs/requirements.md §11).
+# End-to-end acceptance run for AT-1..AT-19 (docs/requirements.md §11).
 #
 #   ./scripts/acceptance.sh          # everything against the local mock relay
 #
@@ -379,6 +379,115 @@ TRACE_WHY=$(printf '%s' "$TRACE_ROW" | cut -d'|' -f2)
 TRACE_CHOSEN=$(printf '%s' "$TRACE_ROW" | cut -d'|' -f3)
 [[ "$TRACE_CODE" == "404" && "$TRACE_WHY" == "unknown_model" && "$TRACE_CHOSEN" == "-" ]]
 check "AT-16 refused request appears in the trace with its reason" $? "status=$TRACE_CODE unavailable=$TRACE_WHY chosen=$TRACE_CHOSEN"
+
+# AT-19 must run before AT-7. A request that asks for tools cannot be served by
+# mock/plain:free, so `auto` resolves to the newest tool-capable model; once AT-7
+# has taken its 429 and demoted it, the pool has no tool-capable entry left and
+# this section would fail for a reason that has nothing to do with Responses.
+section "AT-19 Responses endpoint: non-stream, stream, tools, and refusal"
+# FR-6.11: POST /v1/responses is served by translating to chat completions, so
+# this exercises the whole chain against the mock — request mapping, the SSE
+# event sequence, tool calls and the unsupported-capability envelope.
+#
+# Every request here names a tool-capable model. A tool request cannot be served
+# by mock/plain:free, so `auto` would work only until some other check demotes
+# the pool's tool-capable entries; naming the model keeps the assertion about
+# Responses rather than about which model happens to be healthy right now.
+RESP_MODEL=mock/alpha:free
+RESP_CODE=$(curl -sS -o "$WORK/resp.json" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"'"$RESP_MODEL"'","input":"hi","max_output_tokens":64}' \
+  "$GW_URL/v1/responses")
+RESP_BODY=$(python3 -c '
+import json
+try:
+    d=json.load(open("'"$WORK"'/resp.json"))
+except Exception:
+    print("bad-json"); raise SystemExit
+if d.get("error"):
+    print("error:"+str(d["error"].get("code"))); raise SystemExit
+out=d.get("output") or []
+kind=out[0].get("type") if out else "none"
+text=""
+for item in out:
+    for part in item.get("content") or []:
+        text += part.get("text") or ""
+print("%s|%s|%s|%s" % (d.get("object"), d.get("status"), kind, text[:20]))
+')
+RESP_STREAM=$(curl -sS -N -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"'"$RESP_MODEL"'","input":"count","stream":true}' \
+  "$GW_URL/v1/responses" | python3 -c '
+import sys, json
+names=[]; seqs=[]; text=""
+for line in sys.stdin:
+    line=line.strip()
+    if not line.startswith("data: "):
+        continue
+    payload=line[6:]
+    try:
+        d=json.loads(payload)
+    except Exception:
+        continue
+    names.append(d.get("type"))
+    if "sequence_number" in d:
+        seqs.append(d["sequence_number"])
+    if d.get("type")=="response.output_text.delta":
+        text += d.get("delta") or ""
+ordered = names == sorted(names, key=lambda _: 0) and seqs == sorted(seqs) and seqs == list(range(len(seqs)))
+print("%s|%s|%s|%s" % ("ok" if names and names[0]=="response.created" else "bad-start",
+                      "ok" if names and names[-1]=="response.completed" else "bad-end",
+                      "ok" if ordered else "bad-order",
+                      text[:20]))
+')
+RESP_REJECT=$(curl -sS -o "$WORK/resp_bad.json" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"'"$RESP_MODEL"'","input":"hi","previous_response_id":"resp_x"}' \
+  "$GW_URL/v1/responses")
+RESP_BAD_CODE=$(python3 -c '
+import json
+d=json.load(open("'"$WORK"'/resp_bad.json"))
+print(d.get("error",{}).get("code","-"))
+')
+RESP_TOOLS=$(curl -sS -o "$WORK/resp_tools.json" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"'"$RESP_MODEL"'","input":"weather?","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]}' \
+  "$GW_URL/v1/responses")
+# The assistant turn leads and the call follows, matching OpenAI's own shape:
+# a client walking output[] by type needs the turn to attach the call to.
+RESP_TOOL_KIND=$(RESP_FILE="$WORK/resp_tools.json" python3 -c '
+import json, os
+d=json.load(open(os.environ["RESP_FILE"]))
+out=d.get("output") or []
+kinds=[i.get("type") for i in out]
+print(",".join(kinds) if kinds else "none")
+')
+# A named, tool-capable model keeps this check independent of which model scores
+# highest after the earlier AT-7 failover reshaped the pool: the gateway refuses
+# to serve tools with a model that lacks them, so `auto` alone is not enough.
+RESP_PIN_CODE=$(curl -sS -o "$WORK/resp_pin.json" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"'"$RESP_MODEL"'","input":"weather?"}' \
+  "$GW_URL/v1/responses")
+RESP_PIN=$(RESP_FILE="$WORK/resp_pin.json" RESP_MODEL="$RESP_MODEL" python3 -c '
+import json, os
+try:
+    d=json.load(open(os.environ["RESP_FILE"]))
+except Exception:
+    print("bad-json"); raise SystemExit
+kinds=",".join(i.get("type") or "?" for i in (d.get("output") or [])) or "none"
+print("%s|%s" % (d.get("model","-"), kinds))
+')
+[[ "$RESP_PIN_CODE" == "200" && "$RESP_PIN" == "$RESP_MODEL|message" ]]
+check "AT-19e Responses serves a named model" $? "status=$RESP_PIN_CODE $RESP_PIN"
+[[ "$RESP_CODE" == "200" && "$RESP_BODY" == "response|completed|message|"* ]]
+check "AT-19a Responses non-streaming" $? "status=$RESP_CODE $RESP_BODY"
+[[ "$RESP_STREAM" == "ok|ok|ok|"* ]]
+check "AT-19b Responses streaming sequence" $? "$RESP_STREAM"
+[[ "$RESP_REJECT" == "400" && "$RESP_BAD_CODE" == "unsupported_previous_response_id" ]]
+check "AT-19c previous_response_id refused" $? "status=$RESP_REJECT code=$RESP_BAD_CODE"
+[[ "$RESP_TOOLS" == "200" && "$RESP_TOOL_KIND" == "message,function_call" ]]
+check "AT-19d Responses function calling" $? "status=$RESP_TOOLS output=$RESP_TOOL_KIND"
 
 section "summary"
 printf 'passed=%d failed=%d skipped=%d\n' "$PASS" "$FAIL" "$SKIP"

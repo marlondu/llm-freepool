@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -103,13 +104,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	opts := translate.ResponseToResponsesOptions(req, req.Model)
 
-	// The chat payload is built once and the model name rewritten per
-	// candidate: a cached body carrying the first candidate's model would be
-	// served by the second candidate after a failover.
+	// The chat payload is built once and the model name replaced per candidate.
 	//
-	// MaxTokens is stripped: the OpenAI branch has to keep it and the Anthropic
-	// branch has to substitute its own required default (FR-6.5), so the two
-	// cannot share one body without disagreeing about the output budget.
+	// The replacement has to happen on the marshalled body, not on a cached
+	// payload: a body built once carries whichever candidate was first, and the
+	// failover would then ask the second relay for the first one's model — which
+	// the relay can legitimately reject.
 	chatPayload, dropped := translate.ResponseRequestToOpenAI(req, req.Model)
 	if msg := translate.DescribeDropped(dropped); msg != "" {
 		s.Log.Debug(msg, "protocol", "responses->openai", "model", req.Model)
@@ -142,17 +142,21 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 			}
 			out, err := json.Marshal(converted)
 			if err != nil {
-				return "", nil, err
+				return "", nil, fmt.Errorf("translate request: %w", err)
 			}
 			return "/messages", out, nil
 		default:
-			return "", nil, errors.New("source speaks neither openai nor anthropic")
+			return "", nil, fmt.Errorf("source %s speaks neither openai nor anthropic", cand.Source.ID)
 		}
 	}
 
 	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
-		_, upstreamAnthropic := s.sourceProtocols(cand)
-		if upstreamAnthropic {
+		// The same order as prepare: a source that speaks both protocols is
+		// served through chat completions, so the reply must be read as chat
+		// too. Checking Anthropic first would parse a chat body as a Messages
+		// object, which decodes to an empty reply rather than an error.
+		upstreamOpenAI, upstreamAnthropic := s.sourceProtocols(cand)
+		if upstreamAnthropic && !upstreamOpenAI {
 			// The relay answered in Messages format; normalise it to chat
 			// first so there is one path into Responses.
 			switch {

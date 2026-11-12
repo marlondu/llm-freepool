@@ -307,7 +307,12 @@ func ResponseFromOpenAI(chat OpenAIResponse, opts ResponseOptions) responses.Res
 	if len(chat.Choices) > 0 {
 		choice := chat.Choices[0]
 		if msg := choice.Message; msg != nil {
-			if text := contentText(msg.Content); text != "" {
+			// The assistant turn is always rendered as a message item, even when
+			// it only carries tool calls: OpenAI's Responses always leads with
+			// the assistant message, and a client that walks output[] by type
+			// would otherwise see a tool call with no turn to attach it to.
+			text := contentText(msg.Content)
+			if text != "" || len(msg.ToolCalls) > 0 {
 				out.Output = append(out.Output, responses.MessageItem{
 					ID:     "msg_" + idSuffix(chat.ID, "msg"),
 					Type:   "message",

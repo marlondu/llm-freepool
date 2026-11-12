@@ -563,6 +563,53 @@ func TestResponsesStreamWhenUpstreamIgnoresStream(t *testing.T) {
 	}
 }
 
+func TestResponsesDualProtocolSourceAnswersAsChat(t *testing.T) {
+	// A source that declares both protocols is served through chat completions
+	// (that is the shorter path), so the reply must be read as a chat body too.
+	// Reading it as a Messages object is the failure this guards: a chat body
+	// decodes into an empty Anthropic message, so the client gets a 200 with no
+	// content rather than an error.
+	mock := &responsesMock{
+		chatJSON: `{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"requested",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[
+				{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+				"finish_reason":"tool_calls"}],
+			"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}}`,
+	}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	gw := newResponsesServer(t, srv.URL, []string{upstream.ProtocolOpenAI, upstream.ProtocolAnthropic},
+		[]pool.Entry{responsesEntry("vendor/model:free", 1000, true, true)}, nil)
+	public := httptest.NewServer(gw.Routes())
+	defer public.Close()
+
+	resp := postResponses(t, public.URL, `{
+		"model":"vendor/model:free","input":"weather?",
+		"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]
+	}`)
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if mock.gotPath != "/chat/completions" {
+		t.Fatalf("upstream path = %q, want /chat/completions", mock.gotPath)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decoding: %v", err)
+	}
+	kinds := make([]string, 0, 2)
+	for _, item := range out["output"].([]any) {
+		kinds = append(kinds, item.(map[string]any)["type"].(string))
+	}
+	if strings.Join(kinds, ",") != "message,function_call" {
+		t.Fatalf("output = %v", kinds)
+	}
+}
+
 func TestResponsesFailoverAfterRateLimit(t *testing.T) {
 	// A rejected attempt must fail over to the next candidate and still
 	// succeed, reporting the model that actually served it. Each source is a
