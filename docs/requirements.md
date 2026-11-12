@@ -217,8 +217,9 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | FR-6.8 | 错误对象映射：OpenAI `{error:{message,type,param,code}}` ↔ Anthropic `{type:"error",error:{type,message}}`，状态码映射（400 `invalid_request_error`、401 `authentication_error`、403 `permission_error`、404 `not_found_error`、413、429 `rate_limit_error`、500 `api_error`、529 `overloaded_error`） | P0 |
 | FR-6.9 | 未知字段处理：显式白名单之外的字段**忽略并记录**（不能静默丢弃造成行为差异），控制台可查看"被忽略字段"统计 | P1 |
 | FR-6.10 | 兼容性回归：内置一组针对官方 SDK（`openai`、`anthropic` Python SDK）的冒烟用例，覆盖非流式、流式、工具调用三类 | P0 |
+| FR-6.11 | **Responses API 兼容端点**：`POST /v1/responses`（含 `stream=true`、`tools`/`tool_choice`、function calling、`instructions`、图片输入、结构化输出）。<br>**一律翻译到 Chat Completions**，不依赖上游原生 Responses（见 D21）：源只支持 Anthropic 时走 `Responses → Chat → Anthropic`。<br>支持：`input` 字符串与结构化数组（`message`/`function_call`/`function_call_output`/`reasoning` 回放）、`instructions`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`parallel_tool_calls`、`text.format`、工具与工具选择。<br>**显式 `400` 拒绝**（网关无状态存储与后台执行）：`previous_response_id`、显式 `store:true`、`background:true`、`conversation`、`prompt`、`instructions` 为数组、内置工具（`web_search`/`file_search`/`mcp` 等）、`file_id`/`input_file`/`input_audio`、未知 `input[].type`；每项带专属 `code` 与出错字段路径。<br>接受但丢弃并记 debug 日志：`include`、`truncation`、`max_tool_calls`、`service_tier`、`safety_identifier`、`reasoning` 回放项（FR-6.9 在翻译路径上的例外）。<br>流式事件严格按 `response.created` → `response.in_progress` → `response.output_item.added` → `response.content_part.added` → `response.output_text.delta`* → `response.output_text.done` → `response.content_part.done` → `response.output_item.done` → `response.completed`，`sequence_number` 从 0 单调递增，不发 `[DONE]`；工具调用走 `response.function_call_arguments.delta/done`。`response.completed` 与非流式对象都带完整 `usage` 与 SDK `Response` 模型要求的全部字段 | P0 |
 
-**验收要点**：用 `openai` Python SDK 指向本网关完成一次流式对话；用 `anthropic` Python SDK 指向同一网关完成一次流式对话；两者都能看到 `X-Gateway-Model` 显示实际模型。
+**验收要点**：用 `openai` Python SDK 指向本网关完成一次流式对话；用 `anthropic` Python SDK 指向同一网关完成一次流式对话；两者都能看到 `X-Gateway-Model` 显示实际模型。`responses.create()` 的非流式、流式与函数调用见 AT-19。
 
 ---
 
@@ -528,6 +529,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | D8 | 出站 HTTP 客户端 | 自建 `http.Client`：**不设整体 Timeout**，只设连接/TLS/响应头等分阶段上界 | 整体超时会截断 SSE 流（NFR-1） |
 | D9 | 重试边界 | **仅首字节写入前可重试**；已开始输出后只记录并终止 | 流式响应无法回滚（FR-5.6） |
 | D10 | 依赖策略 | 优先 stdlib；引入第三方需有明确不可替代理由 | 供应链与长期可维护性 |
+| D21 | Responses API 的实现方式 | **只做出站翻译（Responses → Chat Completions），不做上游原生直通**；不支持的能力一律显式 `400`，不静默忽略 | 上游没有可用的原生 Responses：OpenRouter 的实现是**无状态**的，显式 `store:true` 与非空 `previous_response_id` 直接 400，且它的流式事件名（`response.content_part.delta`、`response.done`）与 OpenAI 标准不一致，官方 SDK 按标准事件解析会失败。直通要新增 `responses` 协议声明、配置校验与控制台下拉，还要为每个模型判断"是否真的支持"，收益远小于成本。翻译路径复用现成的抓取→探测→路由→计费→故障转移，源侧零改动。代价：翻译路径无法像 chat 直通那样原样转发未知字段，因此这类字段改为"接受但丢弃并记日志"，并在 FR-6.11 里逐项写明 |
 
 ---
 
@@ -583,6 +585,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | AT-16 | 请求一个池中不存在的名字 | `404 unknown_model`，`param` 回显该名字；**不再是 200 + 别的模型** |
 | AT-17 | 请求 `free` / `free:newest` | `503 model_name_removed` 且 `replacement="auto"` |
 | AT-18 | 请求一个存在但不支持本次所需能力的模型 | `400 model_lacks_capability`，`missing` 列出缺项；去掉该能力要求后同一模型正常 200 |
+| AT-19 | `POST /v1/responses`：非流式、流式、函数调用、不支持能力 | 非流式返回完整 `response` 对象与 `usage`；流式事件顺序为 `created`→…→`completed` 且 `sequence_number` 递增；工具调用产生 `function_call` 输出项；`previous_response_id` 等返回 `400 unsupported_previous_response_id` |
 
 ---
 

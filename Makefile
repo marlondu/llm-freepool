@@ -130,7 +130,7 @@ check-key: ## Report upstream quota per source (no inference quota)
 serve: ## Run the HTTP gateway
 	$(GO) run $(ENTRY) serve -config $(CONFIG)
 
-sdk-smoke: ## Run the official OpenAI + Anthropic SDKs against a running gateway (AT-4/AT-5)
+sdk-smoke: ## Run the official OpenAI + Anthropic SDKs against a running gateway (AT-4/AT-5, FR-6.11)
 	./scripts/sdk-smoke.sh
 
 mock: ## Run the mock relay alone

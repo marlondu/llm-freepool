@@ -51,6 +51,10 @@
 `type: modelscope` 会用内置的非 chat 过滤规则；如果写成 `openai_compatible`，则需要自己
 把 `exclude_id_patterns` 写全（内置默认值只在 modelscope 适配器里生效）。
 
+> **Responses 不需要源侧任何改动**：`POST /v1/responses` 一律翻译成 Chat Completions
+> （Anthropic-only 的源再多一跳），所以只要 `protocols` 里含 `openai` 或 `anthropic`，
+> 该源就能服务 Responses 客户端。`protocols` 里没有 `responses` 这个取值，也不要加。
+
 装好密钥后三步自检：
 
 ```bash

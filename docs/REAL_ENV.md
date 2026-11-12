@@ -123,9 +123,16 @@ with a.messages.stream(model="auto", max_tokens=64,
                        messages=[{"role": "user", "content": "hi"}]) as s:
     for text in s.text_stream:
         print(text, end="")
+
+# Responses（同一个 openai SDK，无需额外依赖）
+resp = c.responses.create(model="auto", input="hi")
+print(resp.output_text)
 ```
 
-仓库自带两个冒烟脚本（会自建一次性密钥）：
+> `responses.create()` 只支持无状态用法：网关不保存响应，`previous_response_id` 与
+> 显式 `store: true` 会被 `400` 拒绝。多轮对话请每轮把完整历史放在 `input` 里。
+
+仓库自带冒烟脚本（会自建一次性密钥，三个协议一起跑）：
 
 ```bash
 GW_ADMIN_TOKEN=... GATEWAY_URL=http://127.0.0.1:8787 ./scripts/sdk-smoke.sh
@@ -158,6 +165,18 @@ curl -sS -D - -o /dev/null -X POST \
 #   X-Gateway-Model: <实际使用的模型>
 #   X-Gateway-Source: <源 id>
 #   X-Gateway-Attempts: 1
+
+# 2b) 带密钥：Responses 协议（同样是 OpenAI 错误信封与 X-Gateway-* 头）
+curl -sS -D - -o /dev/null -X POST \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","input":"hi"}' \
+  http://127.0.0.1:8787/v1/responses
+
+# 2c) 不支持的能力必须是 400，而不是静默降级
+curl -sS -X POST -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"auto","input":"hi","previous_response_id":"resp_x"}' \
+  http://127.0.0.1:8787/v1/responses
+#   {"error":{"code":"unsupported_previous_response_id", ...}}
 
 # 3) 带密钥：Anthropic 协议（x-api-key）
 curl -sS -D - -X POST \
@@ -216,4 +235,4 @@ curl -sS -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 | 打包与部署 | Dockerfile、systemd 单元、配置预检命令（`gateway check-config`） |
 | 压测与验收 | 并发/吞吐/延迟报告，AT-1~AT-14 的完整自动化验收 |
 | 控制台细节 | 完整筛选/分页、图表可视化、任务运行历史完整时间线 |
-| 可选 P2 | `/v1/messages/count_tokens`、`budget_tokens` 透传、`thinking` 块透传 |
+| 可选 P2 | `budget_tokens` 透传、`thinking` 块透传 |

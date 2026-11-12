@@ -26,8 +26,10 @@
 | 请求统计回写（成功率 / p50 / p95 / TTFT） | ✅ |
 | 官方 `openai` SDK 兼容性冒烟 | ✅ |
 | **Anthropic 兼容** `POST /v1/messages`（含 SSE 事件映射、工具调用） | ✅ |
+| **Responses API 兼容** `POST /v1/responses`（流式事件序列、函数调用、usage） | ✅ |
 | **协议原生直通优先**：源支持该协议就不翻译，否则自动双向翻译 | ✅ |
 | 官方 `anthropic` SDK 兼容性冒烟 | ✅ |
+| 官方 `openai` SDK 的 `responses.create()` 兼容性冒烟 | ✅ |
 | 网关自身鉴权（`gw-` key）、Web 控制台、容器与 systemd 部署 | ✅ |
 
 ## 快速开始
@@ -78,7 +80,7 @@ X-Request-Id: req_...
 
 ```bash
 ./scripts/demo.sh          # 端到端：抓取→探测→池→路由→流式→故障转移→重启恢复
-make sdk-smoke             # 先 make serve；用官方 openai + anthropic SDK 验证兼容性
+make sdk-smoke             # 先 make serve；用官方 openai + anthropic SDK 验证兼容性（含 responses）
 ```
 
 ## 命令
@@ -182,6 +184,7 @@ docs/                 需求文档、M0 报告
 scripts/demo.sh       端到端演示
 scripts/sdk-smoke.py            官方 openai SDK 兼容性冒烟（AT-4/AT-5）
 scripts/sdk-smoke-anthropic.py  官方 anthropic SDK 兼容性冒烟
+scripts/sdk-smoke-responses.py  官方 openai SDK 的 responses.create() 冒烟（FR-6.11）
 ```
 
 运行态文件（`state_dir` 下）：
@@ -256,6 +259,58 @@ score = 0.35·新近度 + 0.25·成功率 + 0.20·延迟 + 0.10·上下文余量
 - 源级：按各条目标本聚合的错误率避开整个源；但若所有源都不健康，仍保留候选以避免全体不可用。
 - 网关侧传输失败（DNS/连接/TLS）不计入任何统计，也不改状态（FR-5.9）。
 
+## Responses API 兼容入口（FR-6.11 / D21）
+
+`POST /v1/responses` 与另外两个入口共用同一套抓取→探测→路由→计费→故障转移，
+鉴权同样是 `Authorization: Bearer <gw-key>`。
+
+**一律翻译到 Chat Completions。** 网关不依赖上游的原生 Responses 实现：OpenRouter 的
+版本是无状态的（显式 `store:true` 与非空 `previous_response_id` 直接 400），流式事件名也
+与 OpenAI 标准不一致，官方 SDK 按标准事件解析会失败。所以：
+
+| 源声明 `protocols` | 行为 |
+|---|---|
+| 含 `openai` | Responses → Chat Completions，回程 Chat → Responses（含流式事件） |
+| 仅 `anthropic` | Responses → Chat → Anthropic，回程逐跳翻回 |
+
+**支持**：`input` 字符串与结构化数组（`message` / `function_call` / `function_call_output` /
+`reasoning` 回放）、`instructions`、文本与图片输入、函数工具与 `tool_choice`、
+`text.format`（`json_object` / `json_schema`）、`max_output_tokens`、`temperature`、`top_p`、
+`metadata`、`parallel_tool_calls`、`stream`。`usage` 用上游真实计数，非流式与
+`response.completed` 都带。
+
+**显式 `400` 拒绝**（网关不保存响应、不跑后台任务）：
+
+| 请求 | `code` |
+|---|---|
+| `previous_response_id` 非空 | `unsupported_previous_response_id` |
+| 显式 `store: true`（省略或 `false` 都正常） | `unsupported_store` |
+| `background: true` | `unsupported_background` |
+| `conversation` / `prompt` | `unsupported_conversation` / `unsupported_prompt` |
+| `instructions` 为数组 | `unsupported_instructions` |
+| 内置工具（`web_search`、`file_search`、`mcp`…） | `unsupported_tool` |
+| `file_id` / `input_file` / `input_audio` | `unsupported_input` |
+| 未知 `input[].type` | `unsupported_input_type` |
+
+被拒时错误信息里说明替代做法（例如"每轮把完整历史放在 `input` 里"）。`include`、
+`truncation`、`max_tool_calls`、`service_tier`、`safety_identifier` 与 `reasoning` 回放项
+被接受但丢弃，并记 debug 日志——翻译路径无法像 chat 直通那样原样转发未知字段。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<gw-key>")
+
+# 非流式
+resp = client.responses.create(model="auto", input="用一句话介绍你自己")
+print(resp.output_text, resp.usage.total_tokens)
+
+# 流式（事件序列由网关按 OpenAI 规范生成）
+for event in client.responses.create(model="auto", input="数到三", stream=True):
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="")
+```
+
 ## 客户端接入示例
 
 ```bash
@@ -263,6 +318,11 @@ score = 0.35·新近度 + 0.25·成功率 + 0.20·延迟 + 0.10·上下文余量
 curl -N http://127.0.0.1:8787/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+
+# Responses 风格
+curl -N http://127.0.0.1:8787/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","stream":true,"input":"hi"}'
 
 # Anthropic 风格（x-api-key 即可，anthropic-version 缺省 2023-06-01）
 curl -N http://127.0.0.1:8787/v1/messages \
@@ -330,9 +390,9 @@ make check-config     # 校验配置、状态目录可写、源凭据、策略�
 make test         # 单元测试
 make race         # 单元测试（-race）
 make demo         # 端到端演示（13 步，本地 mock，零上游配额）
-make acceptance   # AT-1~AT-14 验收套件（本地 mock，退出码=失败数）
+make acceptance   # AT-1~AT-19 验收套件（本地 mock，退出码=失败数）
 make loadtest     # NFR-1 压测：直连基线 vs 经网关，输出 p50/p95/p99/TTFT
-make sdk-smoke    # 官方 openai + anthropic SDK 冒烟（先 make serve）
+make sdk-smoke    # 官方 openai + anthropic SDK 冒烟（含 responses.create，先 make serve）
 ```
 
 实测结果（详见 [`docs/M5.md`](docs/M5.md)）：
