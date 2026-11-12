@@ -486,7 +486,7 @@ check "AT-19a Responses non-streaming" $? "status=$RESP_CODE $RESP_BODY"
 check "AT-19b Responses streaming sequence" $? "$RESP_STREAM"
 [[ "$RESP_REJECT" == "400" && "$RESP_BAD_CODE" == "unsupported_previous_response_id" ]]
 check "AT-19c previous_response_id refused" $? "status=$RESP_REJECT code=$RESP_BAD_CODE"
-[[ "$RESP_TOOLS" == "200" && "$RESP_TOOL_KIND" == "message,function_call" ]]
+[[ "$RESP_TOOLS" == "200" && "$RESP_TOOL_KIND" == "function_call" ]]
 check "AT-19d Responses function calling" $? "status=$RESP_TOOLS output=$RESP_TOOL_KIND"
 
 section "summary"

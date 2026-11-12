@@ -605,7 +605,7 @@ func TestResponsesDualProtocolSourceAnswersAsChat(t *testing.T) {
 	for _, item := range out["output"].([]any) {
 		kinds = append(kinds, item.(map[string]any)["type"].(string))
 	}
-	if strings.Join(kinds, ",") != "message,function_call" {
+	if strings.Join(kinds, ",") != "function_call" {
 		t.Fatalf("output = %v", kinds)
 	}
 }

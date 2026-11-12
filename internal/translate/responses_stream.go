@@ -30,14 +30,15 @@ type O2RStream struct {
 	textID    string
 	tools     map[int]*rToolItem
 	order     []int // tool item indices in the order they were opened
-	finished  bool
 
 	text strings.Builder
 
-	finishReason  string
-	inputTokens   int
-	outputTokens  int
-	usageReported bool
+	finishReason string
+	inputTokens  int
+	outputTokens int
+	// totalTokens tracks the upstream-reported total when there is one; OpenAI
+	// does not guarantee it equals prompt+completion for every model.
+	totalTokens int
 }
 
 // rToolItem is one function-call output item in progress.
@@ -79,6 +80,7 @@ func (s *O2RStream) Handle(chunk OpenAIStreamChunk) []sse.Event {
 	if chunk.Usage != nil {
 		s.inputTokens = chunk.Usage.PromptTokens
 		s.outputTokens = chunk.Usage.CompletionTokens
+		s.totalTokens = chunk.Usage.TotalTokens
 	}
 
 	if !s.started {
@@ -382,16 +384,20 @@ func (s *O2RStream) completedEvent() sse.Event {
 	// the same items the per-item events announced, in output_index order.
 	output := s.outputItems()
 
+	total := s.totalTokens
+	if total == 0 {
+		total = s.inputTokens + s.outputTokens
+	}
 	resp := s.responseObject(status, &responses.Usage{
 		InputTokens:         s.inputTokens,
 		OutputTokens:        s.outputTokens,
-		TotalTokens:         s.inputTokens + s.outputTokens,
+		TotalTokens:         total,
 		InputTokensDetails:  responses.InputTokensDetails{CachedTokens: 0, CacheWriteTokens: 0},
 		OutputTokensDetails: responses.OutputTokensDetails{ReasoningTokens: 0},
 	})
 	resp["output"] = output
 	resp["incomplete_details"] = incomplete
-	resp["completed_at"] = s.created
+	resp["completed_at"] = float64(nowUnix())
 	return s.event("response.completed", map[string]any{
 		"type":     "response.completed",
 		"response": resp,
@@ -481,6 +487,7 @@ func StreamFromChatResponse(chat OpenAIResponse, opts ResponseOptions) []sse.Eve
 	if chat.Usage != nil {
 		conv.inputTokens = chat.Usage.PromptTokens
 		conv.outputTokens = chat.Usage.CompletionTokens
+		conv.totalTokens = chat.Usage.TotalTokens
 	}
 
 	var events []sse.Event
@@ -515,8 +522,11 @@ func StreamFromChatResponse(chat OpenAIResponse, opts ResponseOptions) []sse.Eve
 // response object. It is the mirror of AssembleOpenAIResponse and is used when
 // the client wants a single body but the upstream streamed one.
 //
-// Text is taken from the deltas (the done events carry the same text, so either
-// works); the terminal response.completed supplies the snapshot fields.
+// Text is taken from the deltas when present; each function-call item is
+// created at response.output_item.added (so arguments deltas can accumulate)
+// and finalized at response.output_item.done (whose arguments are
+// authoritative when present). The terminal response.completed supplies the
+// snapshot fields.
 func AssembleResponsesResponse(events []sse.Event) responses.Response {
 	var text strings.Builder
 	toolOrder := make([]int, 0, 4)
@@ -533,6 +543,7 @@ func AssembleResponsesResponse(events []sse.Event) responses.Response {
 			Item        *struct {
 				ID        string `json:"id"`
 				Type      string `json:"type"`
+				Status    string `json:"status"`
 				CallID    string `json:"call_id"`
 				Name      string `json:"name"`
 				Arguments string `json:"arguments"`
@@ -548,30 +559,60 @@ func AssembleResponsesResponse(events []sse.Event) responses.Response {
 		switch payload.Type {
 		case "response.completed":
 			final = payload.Response
+		case "response.output_item.added":
+			if payload.Item == nil {
+				continue
+			}
+			if payload.Item.Type == "function_call" {
+				if _, seen := tools[payload.OutputIndex]; seen {
+					continue
+				}
+				tools[payload.OutputIndex] = &rToolItem{
+					index: payload.OutputIndex, id: payload.Item.ID,
+					callID: payload.Item.CallID, name: payload.Item.Name,
+				}
+				toolOrder = append(toolOrder, payload.OutputIndex)
+			}
 		case "response.output_text.delta":
 			text.WriteString(payload.Delta)
 		case "response.function_call_arguments.delta":
 			item := tools[payload.OutputIndex]
 			if item == nil {
-				continue
+				// A delta arrived without an added event; create the accumulator
+				// so the arguments are not lost.
+				item = &rToolItem{index: payload.OutputIndex}
+				tools[payload.OutputIndex] = item
+				toolOrder = append(toolOrder, payload.OutputIndex)
 			}
 			item.args.WriteString(payload.Delta)
+		case "response.function_call_arguments.done":
+			item := tools[payload.OutputIndex]
+			if item == nil {
+				item = &rToolItem{index: payload.OutputIndex}
+				tools[payload.OutputIndex] = item
+				toolOrder = append(toolOrder, payload.OutputIndex)
+			}
+			item.args.Reset()
+			item.args.WriteString(payload.Arguments)
 		case "response.output_item.done":
 			if payload.Item == nil {
 				continue
 			}
 			switch payload.Item.Type {
 			case "function_call":
-				if _, seen := tools[payload.OutputIndex]; seen {
-					continue
+				item := tools[payload.OutputIndex]
+				if item == nil {
+					item = &rToolItem{index: payload.OutputIndex}
+					toolOrder = append(toolOrder, payload.OutputIndex)
 				}
-				item := &rToolItem{
-					index: payload.OutputIndex, id: payload.Item.ID,
-					callID: payload.Item.CallID, name: payload.Item.Name,
+				item.id = payload.Item.ID
+				item.callID = payload.Item.CallID
+				item.name = payload.Item.Name
+				if args := payload.Item.Arguments; args != "" {
+					item.args.Reset()
+					item.args.WriteString(args)
 				}
-				item.args.WriteString(payload.Item.Arguments)
 				tools[payload.OutputIndex] = item
-				toolOrder = append(toolOrder, payload.OutputIndex)
 			}
 		}
 	}
@@ -612,8 +653,12 @@ func AssembleResponsesResponse(events []sse.Event) responses.Response {
 		if strings.TrimSpace(args) == "" {
 			args = "{}"
 		}
+		outputID := item.id
+		if outputID == "" {
+			outputID = "fc_assembled"
+		}
 		out.Output = append(out.Output, responses.FunctionCallItem{
-			ID: item.id, Type: "function_call", Status: "completed",
+			ID: outputID, Type: "function_call", Status: "completed",
 			CallID: item.callID, Name: item.name, Arguments: args,
 		})
 	}
@@ -621,6 +666,11 @@ func AssembleResponsesResponse(events []sse.Event) responses.Response {
 }
 
 // applyResponseFields copies the snapshot fields onto the assembled response.
+//
+// The assemble is used when the client asked for a single body but the relay
+// streamed one, so everything the relay echoed — model, sampling parameters,
+// tools, tool_choice, reasoning, text config — must survive, or the two
+// rendering paths disagree about what was served.
 func applyResponseFields(out *responses.Response, snapshot map[string]any) {
 	if v, ok := snapshot["id"].(string); ok && v != "" {
 		out.ID = v
@@ -638,13 +688,64 @@ func applyResponseFields(out *responses.Response, snapshot map[string]any) {
 		completed := v
 		out.CompletedAt = &completed
 	}
-	if v, ok := snapshot["instructions"].(string); ok {
-		out.Instructions = v
+	if v, ok := snapshot["instructions"]; ok && v != nil {
+		// instructions is a string in the easy form; keep null as null.
+		switch t := v.(type) {
+		case string:
+			out.Instructions = t
+		default:
+			out.Instructions = nil
+		}
 	}
 	if v, ok := snapshot["store"].(bool); ok {
 		out.Store = v
 	}
-	if v, ok := snapshot["metadata"].(map[string]any); ok && len(v) > 0 {
+	if v, ok := snapshot["parallel_tool_calls"].(bool); ok {
+		out.ParallelToolCalls = v
+	}
+	if v, ok := snapshot["max_output_tokens"].(float64); ok {
+		max := int(v)
+		out.MaxOutputTokens = &max
+	}
+	if v, ok := snapshot["temperature"].(float64); ok {
+		temperature := v
+		out.Temperature = &temperature
+	}
+	if v, ok := snapshot["top_p"].(float64); ok {
+		topP := v
+		out.TopP = &topP
+	}
+	if v, ok := snapshot["reasoning"]; ok {
+		// The gateway only ever emits null or the echoed {effort, summary};
+		// keep whatever shape the relay sent by re-encoding it.
+		if v == nil {
+			out.Reasoning = nil
+		} else if data, err := json.Marshal(v); err == nil {
+			var reasoning responses.Reasoning
+			if json.Unmarshal(data, &reasoning) == nil {
+				out.Reasoning = &reasoning
+			}
+		}
+	}
+	if v, ok := snapshot["text"]; ok {
+		if v == nil {
+			out.Text = nil
+		} else if data, err := json.Marshal(v); err == nil {
+			var text responses.TextConfig
+			if json.Unmarshal(data, &text) == nil {
+				out.Text = &text
+			}
+		}
+	}
+	if v, ok := snapshot["user"]; ok {
+		switch t := v.(type) {
+		case string:
+			out.User = t
+		default:
+			out.User = nil
+		}
+	}
+	if v, ok := snapshot["metadata"].(map[string]any); ok {
 		out.Metadata = map[string]string{}
 		for key, value := range v {
 			if s, ok := value.(string); ok {
@@ -652,8 +753,34 @@ func applyResponseFields(out *responses.Response, snapshot map[string]any) {
 			}
 		}
 	}
-	if v, ok := snapshot["usage"].(map[string]any); ok {
+	if v, ok := snapshot["tool_choice"]; ok && v != nil {
 		if data, err := json.Marshal(v); err == nil {
+			out.ToolChoice = data
+		}
+	}
+	if v, ok := snapshot["tools"]; ok {
+		switch tools := v.(type) {
+		case []any:
+			parsed := make([]responses.Tool, 0, len(tools))
+			for _, entry := range tools {
+				data, err := json.Marshal(entry)
+				if err != nil {
+					continue
+				}
+				var tool responses.Tool
+				if json.Unmarshal(data, &tool) == nil {
+					parsed = append(parsed, tool)
+				}
+			}
+			out.Tools = parsed
+		case []responses.Tool:
+			out.Tools = tools
+		}
+	}
+	if v, ok := snapshot["usage"]; ok {
+		if v == nil {
+			out.Usage = nil
+		} else if data, err := json.Marshal(v); err == nil {
 			var usage responses.Usage
 			if json.Unmarshal(data, &usage) == nil && usage.TotalTokens > 0 {
 				out.Usage = &usage

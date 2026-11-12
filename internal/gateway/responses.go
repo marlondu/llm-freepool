@@ -505,7 +505,3 @@ func withModel(opts translate.ResponseOptions, cand pool.Entry) translate.Respon
 	opts.Model = cand.ModelID
 	return opts
 }
-
-// anthropicResponse is the Messages response the gateway reads back when a
-// relay only speaks Anthropic.
-type anthropicResponse = anthropic.Response

@@ -7,11 +7,6 @@ import (
 	"llm-api-gateway/internal/responses"
 )
 
-// defaultMaxOutputTokens is used when a Responses request omits
-// max_output_tokens and the upstream only speaks Anthropic, which requires the
-// field (FR-6.5 already does this for the chat path).
-const defaultMaxOutputTokens = 1024
-
 // ResponseRequestToOpenAI converts a Responses request into a chat
 // completions request (FR-6.11).
 //
@@ -307,12 +302,11 @@ func ResponseFromOpenAI(chat OpenAIResponse, opts ResponseOptions) responses.Res
 	if len(chat.Choices) > 0 {
 		choice := chat.Choices[0]
 		if msg := choice.Message; msg != nil {
-			// The assistant turn is always rendered as a message item, even when
-			// it only carries tool calls: OpenAI's Responses always leads with
-			// the assistant message, and a client that walks output[] by type
-			// would otherwise see a tool call with no turn to attach it to.
+			// A pure tool-call completion has no assistant turn to attach: the
+			// output array carries the function_call items only, matching what
+			// the streaming path produces.
 			text := contentText(msg.Content)
-			if text != "" || len(msg.ToolCalls) > 0 {
+			if text != "" {
 				out.Output = append(out.Output, responses.MessageItem{
 					ID:     "msg_" + idSuffix(chat.ID, "msg"),
 					Type:   "message",
