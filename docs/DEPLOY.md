@@ -190,6 +190,27 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 | 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway` |
 | 回滚 | 如需回退到 `fe8d6d8`，重新部署该版本的 bundle 即可；旧二进制不认识 `policies` 键，回退前先确认配置里尚未写入具名策略 |
 
+### 4.3 本次真实升级的验证结果（2026-11-12，Responses API）
+
+升级内容：`POST /v1/responses`（FR-6.11 / D21）——按请求与流式事件在网关内翻译到 Chat
+Completions，指针路径状态化 SSE 转换；不涉及配置、管理面或密钥。沿用 §3.1 的交叉编译 +
+`install.sh` 流程，已有 `config.json` 与 `env` 未被覆盖
+（升级前另存了 `/var/lib/llm-api-gateway/config.json.bak-20261112231718`；`install.sh` 也只新增
+`/opt/llm-api-gateway/deploy/` 里的 verify.sh / setkey.sh）。
+
+| 项 | 结果 |
+|---|---|
+| 构建身份 | `2c290cd (2c290cdba9ef) go1.27.3`，`GOOS=linux GOARCH=amd64`，静态链接 |
+| check-scripts / test | 本地通过（`internal/responses`、`internal/translate`、`internal/gateway`） |
+| systemd | active + enabled，重启后 `NRestarts=0`，无 warning 日志 |
+| check-config | 0 error；直接跑（不 sourcing `env`）3 warnings，加载 `env` 后 **0/0**——warnings 是 CLI 不读环境文件造成的假告警，与服务实际持有密钥无关 |
+| check-key | openrouter `catalog=468 usable=468`；modelscope `catalog=38 usable=36`；均不耗推理额度；`credential_verified=false` 是未送真实请求、只有目录抓取的预期结果 |
+| 完整验证 | `sudo /opt/llm-api-gateway/deploy/verify.sh` 全部通过，退出码 0 |
+| 公网反代 | `http://123.57.151.189/healthz`、`/readyz` 200，版本 `2c290cd`，`ready=true`（models=60，pool available=16 / candidate=28 / degraded=4 / quarantined=12） |
+| Responses 冒烟 | 匿名 `POST /v1/responses` → **401 `missing_api_key`**；认证后 `previous_response_id` → **400 `unsupported_previous_response_id`**、`store:true` → **400 `unsupported_store`**。为避免消耗上游推理额度，未在升级后打真实 Responses 调用；本地 SDK 冒烟（非流式/流式/函数调用/拒绝）已随 26/26 验收套件通过。冒烟用的一次性密钥已撤销（`key_470daab97290`，`revoked`） |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway`；`/etc/llm-api-gateway/env` 对服务账户不可写 |
+| 回滚 | 如需回退到 `89d48f9`，重新部署该 bundle 即可；Responses 只是不认识的路由（404），不会影响 chat/messages 与 `policies` |
+
 ---
 
 ## 5. 访问方式
