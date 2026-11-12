@@ -862,6 +862,11 @@ func TestResponsesChargesTokenUsage(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
 	}
+	// Drain the body before reading the key: the charge is recorded after the
+	// response has been written (finishRequest runs once commit returns), so
+	// checking first is a race that shows up as "charged 0 tokens" on a fast
+	// machine.
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	got, ok := keys.Get(view.ID)
 	if !ok {
