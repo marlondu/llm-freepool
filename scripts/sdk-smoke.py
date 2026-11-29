@@ -77,10 +77,15 @@ def main() -> int:
         return f"{deltas} delta chunk(s), first within {first_delta_ms}ms of the request"
 
     def models():
+        # /v1/models advertises routing policies only (D22): real catalog models
+        # are hidden so a client cannot pin a specific upstream model.
         listed = client.models.list()
         ids = [m.id for m in listed.data]
         assert ids, "model list is empty"
-        return f"{len(ids)} model(s), e.g. {ids[0]}"
+        leaked = [m.id for m in listed.data if getattr(m, "owned_by", "") != "gateway"]
+        assert not leaked, f"real models leaked into /v1/models: {leaked[:5]}"
+        assert MODEL in ids or MODEL == "auto", f"{MODEL} is not advertised"
+        return f"{len(ids)} policy name(s): {', '.join(ids[:5])}"
 
     def tools():
         resp = client.chat.completions.create(

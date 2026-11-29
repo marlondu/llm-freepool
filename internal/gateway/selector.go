@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/router"
 )
 
@@ -42,29 +41,27 @@ type modelList struct {
 // policy apart from a catalog model. It is not a source id.
 const virtualModelOwner = "gateway"
 
-// ModelsHandler serves GET /v1/models from the pool.
+// ModelsHandler serves GET /v1/models.
 //
-// Only routable entries are listed unless ?scope=all is passed: the model list
-// is what clients pick from, so advertising an unverified model would invite
-// failures (FR-4.6).
+// It lists the routing policies only (FR-4.6 as narrowed by D22): a client
+// picks a policy name, and the gateway decides which real model serves it.
+// The real catalog entries are deliberately never advertised here — publishing
+// them would let a client pin a specific upstream model and bypass the
+// newest-free-model routing the gateway exists to provide. Operators who need
+// the raw pool use the admin API (`GET /admin/api/models`) or the pool CLI.
 //
-// The routing policies are listed first and unconditionally (FR-4.6, FR-4.7).
-// They are not pool entries, so no scope filter applies to them, and they stay
-// listed even when the pool is empty: a client picking a model from this list is
-// choosing a routing policy, and that choice remains valid whether or not a
-// probe has succeeded yet. Hiding them would leave an agent client with nothing
-// to select on a fresh install, which is exactly the moment the default policy is
-// most useful.
+// The policies are listed unconditionally: they are not pool entries, so no
+// pool filter applies, and they stay listed even when the pool is empty — a
+// client picking a model from this list is choosing a routing policy, and that
+// choice remains valid whether or not a probe has succeeded yet. Hiding them
+// would leave an agent client with nothing to select on a fresh install, which
+// is exactly the moment the default policy is most useful.
+//
+// `?scope=` is accepted and ignored, so an existing client that sends it keeps
+// working; it can no longer widen the list.
 func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
-	opts := s.Router.Options()
-	sel := pool.SelectOptions{OnlyFree: opts.OnlyFree}
-	if r.URL.Query().Get("scope") == "all" {
-		sel.IncludeUnverified = true
-	}
-	entries := opts.Pool.Candidates(sel)
-
 	policies := s.Router.Policies()
-	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(entries)+len(policies))}
+	list := modelList{Object: "list", Data: make([]modelListEntry, 0, len(policies))}
 	for _, p := range policies {
 		// created stays 0: these are not catalog entries and have no release
 		// date. Inventing one would misreport how old a model is, and a client
@@ -75,14 +72,6 @@ func (s *Server) ModelsHandler(w http.ResponseWriter, r *http.Request) {
 			Created:     0,
 			OwnedBy:     virtualModelOwner,
 			Description: p.Description,
-		})
-	}
-	for _, e := range entries {
-		list.Data = append(list.Data, modelListEntry{
-			ID:      e.ModelID,
-			Object:  "model",
-			Created: e.Created,
-			OwnedBy: e.Source.ID,
 		})
 	}
 	writeJSON(w, http.StatusOK, list)

@@ -65,7 +65,8 @@ curl -N -H 'Content-Type: application/json' \
 
 `auto` 是默认路由策略的名字。控制台「路由策略」里新建的每个策略也是一个合法 `model`：
 把上面的 `auto` 换成策略名（如 `vision`）就按那套开关、硬约束与权重选模型。
-`GET /v1/models` 会把它们排在最前，`owned_by="gateway"`。
+`GET /v1/models` **只列这些策略名**（`owned_by="gateway"`），不列真实模型——具体用哪个
+上游模型由网关在每次请求时决定。需要看原始池用 `GET /admin/api/models` 或 `gateway pool`。
 
 响应头说明实际用了什么：
 

@@ -93,8 +93,8 @@ func TestModelListAdvertisesPolicies(t *testing.T) {
 	}
 }
 
-// TestModelListListsPoliciesFirst puts the default policy where a user sees it
-// without scrolling past twenty catalog entries.
+// TestModelListListsPoliciesInConfigOrder puts the default policy first, where a
+// user sees it without scrolling, and keeps the configured order after it.
 func TestModelListListsPoliciesFirst(t *testing.T) {
 	srv, _ := newTestServer(t, testServerOptions{
 		upstreamURL: "http://127.0.0.1:1",
@@ -117,19 +117,20 @@ func TestModelListListsPoliciesFirst(t *testing.T) {
 	if len(list.Data) < 2 || list.Data[1].ID != "vision" {
 		t.Fatalf("second entry = %+v, want the named policy", list.Data)
 	}
-	// Catalog entries must keep their own metadata untouched.
-	last := list.Data[len(list.Data)-1]
-	if last.ID != "mock/ready:free" || last.OwnedBy == virtualModelOwner {
-		t.Fatalf("catalog entry = %+v, want the real model with its source id", last)
-	}
-	if last.Description != "" {
-		t.Errorf("catalog entry gained a description: %q", last.Description)
+	// Every entry is a policy: the real catalog is not advertised (D22).
+	for _, e := range list.Data {
+		if e.OwnedBy != virtualModelOwner {
+			t.Fatalf("entry = %+v, want owned_by=gateway only", e)
+		}
+		if e.Created != 0 {
+			t.Errorf("%q created = %d, want 0: a policy has no release date", e.ID, e.Created)
+		}
 	}
 }
 
 // TestPoliciesAreListedForEveryScope keeps the advertised choices stable. A scope
 // filter describes the pool, and the policies are not part of it, so ?scope=all
-// must not change what a client can select.
+// must not change what a client can select (nor re-expose the catalog, D22).
 func TestPoliciesAreListedForEveryScope(t *testing.T) {
 	srv, _ := newTestServer(t, testServerOptions{
 		upstreamURL: "http://127.0.0.1:1",
@@ -150,6 +151,9 @@ func TestPoliciesAreListedForEveryScope(t *testing.T) {
 			if _, ok := got[name]; !ok {
 				t.Errorf("query %q: %q missing from the list", query, name)
 			}
+		}
+		if real := realModelIDs(list); len(real) != 0 {
+			t.Errorf("query %q leaked catalog models = %v", query, real)
 		}
 	}
 }
@@ -173,6 +177,9 @@ func TestPoliciesAreListedOnAnEmptyPool(t *testing.T) {
 	}
 	if got := len(policyEntries(t, list)); got != 2 {
 		t.Fatalf("list = %+v, want the default policy and vision", list.Data)
+	}
+	if len(list.Data) != 2 {
+		t.Fatalf("list = %+v, want exactly the two policies", list.Data)
 	}
 }
 
