@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -106,62 +107,10 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_source", "base_url is required")
 		return
 	}
-	if req.Type == "" {
-		req.Type = config.TypeOpenAICompat
-	}
-	if req.Name == "" {
-		req.Name = req.ID
-	}
-
-	err := s.withConfig(func(cfg *config.Config) error {
-		src := config.Source{
-			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKey:       req.APIKey,
-			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
-			Protocols: req.Protocols, Enabled: req.Enabled,
-			CountTokens: req.CountTokens != nil && *req.CountTokens,
-		}
-		// The credential goes to the encrypted store, never to the config file.
-		// An empty value means "leave the stored one alone", which is what the
-		// console sends when the operator edits another field.
-		if req.APIKeyValue != "" {
-			if s.Secrets == nil {
-				return fmt.Errorf("credential store is not available")
-			}
-			name := req.APIKey
-			if name == "" {
-				name = req.ID
-			}
-			if err := s.Secrets.Set(name, req.APIKeyValue); err != nil {
-				return fmt.Errorf("store credential: %w", err)
-			}
-		}
-		if req.FreeRules != nil {
-			src.FreeRules = *req.FreeRules
-		}
-		for i := range cfg.Sources {
-			if cfg.Sources[i].ID == req.ID {
-				src.Enabled = req.Enabled
-				if src.Enabled == nil {
-					src.Enabled = cfg.Sources[i].Enabled
-				}
-				if req.CountTokens == nil {
-					src.CountTokens = cfg.Sources[i].CountTokens
-				}
-				cfg.Sources[i] = src
-				return nil
-			}
-		}
-		cfg.Sources = append(cfg.Sources, src)
-		return nil
-	})
-	if err != nil {
+	if err := s.upsertSource(req); err != nil {
 		writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
 		return
 	}
-
-	s.Pool.SetSourceEnabled(req.ID, req.Enabled == nil || *req.Enabled)
-	s.logger().Info("source upserted via admin api", "source", req.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": req.ID})
 }
 
@@ -173,25 +122,15 @@ func (s *Server) handleSourceDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
-	removed := 0
-	err := s.withConfig(func(cfg *config.Config) error {
-		for i, src := range cfg.Sources {
-			if src.ID == req.ID {
-				cfg.Sources = append(cfg.Sources[:i], cfg.Sources[i+1:]...)
-				removed = 1
-				return nil
-			}
-		}
-		return fmt.Errorf("unknown source %q", req.ID)
-	})
+	removed, err := s.deleteSource(req.ID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "unknown_source", err.Error())
+		if errors.Is(err, errUnknownSource) {
+			writeError(w, http.StatusNotFound, "unknown_source", err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "config_rejected", err.Error())
 		return
 	}
-	if removed == 1 {
-		removed = s.Pool.RemoveSource(req.ID)
-	}
-	s.logger().Info("source deleted via admin api", "source", req.ID, "models_removed", removed)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models_removed": removed})
 }
 
@@ -1142,43 +1081,6 @@ func effectiveBreaker(b *config.BreakerConfig) config.BreakerConfig {
 }
 
 // --- helpers ---
-
-func (s *Server) upsertSource(req sourceRequest) error {
-	if req.BaseURL == "" {
-		return fmt.Errorf("base_url is required")
-	}
-	return s.withConfig(func(cfg *config.Config) error {
-		src := config.Source{
-			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKey: req.APIKey, Protocols: req.Protocols, RPM: req.RPM,
-			CountTokens: req.CountTokens != nil && *req.CountTokens,
-		}
-		if req.APIKeyValue != "" {
-			if s.Secrets == nil {
-				return fmt.Errorf("credential store is not available")
-			}
-			name := req.APIKey
-			if name == "" {
-				name = req.ID
-			}
-			if err := s.Secrets.Set(name, req.APIKeyValue); err != nil {
-				return fmt.Errorf("store credential: %w", err)
-			}
-		}
-		for i := range cfg.Sources {
-			if cfg.Sources[i].ID == req.ID {
-				src.Enabled = cfg.Sources[i].Enabled
-				if req.CountTokens == nil {
-					src.CountTokens = cfg.Sources[i].CountTokens
-				}
-				cfg.Sources[i] = src
-				return nil
-			}
-		}
-		cfg.Sources = append(cfg.Sources, src)
-		return nil
-	})
-}
 
 func countModels(p *pool.Pool, sourceID string) int {
 	return p.List(pool.ListOptions{SourceID: sourceID}).Total
