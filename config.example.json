@@ -11,9 +11,7 @@
       "name": "OpenRouter",
       "type": "openrouter",
       "base_url": "https://openrouter.ai/api/v1",
-      "api_keys": [
-        "openrouter"
-      ],
+      "api_key": "openrouter",
       "extra_headers": null,
       "protocols": [
         "openai",
@@ -37,9 +35,7 @@
       "name": "ModelScope API-Inference",
       "type": "modelscope",
       "base_url": "https://api-inference.modelscope.cn/v1",
-      "api_keys": [
-        "modelscope"
-      ],
+      "api_key": "modelscope",
       "extra_headers": null,
       "protocols": [
         "openai"

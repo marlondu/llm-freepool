@@ -37,7 +37,7 @@
   "name": "ModelScope API-Inference",
   "type": "modelscope",
   "base_url": "https://api-inference.modelscope.cn/v1",
-  "api_keys": ["modelscope"],
+  "api_key": "modelscope",
   "protocols": ["openai"],
   "rpm_limit": 10,
   "weight": -0.5,

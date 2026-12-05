@@ -124,7 +124,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 |---|---|---|
 | FR-1.1 | 支持多源配置，每源一个适配器类型：`openrouter`（内置，含免费判定与配额查询）、`openai_compatible`（通用 `/v1/models` + `/v1/chat/completions`）、`anthropic_compatible`（`/v1/messages`）、`manual`（不自动发现，仅承载手动添加的模型） | P0 |
 | FR-1.2 | 源字段：`id`、`name`、`type`、`base_url`、`api_key`（加密存储）、`extra_headers`（如 `HTTP-Referer`、`X-Title`）、`enabled`、`weight`（人工优先级权重）、`timeout_ms`、`max_concurrency`、`rpm_limit`（网关侧自我限速）、`probe_policy`（覆盖默认探测策略）、`free_rules`（覆盖默认免费判定）、`tier`（`free` / `credited`，影响可用配额推断） | P0 |
-| FR-1.3 | 一个源可配置**多个 api_key**（同一站点多账号以绕开单账号配额）；遇到 429/402 自动轮换；记录每个 key 的最近错误、限额与冷却时间 | P1 |
+| FR-1.3 | 一个源**一把** api_key（同一站点要多账号就建成多个源，各自独立 id 与池条目）；遇到 429/402 由源级熔断与故障转移兜底 | P1 |
 | FR-1.4 | 源连通性自检：调用目录端点（或 OpenRouter 的 `GET /api/v1/key`）验证 key 有效并读取剩余配额；在 Web 页面与 CLI 可触发 | P0 |
 | FR-1.5 | 源级开关：`enabled=false` 时不再抓取/探测，且其池条目立即退出路由（保留历史数据） | P0 |
 
@@ -273,7 +273,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | 编号 | 需求 | 优先级 |
 |---|---|---|
 | FR-10.1 | 网关自身 API key：`gw-` 前缀；存储仅保留 SHA-256 哈希与前缀；支持每个 key 的模型白名单、RPM 限制、每日 token 上限、过期时间、启用状态 | P0 |
-| FR-10.2 | 上游 api_key **加密存储**在状态目录（`secrets.json`，AES-256-GCM，密钥文件 `secrets.key` 分离存放，均 0600）；配置文件只写密钥**名字**（`sources[].api_keys`）；页面只显示掩码；**不再从环境变量读取**（D23）。旧配置的 `api_key_env` 变量名会被当作密钥名，首次启动把值搬进加密库 | P0 |
+| FR-10.2 | 上游 api_key **加密存储**在状态目录（`secrets.json`，AES-256-GCM，密钥文件 `secrets.key` 分离存放，均 0600）；配置文件只写密钥**名字**（`sources[].api_key`，一个源一把，D24）；页面只显示掩码；**不再从环境变量读取**（D23）。旧配置的 `api_key_env` 变量名会被当作密钥名，首次启动把值搬进加密库 | P0 |
 | FR-10.3 | 日志脱敏：`Authorization`、`x-api-key`、`api_key` 字段一律掩码；请求/响应正文默认不落盘（可配置开关，默认关） | P0 |
 | FR-10.4 | SSRF 防护：源 `base_url` 默认拒绝私网/回环地址（可配置白名单放行），仅允许 http/https | P0 |
 | FR-10.5 | 入站限制：请求体大小上限、请求超时、单 key 并发上限、全局并发上限（超出返回 429 + `Retry-After`） | P0 |
@@ -334,10 +334,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
   "name": "OpenRouter 主账号",
   "type": "openrouter",
   "base_url": "https://openrouter.ai/api",
-  "api_keys": [
-    { "id": "k1", "masked": "sk-or-…9f2c", "secret_ref": "enc:v1:...", "state": "active",
-      "last_error": null, "cooldown_until": null }
-  ],
+  "api_key": "openrouter",
   "extra_headers": { "HTTP-Referer": "https://example.com", "X-Title": "llm-api-gateway" },
   "enabled": true,
   "weight": 1.0,
@@ -531,7 +528,8 @@ POST   /admin/api/login              POST /admin/api/logout
 | D10 | 依赖策略 | 优先 stdlib；引入第三方需有明确不可替代理由 | 供应链与长期可维护性 |
 | D21 | Responses API 的实现方式 | **只做出站翻译（Responses → Chat Completions），不做上游原生直通**；不支持的能力一律显式 `400`，不静默忽略 | 上游没有可用的原生 Responses：OpenRouter 的实现是**无状态**的，显式 `store:true` 与非空 `previous_response_id` 直接 400，且它的流式事件名（`response.content_part.delta`、`response.done`）与 OpenAI 标准不一致，官方 SDK 按标准事件解析会失败。直通要新增 `responses` 协议声明、配置校验与控制台下拉，还要为每个模型判断"是否真的支持"，收益远小于成本。翻译路径复用现成的抓取→探测→路由→计费→故障转移，源侧零改动。代价：翻译路径无法像 chat 直通那样原样转发未知字段，因此这类字段改为"接受但丢弃并记日志"，并在 FR-6.11 里逐项写明 |
 | D22 | `/v1/models` 是否列出真实模型 | **只列路由策略名，不列真实模型**；`?scope=` 接受但忽略；原始池走管理面 `GET /admin/api/models` 与 `gateway pool` CLI | 列出真实模型等于把"点名某个上游模型"的能力交给客户端，绕过了网关存在的理由——默认路由到最新可用免费模型。策略名已经覆盖了"我要什么能力"的表达（`auto`、`vision`、自定义策略），而具体模型是网关的运行时决定。隐藏不等于禁止：请求里直接写真实模型名仍然可路由（便于排障），只是不再被"推荐"。代价：客户端无法从列表里发现某个具体模型是否存在，排障要看管理面；这是有意的取舍 |
-| D23 | 上游密钥的存放方式 | **加密存放在 `<state_dir>/secrets.json`，密钥文件 `secrets.key` 与之分离（均 0600）**；`config.json` 只写密钥**名字**（`sources[].api_keys`）；页面只显示掩码；不再从环境变量读取 | 环境变量由启动者掌握：改一个 key 要改 `/etc/.../env` 并重启，CLI 完全无法读写，运维必须知道部署的密钥布局。放进状态目录后，控制台、CLI、服务看到的是同一份数据。加密而不是明文：状态目录会被打包、备份、scp 出去排障，明文 JSON 会让"我复制一份状态看看"变成"我泄露了所有上游密钥"；密钥文件单独存放，复制走的状态目录没有它就解不开。这不是口令派生方案——没有口令可丢，它防的是误拷贝，不是 root 入侵（root 两个文件都能读，权限也拦不住）。旧的 `api_key_env` 写法仍然能加载：变量名会被当作密钥名，首次启动时把值搬进加密库 |
+| D23 | 上游密钥的存放方式 | **加密存放在 `<state_dir>/secrets.json`，密钥文件 `secrets.key` 与之分离（均 0600）**；`config.json` 只写密钥**名字**（`sources[].api_key`，一个源一把，D24）；页面只显示掩码；不再从环境变量读取 | 环境变量由启动者掌握：改一个 key 要改 `/etc/.../env` 并重启，CLI 完全无法读写，运维必须知道部署的密钥布局。放进状态目录后，控制台、CLI、服务看到的是同一份数据。加密而不是明文：状态目录会被打包、备份、scp 出去排障，明文 JSON 会让"我复制一份状态看看"变成"我泄露了所有上游密钥"；密钥文件单独存放，复制走的状态目录没有它就解不开。这不是口令派生方案——没有口令可丢，它防的是误拷贝，不是 root 入侵（root 两个文件都能读，权限也拦不住）。旧的 `api_key_env` 写法仍然能加载：变量名会被当作密钥名，首次启动时把值搬进加密库 |
+| D24 | 一个抓取源对应几把 api_key | **一把**；`sources[].api_key` 是单值，新增源时 `id` **必填**并同时指定密钥 | 多账号绕配额是另一个功能，原来的"名字列表"让控制台要求运维给每个名字起一个他并不需要的名字。单值让配置、控制台、CLI 三处的形状一致：一个源、一个 id、一个密钥。代价：同一站点要用多账号只能建成多个源（各自有独立 id 与池条目），这本来也是更清晰的模型 |
 
 ---
 

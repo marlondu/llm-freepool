@@ -33,41 +33,34 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0, len(sources))
 	for _, src := range sources {
-		names := src.KeyNames()
 		// Never send the credential itself: the console shows a masked form
 		// derived here, so the plaintext stays server-side (FR-10.2).
-		masked := make([]string, 0, len(names))
+		name := src.KeyName()
+		masked := ""
 		present := 0
-		for _, name := range names {
-			value := ""
-			if s.Secrets != nil {
-				value = s.Secrets.Get(name)
+		if name != "" && s.Secrets != nil {
+			if value := s.Secrets.Get(name); value != "" {
+				present = 1
+				masked = upstream.Mask(value)
 			}
-			if value == "" {
-				masked = append(masked, "")
-				continue
-			}
-			present++
-			masked = append(masked, upstream.Mask(value))
 		}
 		view := map[string]any{
-			"id":            src.ID,
-			"name":          src.Name,
-			"type":          src.Type,
-			"base_url":      src.BaseURL,
-			"enabled":       src.IsEnabled(),
-			"protocols":     src.EffectiveProtocols(),
-			"count_tokens":  src.CountTokens,
-			"rpm_limit":     src.RPM,
-			"weight":        src.Weight,
-			"extra_headers": src.ExtraHeaders,
-			"api_keys":      names,
-			"key_names":     names,
-			"masked_keys":   masked,
-			"credentials":   present,
-			"free_rules":    src.FreeRules,
-			"budget_today":  s.Budget.Used(src.ID, s.clock()),
-			"models":        countModels(s.Pool, src.ID),
+			"id":             src.ID,
+			"name":           src.Name,
+			"type":           src.Type,
+			"base_url":       src.BaseURL,
+			"enabled":        src.IsEnabled(),
+			"protocols":      src.EffectiveProtocols(),
+			"count_tokens":   src.CountTokens,
+			"rpm_limit":      src.RPM,
+			"weight":         src.Weight,
+			"extra_headers":  src.ExtraHeaders,
+			"api_key":        name,
+			"api_key_masked": masked,
+			"credentials":    present,
+			"free_rules":     src.FreeRules,
+			"budget_today":   s.Budget.Used(src.ID, s.clock()),
+			"models":         countModels(s.Pool, src.ID),
 		}
 		if h, ok := health[src.ID]; ok {
 			view["health"] = h
@@ -78,14 +71,15 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 }
 
 type sourceRequest struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Type    string   `json:"type"`
-	BaseURL string   `json:"base_url"`
-	APIKeys []string `json:"api_keys"`
-	// APIKeyValues carries plaintext credentials on write. Empty entries are
-	// skipped; the field is never echoed back.
-	APIKeyValues map[string]string `json:"api_key_values"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	BaseURL string `json:"base_url"`
+	// APIKey is the credential name in the encrypted store, and APIKeyValue is
+	// the plaintext on write. Empty value means "leave the stored one alone",
+	// which is what the console sends when the operator edits another field.
+	APIKey       string            `json:"api_key"`
+	APIKeyValue  string            `json:"api_key_value"`
 	ExtraHeaders map[string]string `json:"extra_headers"`
 	Enabled      *bool             `json:"enabled"`
 	RPM          int               `json:"rpm_limit"`
@@ -101,19 +95,19 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
+	// id is mandatory (D24): it names the source in config, the pool, the
+	// request trace and the CLI. Deriving it from the display name made a
+	// rename silently fork the source.
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_source", "field 'id' is required")
+		return
+	}
 	if req.BaseURL == "" {
 		writeError(w, http.StatusBadRequest, "invalid_source", "base_url is required")
 		return
 	}
 	if req.Type == "" {
 		req.Type = config.TypeOpenAICompat
-	}
-	if req.ID == "" {
-		req.ID = slugify(req.Name)
-	}
-	if req.ID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_source", "either id or name is required")
-		return
 	}
 	if req.Name == "" {
 		req.Name = req.ID
@@ -122,20 +116,24 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 	err := s.withConfig(func(cfg *config.Config) error {
 		src := config.Source{
 			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeys:      req.APIKeys,
+			APIKey:       req.APIKey,
 			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
 			Protocols: req.Protocols, Enabled: req.Enabled,
 			CountTokens: req.CountTokens != nil && *req.CountTokens,
 		}
-		// Credentials go to the encrypted store, never to the config file. A
-		// value that arrives empty means "leave the stored one alone", which is
-		// what the console sends when the operator edits another field.
-		if len(req.APIKeyValues) > 0 {
+		// The credential goes to the encrypted store, never to the config file.
+		// An empty value means "leave the stored one alone", which is what the
+		// console sends when the operator edits another field.
+		if req.APIKeyValue != "" {
 			if s.Secrets == nil {
 				return fmt.Errorf("credential store is not available")
 			}
-			if err := s.Secrets.SetMany(req.APIKeyValues); err != nil {
-				return fmt.Errorf("store credentials: %w", err)
+			name := req.APIKey
+			if name == "" {
+				name = req.ID
+			}
+			if err := s.Secrets.Set(name, req.APIKeyValue); err != nil {
+				return fmt.Errorf("store credential: %w", err)
 			}
 		}
 		if req.FreeRules != nil {
@@ -339,13 +337,13 @@ type modelCreateRequest struct {
 	Vision        bool   `json:"vision"`
 	JSON          bool   `json:"json"`
 	// A manual source can be created on the fly by providing base_url.
-	BaseURL      string            `json:"base_url"`
-	APIKeys      []string          `json:"api_keys"`
-	APIKeyValues map[string]string `json:"api_key_values"`
-	Protocols    []string          `json:"protocols"`
-	SourceName   string            `json:"source_name"`
-	AssumedFree  bool              `json:"assumed_free"`
-	State        string            `json:"state"`
+	BaseURL     string   `json:"base_url"`
+	APIKey      string   `json:"api_key"`
+	APIKeyValue string   `json:"api_key_value"`
+	Protocols   []string `json:"protocols"`
+	SourceName  string   `json:"source_name"`
+	AssumedFree bool     `json:"assumed_free"`
+	State       string   `json:"state"`
 }
 
 // handleModelCreate adds a model by hand (FR-8.3), optionally creating a
@@ -362,17 +360,17 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.BaseURL != "" {
-		// Create (or update) a manual source for this endpoint.
+		// Create (or update) a manual source for this endpoint. The source id
+		// is mandatory (D24): the caller names it rather than having it derived
+		// from the display name or the model id.
 		if req.SourceID == "" {
-			req.SourceID = slugify(req.SourceName)
-		}
-		if req.SourceID == "" {
-			req.SourceID = slugify(req.ModelID)
+			writeError(w, http.StatusBadRequest, "invalid_model", "source_id is required when base_url is given")
+			return
 		}
 		src := sourceRequest{
 			ID: req.SourceID, Name: firstNonEmpty(req.SourceName, req.SourceID),
 			Type: config.TypeManual, BaseURL: req.BaseURL,
-			APIKeys: req.APIKeys, Protocols: req.Protocols,
+			APIKey: req.APIKey, APIKeyValue: req.APIKeyValue, Protocols: req.Protocols,
 		}
 		if err := s.upsertSource(src); err != nil {
 			writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
@@ -1152,15 +1150,19 @@ func (s *Server) upsertSource(req sourceRequest) error {
 	return s.withConfig(func(cfg *config.Config) error {
 		src := config.Source{
 			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeys: req.APIKeys, Protocols: req.Protocols, RPM: req.RPM,
+			APIKey: req.APIKey, Protocols: req.Protocols, RPM: req.RPM,
 			CountTokens: req.CountTokens != nil && *req.CountTokens,
 		}
-		if len(req.APIKeyValues) > 0 {
+		if req.APIKeyValue != "" {
 			if s.Secrets == nil {
 				return fmt.Errorf("credential store is not available")
 			}
-			if err := s.Secrets.SetMany(req.APIKeyValues); err != nil {
-				return fmt.Errorf("store credentials: %w", err)
+			name := req.APIKey
+			if name == "" {
+				name = req.ID
+			}
+			if err := s.Secrets.Set(name, req.APIKeyValue); err != nil {
+				return fmt.Errorf("store credential: %w", err)
 			}
 		}
 		for i := range cfg.Sources {

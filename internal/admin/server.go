@@ -345,14 +345,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
 	sources := make([]map[string]any, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
-		names := src.KeyNames()
+		name := src.KeyName()
 		present := 0
-		for _, name := range names {
-			if s.Secrets != nil && s.Secrets.Get(name) != "" {
-				present++
-			}
+		if name != "" && s.Secrets != nil && s.Secrets.Get(name) != "" {
+			present = 1
 		}
-		missing := len(names) > 0 && present == 0
+		missing := name != "" && present == 0
 		sources = append(sources, map[string]any{
 			"id":             src.ID,
 			"name":           src.Name,
@@ -363,7 +361,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"count_tokens":   src.CountTokens,
 			"rpm_limit":      src.RPM,
 			"credentials":    present,
-			"key_names":      names,
+			"api_key":        name,
 			"missing_secret": missing,
 		})
 	}

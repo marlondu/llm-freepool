@@ -128,42 +128,36 @@ func TestValidateProblems(t *testing.T) {
 	}
 }
 
-// TestLegacyEnvNamesBecomeKeyNames keeps an existing config loading unchanged:
-// the pre-D23 env-var spelling is folded into the credential names, and the
+// TestLegacyEnvNameBecomesKeyName keeps an existing config loading unchanged:
+// the pre-D23 env-var spelling becomes the credential name, and the
 // environment is no longer consulted (FR-10.2, D23).
-func TestLegacyEnvNamesBecomeKeyNames(t *testing.T) {
-	t.Setenv("OR_KEY_1", "sk-one")
-	t.Setenv("OR_KEY_2", "sk-two")
-
+func TestLegacyEnvNameBecomesKeyName(t *testing.T) {
 	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
-		"api_key_env":"OR_KEY_1","extra_api_key_envs":["OR_KEY_2","OR_MISSING"]}]}`)
+		"api_key_env":"OR_KEY_1"}]}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-
-	got := cfg.Sources[0].KeyNames()
-	want := []string{"OR_KEY_1", "OR_KEY_2", "OR_MISSING"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("KeyNames = %v, want %v", got, want)
+	if got := cfg.Sources[0].KeyName(); got != "OR_KEY_1" {
+		t.Fatalf("KeyName = %q, want OR_KEY_1", got)
 	}
 	if !cfg.Sources[0].UsesLegacyEnv() {
 		t.Fatal("UsesLegacyEnv = false, want true for the old spelling")
 	}
 }
 
-// TestAPIKeysAreNamesNotSecrets pins the new spelling: the config carries
-// names, and nothing in the file is the credential itself.
-func TestAPIKeysAreNamesNotSecrets(t *testing.T) {
+// TestAPIKeyIsANameNotASecret pins the new spelling: the config carries the
+// credential's name, and nothing in the file is the credential itself.
+func TestAPIKeyIsANameNotASecret(t *testing.T) {
 	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
-		"api_keys":["openrouter","openrouter-backup"]}]}`)
+		"api_key":"openrouter"}]}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 	src := cfg.Sources[0]
-	if got := strings.Join(src.KeyNames(), ","); got != "openrouter,openrouter-backup" {
-		t.Fatalf("KeyNames = %q", got)
+	if got := src.KeyName(); got != "openrouter" {
+		t.Fatalf("KeyName = %q", got)
 	}
 	if src.UsesLegacyEnv() {
 		t.Fatal("UsesLegacyEnv = true, want false for the new spelling")

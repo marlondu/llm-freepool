@@ -286,20 +286,17 @@ func buildRegistry(cfg config.Config, secrets *secretstore.Store, log logger) (*
 	var missing []string
 
 	for _, s := range cfg.Sources {
-		names := s.KeyNames()
-		keys := make([]*upstream.Key, 0, len(names))
-		for i, name := range names {
+		keys := make([]*upstream.Key, 0, 1)
+		if name := s.KeyName(); name != "" {
 			value := ""
 			if secrets != nil {
 				value = secrets.Get(name)
 			}
-			if value == "" {
-				continue
+			if value != "" {
+				keys = append(keys, upstream.NewKey(s.ID+"-key1", value))
+			} else {
+				missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, name))
 			}
-			keys = append(keys, upstream.NewKey(fmt.Sprintf("%s-key%d", s.ID, i+1), value))
-		}
-		if len(keys) == 0 && len(names) > 0 {
-			missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, strings.Join(names, ", ")))
 		}
 
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
@@ -620,43 +617,34 @@ func openSecrets(cfg config.Config, log logger) *secretstore.Store {
 // an existing config keeps working without an edit.
 func seedLegacyEnv(cfg config.Config, store *secretstore.Store, log logger) {
 	for _, src := range cfg.Sources {
-		if !src.UsesLegacyEnv() {
+		name := src.KeyName()
+		if name == "" || store.Get(name) != "" {
 			continue
 		}
-		names := src.KeyNames()
-		pending := map[string]string{}
-		for _, name := range names {
-			if store.Get(name) != "" {
-				continue
-			}
-			if v := os.Getenv(name); v != "" {
-				pending[name] = v
-			}
-		}
-		if len(pending) == 0 {
+		v := os.Getenv(name)
+		if v == "" {
 			continue
 		}
-		if err := store.SetMany(pending); err != nil {
+		if err := store.Set(name, v); err != nil {
 			log.Error("could not seed the credential store from the environment", "source", src.ID, "err", err)
 			continue
 		}
 		log.Info("seeded the credential store from environment variables",
-			"source", src.ID, "credentials", len(pending),
+			"source", src.ID, "credential", name,
 			"hint", "the environment is no longer read; manage keys in the console")
 	}
 }
 
-// sourceKey returns the first configured credential for a source.
+// sourceKey returns the configured credential for a source.
 func sourceKey(s config.Source, secrets *secretstore.Store) string {
 	if secrets == nil {
 		return ""
 	}
-	for _, name := range s.KeyNames() {
-		if v := secrets.Get(name); v != "" {
-			return v
-		}
+	name := s.KeyName()
+	if name == "" {
+		return ""
 	}
-	return ""
+	return secrets.Get(name)
 }
 
 func cmdDiscover(args []string) error {

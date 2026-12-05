@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -19,6 +20,9 @@ import (
 // has to come from somewhere, and a fresh deployment has no console session
 // yet. It is also the scriptable path for rotating a key without a browser.
 //
+// One source owns exactly one credential (D24), so -name is optional: it
+// defaults to the source id, which is what the config and the console use.
+//
 // The value is read from stdin when -value is "-", so it never lands in argv
 // (where `ps` would show it) or in shell history.
 func cmdSetkey(args []string) error {
@@ -26,8 +30,8 @@ func cmdSetkey(args []string) error {
 	var cf commonFlags
 	addCommon(fs, &cf, true)
 	action := fs.String("action", "set", "set|list|delete")
-	source := fs.String("source", "", "source id (required)")
-	name := fs.String("name", "", "credential name (required for set/delete)")
+	source := fs.String("source", "", "source id (required except for list)")
+	name := fs.String("name", "", "credential name (defaults to the source id)")
 	value := fs.String("value", "", "credential value, or - to read stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -37,12 +41,6 @@ func cmdSetkey(args []string) error {
 	cfg, err := loadConfig(cf, log)
 	if err != nil {
 		return err
-	}
-	if *source == "" {
-		return fmt.Errorf("-source is required")
-	}
-	if !sourceExists(cfg, *source) {
-		return fmt.Errorf("unknown source %q", *source)
 	}
 
 	store, err := secretstore.Open(cfg.StateDir)
@@ -59,51 +57,67 @@ func cmdSetkey(args []string) error {
 		}
 		sort.Strings(names)
 		for _, n := range names {
-			v := store.Get(n)
-			fmt.Printf("%-32s %s\n", n, upstream.Mask(v))
+			fmt.Printf("%-32s %s\n", n, upstream.Mask(store.Get(n)))
 		}
 		return nil
 
 	case "delete":
-		if *name == "" {
-			return fmt.Errorf("-name is required for delete")
+		if *source == "" {
+			return fmt.Errorf("-source is required for delete")
 		}
-		if store.Get(*name) == "" {
-			return fmt.Errorf("no credential named %q", *name)
+		if !sourceExists(cfg, *source) {
+			return fmt.Errorf("unknown source %q", *source)
 		}
-		if err := store.Delete(*name); err != nil {
+		key := credentialName(*source, *name)
+		if store.Get(key) == "" {
+			return fmt.Errorf("no credential named %q", key)
+		}
+		if err := store.Delete(key); err != nil {
 			return err
 		}
-		fmt.Printf("delete: %s ok\n", *name)
+		fmt.Printf("delete: %s ok\n", key)
 		return nil
 
 	case "set":
-		if *name == "" {
-			return fmt.Errorf("-name is required for set")
+		if *source == "" {
+			return fmt.Errorf("-source is required for set")
+		}
+		if !sourceExists(cfg, *source) {
+			return fmt.Errorf("unknown source %q", *source)
 		}
 		secret := *value
 		if secret == "-" {
-			data, err := readAllStdin()
+			data, err := io.ReadAll(os.Stdin)
 			if err != nil {
-				return err
+				return fmt.Errorf("read stdin: %w", err)
 			}
 			secret = strings.TrimRight(string(data), "\r\n")
 		}
 		if strings.TrimSpace(secret) == "" {
 			return fmt.Errorf("refusing to store an empty credential")
 		}
-		if err := store.Set(*name, secret); err != nil {
+		key := credentialName(*source, *name)
+		if err := store.Set(key, secret); err != nil {
 			return err
 		}
 		// Confirm without echoing the value: the operator already has it, and
 		// printing it again would put it in the terminal scrollback and any
 		// captured log.
-		fmt.Printf("set: %s (%s) ok\n", *name, upstream.Mask(secret))
+		fmt.Printf("set: %s (%s) ok\n", key, upstream.Mask(secret))
 		return nil
 
 	default:
 		return fmt.Errorf("unknown action %q (set|list|delete)", *action)
 	}
+}
+
+// credentialName resolves the store key for a source: the explicit -name when
+// given, otherwise the source id (D24).
+func credentialName(source, name string) string {
+	if name != "" {
+		return name
+	}
+	return source
 }
 
 func sourceExists(cfg config.Config, id string) bool {
@@ -113,22 +127,4 @@ func sourceExists(cfg config.Config, id string) bool {
 		}
 	}
 	return false
-}
-
-func readAllStdin() ([]byte, error) {
-	var buf strings.Builder
-	data := make([]byte, 4096)
-	for {
-		n, err := os.Stdin.Read(data)
-		if n > 0 {
-			buf.Write(data[:n])
-		}
-		if err != nil {
-			if err.Error() == "EOF" {
-				break
-			}
-			return nil, err
-		}
-	}
-	return []byte(buf.String()), nil
 }

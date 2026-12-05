@@ -112,7 +112,7 @@ gateway init           生成示例 config.json
 |---|---|---|
 | `state_dir` | | 运行态目录，默认 `state` |
 | `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
-| `sources[]` | `id`, `type`, `base_url`, `api_keys`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；`api_keys` 只是**密钥名**，真正的密钥加密存放在 `<state_dir>/secrets.json`（D23），配置文件与页面都不出现明文。`protocols` 默认 `["openai"]`，`type: openrouter` 默认 `["openai","anthropic"]` |
+| `sources[]` | `id`, `type`, `base_url`, `api_key`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；`id` **必填**，一个源**一把**密钥（D24）。`api_key` 只是**密钥名**，真正的密钥加密存放在 `<state_dir>/secrets.json`（D23），配置文件与页面都不出现明文。`protocols` 默认 `["openai"]`，`type: openrouter` 默认 `["openai","anthropic"]` |
 | `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels`, `interval_seconds` | 探测策略与**预算** |
 | `policy` | `only_free`, `require_probe_pass`, `max_attempts`, `weights`, `penalties`, `breaker` | 路由策略与打分权重；`require_probe_pass` 默认 true |
 | `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |

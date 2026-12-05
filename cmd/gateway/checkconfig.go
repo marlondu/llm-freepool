@@ -210,24 +210,18 @@ func checkSources(r *checkReport, cfg config.Config, secrets *secretstore.Store)
 		}
 		enabled++
 
-		names := src.KeyNames()
+		names := src.KeyName()
 		present := 0
-		if secrets != nil {
-			for _, name := range names {
-				if secrets.Get(name) != "" {
-					present++
-				}
-			}
+		if names != "" && secrets != nil && secrets.Get(names) != "" {
+			present = 1
 		}
 		switch {
-		case len(names) == 0:
+		case names == "":
 			r.ok("source "+src.ID, "no credentials required")
 		case present > 0:
-			r.ok("source "+src.ID, fmt.Sprintf("%d/%d credential(s) present (%s)",
-				present, len(names), strings.Join(names, ", ")))
+			r.ok("source "+src.ID, "1/1 credential(s) present ("+names+")")
 		default:
-			r.warn("source "+src.ID, fmt.Sprintf("no credential is set; add one in the console or with 'gateway setkey' (%s)",
-				strings.Join(names, ", ")))
+			r.warn("source "+src.ID, "no credential is set; add one in the console or with 'gateway setkey' ("+names+")")
 		}
 
 		if len(src.EffectiveProtocols()) == 0 {

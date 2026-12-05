@@ -10,13 +10,13 @@ func TestCloneIsDeep(t *testing.T) {
 	limit := 7
 	cfg := Default()
 	cfg.Sources = []Source{{
-		ID:              "a",
-		Type:            TypeOpenRouter,
-		BaseURL:         "https://x",
-		ExtraAPIKeyEnvs: []string{"K1"},
-		ExtraHeaders:    map[string]string{"X": "1"},
-		Protocols:       []string{"openai"},
-		Enabled:         &enabled,
+		ID:           "a",
+		Type:         TypeOpenRouter,
+		BaseURL:      "https://x",
+		APIKey:       "K1",
+		ExtraHeaders: map[string]string{"X": "1"},
+		Protocols:    []string{"openai"},
+		Enabled:      &enabled,
 		FreeRules: FreeRules{
 			Allowlist:         []string{"keep"},
 			Denylist:          []string{"drop"},
@@ -47,7 +47,6 @@ func TestCloneIsDeep(t *testing.T) {
 
 	clone := cfg.Clone()
 
-	clone.Sources[0].ExtraAPIKeyEnvs[0] = "mutated"
 	clone.Sources[0].Protocols[0] = "mutated"
 	clone.Sources[0].ExtraHeaders["X"] = "mutated"
 	clone.Sources[0].FreeRules.Allowlist[0] = "mutated"
@@ -73,7 +72,7 @@ func TestCloneIsDeep(t *testing.T) {
 
 	// The original must be byte-for-byte what it was. Checking the containers is
 	// enough: only they can be shared.
-	if got := cfg.Sources[0]; got.ExtraAPIKeyEnvs[0] != "K1" || got.Protocols[0] != "openai" ||
+	if got := cfg.Sources[0]; got.APIKey != "K1" || got.Protocols[0] != "openai" ||
 		got.ExtraHeaders["X"] != "1" || got.FreeRules.Allowlist[0] != "keep" ||
 		got.FreeRules.Denylist[0] != "drop" || got.FreeRules.ExcludeIDPatterns[0] != "embed" ||
 		!*got.Enabled {

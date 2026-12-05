@@ -272,7 +272,7 @@ func TestBuildRegistryResolvesCredentialsFromTheStore(t *testing.T) {
 
 	cfg := config.Config{Sources: []config.Source{{
 		ID: "or", Type: config.TypeOpenRouter, BaseURL: "http://upstream",
-		APIKeys: []string{"openrouter", "absent"},
+		APIKey: "openrouter",
 	}}}
 	reg, missing := buildRegistry(cfg, store, quietLogger())
 	src, ok := reg.Get("or")

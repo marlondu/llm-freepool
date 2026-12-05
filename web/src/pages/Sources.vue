@@ -21,10 +21,10 @@ import BaseCheck from '../components/BaseCheck.vue'
 // source-actions）。**门开在按钮上**：读这一页只需要 sources:read，所以没有写权限的人
 // 看到的是一张没有「操作」列的表，而不是一页"你不能操作"。
 //
-// **表单字段逐项对应旧控制台**（`findSource` + `#source-form` 的提交体）：
-// id / name / type / base_url / api_key_env / extra_api_key_envs / protocols /
-// rpm_limit / enabled。free_rules 与 weight 旧表单没有，这里也不加——加了就会在保存时
-// 用表单的空值覆盖掉现有的 free_rules。
+// **表单字段**：id（必填，D24）/ name / type / base_url / api_key_value / protocols /
+// rpm_limit / enabled。一个源只有一把凭证，所以没有"密钥名"这一项（D24）。
+// free_rules 与 weight 旧表单没有，这里也不加——加了就会在保存时用表单的空值覆盖掉
+// 现有的 free_rules。
 
 const canEdit = allows('source-form')
 
@@ -66,9 +66,9 @@ const rows = computed(() => {
       : s.enabled
         ? '<span class="badge badge--success">启用</span>'
         : '<span class="badge badge--neutral">停用</span>',
-    credentials: (s.masked_keys || [])
-      .map((v, i) => (v ? esc(v) : `<span class="faint">${esc((s.api_keys || [])[i] || '?')}:未设置</span>`))
-      .join('<br>') || '<span class="faint">—</span>',
+    credentials: s.api_key_masked
+      ? esc(s.api_key_masked)
+      : `<span class="faint">${esc(s.api_key || '—')}:未设置</span>`,
     models: s.models,
     budget: s.budget_today,
     ops: canEdit
@@ -164,8 +164,8 @@ async function onOps(e) {
 
 /** 把 API 返回的行还原成 POST /sources 需要的可写形状。
  *
- * 凭证不回填明文：接口只给 masked_keys，表单里显示的也是掩码。要改密钥就重新输入，
- * 留空表示"保持原样"（D23）。*/
+ * 凭证不回填明文：接口只给 api_key_masked，表单里显示的也是掩码。
+ * 留空表示"保持原样"（D23/D24）。*/
 function toWritable(s) {
   if (!s) return {}
   return {
@@ -173,7 +173,7 @@ function toWritable(s) {
     name: s.name,
     type: s.type,
     base_url: s.base_url,
-    api_keys: s.api_keys || s.key_names || [],
+    api_key: s.api_key || '',
     extra_headers: s.extra_headers || {},
     enabled: s.enabled,
     rpm_limit: s.rpm_limit || 0,
@@ -200,7 +200,7 @@ const PROTOCOLS = [
 
 const blank = () => ({
   id: '', name: '', type: 'openai', base_url: '',
-  apiKeys: '', apiKeyValues: '', protocols: ['openai'], rpmLimit: '', enabled: true,
+  apiKey: '', apiKeyValue: '', protocols: ['openai'], rpmLimit: '', enabled: true,
 })
 const form = ref(blank())
 const busy = ref(false)
@@ -209,19 +209,15 @@ const formError = ref('')
 async function onSave() {
   formError.value = ''
   const f = form.value
-  if (!f.id.trim() || !f.base_url.trim()) {
-    formError.value = 'id 与 base_url 都不能为空'
+  // id 必填（D24）：它是源在配置、池、请求轨迹与 CLI 里的名字。
+  if (!f.id.trim()) {
+    formError.value = 'id 必填'
     return
   }
-  // 密钥名与密钥值分开：名字进 config.json，值只进加密的 secrets.json。
-  // 留空的值表示"不改动已存的那一条"。
-  const names = f.apiKeys.split(',').map((v) => v.trim()).filter(Boolean)
-  const values = {}
-  apiKeyValuePairs.value.forEach((pair) => {
-    const name = pair.name.trim()
-    const value = pair.value.trim()
-    if (name && value) values[name] = value
-  })
+  if (!f.base_url.trim()) {
+    formError.value = 'base_url 不能为空'
+    return
+  }
   busy.value = true
   try {
     await api('/sources', {
@@ -231,8 +227,9 @@ async function onSave() {
         name: f.name.trim(),
         type: f.type,
         base_url: f.base_url.trim(),
-        api_keys: names,
-        api_key_values: values,
+        // 一个源一把凭证（D24）：留空表示不改动已存的那一条。
+        api_key: f.apiKey.trim() || f.id.trim(),
+        api_key_value: f.apiKeyValue.trim(),
         protocols: f.protocols,
         rpm_limit: Number(f.rpmLimit || 0),
         // 省略 free_rules 与 weight：这是**新增**路径，没有"保留原值"的问题；
@@ -242,7 +239,6 @@ async function onSave() {
     })
     toast(`已保存源 ${f.id.trim()}`)
     form.value = blank()
-    apiKeyValuePairs.value = []
     load()
   } catch (err) {
     formError.value = err.message
@@ -250,9 +246,6 @@ async function onSave() {
     busy.value = false
   }
 }
-
-// apiKeyValuePairs 是"名字 → 值"的输入行；名字用下拉选已声明的，值只在前端内存里。
-const apiKeyValuePairs = ref([])
 </script>
 
 <template>
@@ -275,45 +268,19 @@ const apiKeyValuePairs = ref([])
       desc="同 id 再次保存即更新。免费判定规则（free_rules）只能手工编辑 config.json，不在表单里——加了它会在每次保存时用空值覆盖。"
     >
       <form class="form-grid" @submit.prevent="onSave">
-        <BaseInput id="s-id" v-model="form.id" label="id" placeholder="小写字母、数字、-" />
+        <BaseInput id="s-id" v-model="form.id" label="id（必填）" placeholder="小写字母、数字、-" />
         <BaseInput id="s-name" v-model="form.name" label="显示名" placeholder="留空 = 与 id 相同" />
         <BaseSelect v-model="form.type" label="类型" :options="TYPES" />
         <BaseInput id="s-base" v-model="form.base_url" label="base_url" placeholder="https://…/v1" />
         <BaseInput
           id="s-key"
-          v-model="form.apiKeys"
-          label="密钥名"
-          placeholder="openrouter,openrouter-backup"
-          hint="只填名字，名字进 config.json；真正的密钥填在下面，加密存进状态目录（D23）"
+          v-model="form.apiKeyValue"
+          label="API Key"
+          type="password"
+          autocomplete="new-password"
+          placeholder="sk-..."
+          hint="一个源一把密钥；加密存储，页面只显示掩码。留空 = 不改动已存的（D23/D24）"
         />
-        <div class="key-values">
-          <div
-            v-for="(pair, i) in apiKeyValuePairs"
-            :key="i"
-            class="key-value-row"
-          >
-            <BaseInput
-              :id="`s-key-name-${i}`"
-              v-model="pair.name"
-              label="密钥名"
-              placeholder="openrouter"
-            />
-            <BaseInput
-              :id="`s-key-value-${i}`"
-              v-model="pair.value"
-              label="密钥值"
-              type="password"
-              autocomplete="new-password"
-              placeholder="留空 = 不改动已存的"
-            />
-            <BaseButton variant="ghost" size="sm" @click="apiKeyValuePairs.splice(i, 1)">
-              移除
-            </BaseButton>
-          </div>
-          <BaseButton variant="ghost" size="sm" @click="apiKeyValuePairs.push({ name: '', value: '' })">
-            + 添加一条密钥
-          </BaseButton>
-        </div>
         <BaseSelect v-model="form.protocols" label="协议" :options="PROTOCOLS" multiple />
         <BaseInput id="s-rpm" v-model="form.rpmLimit" label="RPM 上限" type="number" placeholder="0 = 不限" />
         <BaseCheck v-model="form.enabled" label="启用" />
@@ -340,16 +307,4 @@ const apiKeyValuePairs = ref([])
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin: var(--sp-3) 0 0; }
 .top-error { margin: 0; }
-.key-values {
-  grid-column: 1 / -1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-.key-value-row {
-  display: grid;
-  grid-template-columns: 1fr 2fr auto;
-  gap: var(--sp-2);
-  align-items: end;
-}
 </style>
