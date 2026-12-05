@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/responses"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/responses"
+	"llm-freepool/internal/sse"
 )
 
 // feedChatStream runs a chat-completions SSE stream through the Responses

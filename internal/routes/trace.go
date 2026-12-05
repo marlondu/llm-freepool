@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/journal"
+	"llm-freepool/internal/journal"
 )
 
 // TraceFileName is the request trace log inside the state directory.

@@ -41,7 +41,7 @@ func TestVCSRevisionIsWellFormed(t *testing.T) {
 }
 
 // TestDescribeIsSingleLine matters because the value is recorded into
-// /opt/llm-api-gateway/VERSION and parsed by humans and scripts alike.
+// /opt/llm-freepool/VERSION and parsed by humans and scripts alike.
 func TestDescribeIsSingleLine(t *testing.T) {
 	if strings.ContainsAny(Describe(), "\n\r") {
 		t.Fatalf("Describe() must be one line, got %q", Describe())

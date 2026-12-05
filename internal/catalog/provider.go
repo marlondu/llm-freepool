@@ -20,7 +20,7 @@ const defaultHTTPTimeout = 30 * time.Second
 // keeps a single discovery path.
 //
 // The mapping from a configured source type to a Kind lives in the wiring layer
-// (cmd/gateway), because that is the only place that knows both vocabularies.
+// (cmd/freepool), because that is the only place that knows both vocabularies.
 type Kind int
 
 const (

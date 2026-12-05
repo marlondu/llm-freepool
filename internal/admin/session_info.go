@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"sort"
 
-	"llm-api-gateway/internal/account"
+	"llm-freepool/internal/account"
 )
 
 // handleSession reports who the caller is and what it may do (FR-14.12).

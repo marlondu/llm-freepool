@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strings"
 
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/secretstore"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/upstream"
 )
 
 // cmdSetkey manages the encrypted credential store from the command line

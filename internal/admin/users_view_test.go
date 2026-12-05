@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
 )
 
 // userPage reads the user list and returns the decoded rows plus the envelope.

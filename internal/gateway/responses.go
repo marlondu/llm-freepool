@@ -8,12 +8,12 @@ import (
 	"io"
 	"net/http"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/responses"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/sse"
-	"llm-api-gateway/internal/translate"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/responses"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/sse"
+	"llm-freepool/internal/translate"
 )
 
 // knownResponseFields is the allowlist used only for diagnostic logging. Every

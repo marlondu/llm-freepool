@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/responses"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/responses"
+	"llm-freepool/internal/sse"
 )
 
 // O2RStream converts an OpenAI chat SSE stream into Responses API events

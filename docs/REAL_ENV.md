@@ -15,9 +15,9 @@
 | 项 | 说明 |
 |---|---|
 | Go 工具链 | `/usr/local/go/bin`（`export PATH=$PATH:/usr/local/go/bin`） |
-| 上游密钥 | 不再从环境变量读：在控制台「抓取源」里填，或 `printf 'sk-...' \| gateway setkey -source <id> -name <名字> -value -`；值加密存 `<state_dir>/secrets.json`（D23） |
+| 上游密钥 | 不再从环境变量读：在控制台「抓取源」里填，或 `printf 'sk-...' \| freepool setkey -source <id> -name <名字> -value -`；值加密存 `<state_dir>/secrets.json`（D23） |
 | 管理面令牌 | `export GW_ADMIN_TOKEN="..."`；若不设置，启动时会生成到 `<state_dir>/admin-token`（权限 0600），启动日志会打印路径 |
-| 编译 | `make build`（产出 `bin/gateway`、`bin/mockupstream`） |
+| 编译 | `make build`（产出 `bin/freepool`、`bin/mockupstream`） |
 
 ---
 
@@ -27,15 +27,15 @@
 export GW_ADMIN_TOKEN="choose-a-long-random-value"
 
 # 上游密钥先写进加密库（只需一次；之后改密钥也在这一步）
-printf 'sk-or-v1-...' | ./bin/gateway setkey -config config.json \
+printf 'sk-or-v1-...' | ./bin/freepool setkey -config config.json \
   -source openrouter -name openrouter -value -
 
 # 前台运行（调试用）
-./bin/gateway serve -config config.json -discover-on-start -probe-on-start
+./bin/freepool serve -config config.json -discover-on-start -probe-on-start
 
 # 后台运行（长期用；M5 会补 systemd 单元）
-nohup ./bin/gateway serve -config config.json -discover-on-start -probe-on-start \
-      >logs/gateway.log 2>&1 &
+nohup ./bin/freepool serve -config config.json -discover-on-start -probe-on-start \
+      >logs/freepool.log 2>&1 &
 disown
 ```
 
@@ -60,16 +60,16 @@ disown
 
 ```bash
 # 生成：可访问所有免费模型、每分钟 120 次、无每日额度限制
-./bin/gateway keys -config config.json \
+./bin/freepool keys -config config.json \
   -action create -label "claude-code" -allow '*:free' -rpm 120 -daily-tokens 0 -ttl 0
 
 # 输出示例（secret 只出现一次）：
 # {"id":"key_7e277b012345","label":"claude-code","secret":"gw-7e277b0..."}
 
 # 查看（无明文）与撤销/停用
-./bin/gateway keys -config config.json -action list
-./bin/gateway keys -config config.json -action revoke -id key_7e277b012345
-./bin/gateway keys -config config.json -action disable -id key_7e277b012345
+./bin/freepool keys -config config.json -action list
+./bin/freepool keys -config config.json -action revoke -id key_7e277b012345
+./bin/freepool keys -config config.json -action disable -id key_7e277b012345
 ```
 
 > CLI 写入 `state/keys.json` 后，运行中的进程会在下一个落盘周期（默认 30s）**热加载**，
@@ -209,9 +209,9 @@ curl -sS -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 | 主题 | 说明 |
 |---|---|
 | 池与状态 | `state/pool.json`（含状态、健康史、请求统计、熔断）、`state/budget.json`（每源每日探测计数）、`state/keys.json`（客户端密钥哈希）、`state/backups/`（时间戳备份，保留 7 份） |
-| 查看池 | `./bin/gateway pool -config config.json`（含 CALLS / OK% / p50 / NEXT PROBE），或控制台「模型池」屏 |
-| 手动抓取 / 探测 | `./bin/gateway discover -config config.json`、`./bin/gateway probe -config config.json -force`，或控制台按钮、`POST /admin/api/tasks/run {"name":"discover"}` |
-| 上游配额 | `./bin/gateway check-key -config config.json`（**不消耗推理额度**） |
+| 查看池 | `./bin/freepool pool -config config.json`（含 CALLS / OK% / p50 / NEXT PROBE），或控制台「模型池」屏 |
+| 手动抓取 / 探测 | `./bin/freepool discover -config config.json`、`./bin/freepool probe -config config.json -force`，或控制台按钮、`POST /admin/api/tasks/run {"name":"discover"}` |
+| 上游配额 | `./bin/freepool check-key -config config.json`（**不消耗推理额度**） |
 | 探测预算 | `probe.daily_l2_limit_per_source`（默认 10）；L1 端点统计不占额度，只有 L2 真实调用计数 |
 | 路由调参 | 控制台「路由策略」屏可改权重/惩罚/熔断阈值/探测开关，保存即写入 `config.json` 并**热生效**（无需重启） |
 | 密钥安全 | 客户端密钥只在创建时显示一次；管理面令牌优先级：`GW_ADMIN_TOKEN` 环境变量 > `state/admin-token` 文件；写操作需要 `X-Gateway-CSRF: 1` |
@@ -235,7 +235,7 @@ curl -sS -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 | 项 | 说明 |
 |---|---|
-| 打包与部署 | Dockerfile、systemd 单元、配置预检命令（`gateway check-config`） |
+| 打包与部署 | Dockerfile、systemd 单元、配置预检命令（`freepool check-config`） |
 | 压测与验收 | 并发/吞吐/延迟报告，AT-1~AT-14 的完整自动化验收 |
 | 控制台细节 | 完整筛选/分页、图表可视化、任务运行历史完整时间线 |
 | 可选 P2 | `budget_tokens` 透传、`thinking` 块透传 |

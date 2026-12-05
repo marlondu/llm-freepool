@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/eventlog"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/eventlog"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
 )
 
 // recorder is an in-memory EventStore. The admin server depends on the

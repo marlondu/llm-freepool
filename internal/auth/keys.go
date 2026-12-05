@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/ratelimit"
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/ratelimit"
+	"llm-freepool/internal/store"
 )
 
 // KeyPrefix marks gateway-issued keys.

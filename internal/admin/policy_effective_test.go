@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
 )
 
 // policyReported is the shape of GET /admin/api/policy, limited to the fields

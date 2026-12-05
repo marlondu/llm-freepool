@@ -6,10 +6,10 @@ import (
 	"io"
 	"net/http"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/sse"
-	"llm-api-gateway/internal/translate"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/sse"
+	"llm-freepool/internal/translate"
 )
 
 // anthropicRequirements derives routing constraints from a Messages request

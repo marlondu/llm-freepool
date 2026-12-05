@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/store"
 )
 
 // samplePool builds a snapshot with the fields that actually make a pool entry
@@ -275,9 +275,9 @@ func TestBudgetRoundTrips(t *testing.T) {
 // TestFilesPathIsInsideTheStateDir keeps path composition in one place, so no
 // caller reinvents it and writes somewhere else by accident.
 func TestFilesPathIsInsideTheStateDir(t *testing.T) {
-	f := NewFiles("/var/lib/llm-api-gateway")
+	f := NewFiles("/var/lib/llm-freepool")
 	for _, name := range []string{FilePool, FileBudget, FileKeys} {
-		want := filepath.Join("/var/lib/llm-api-gateway", name)
+		want := filepath.Join("/var/lib/llm-freepool", name)
 		if got := f.Path(name); got != want {
 			t.Errorf("Path(%q) = %q, want %q", name, got, want)
 		}

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // These cover the requested-model contract (FR-5.10): naming a model asks for that

@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"time"
 
-	"llm-api-gateway/internal/eventlog"
-	"llm-api-gateway/internal/journal"
+	"llm-freepool/internal/eventlog"
+	"llm-freepool/internal/journal"
 )
 
 // handleEvents serves the management audit stream (FR-14.11).

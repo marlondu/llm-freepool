@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
 )
 
 // writeModelUnavailable turns a router.UnavailableError into the response a

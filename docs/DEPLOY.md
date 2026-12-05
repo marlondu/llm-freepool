@@ -1,6 +1,6 @@
 # 部署方案（远程服务器）
 
-本文记录 llm-api-gateway 在远程服务器上的部署形态、安装/升级流程、日常运维、
+本文记录 llm-freepool 在远程服务器上的部署形态、安装/升级流程、日常运维、
 故障排查与加固建议。当前"实测"数据来自 2026-10-27 对 `root@123.57.151.189`
 的真实升级与验证；该主机使用 root SSH 密钥免密登录。
 
@@ -15,7 +15,7 @@
 | 内存 / 磁盘 | 1.7 GiB（可用 1.2 GiB）/ 40 GB（已用 2.8 GB） |
 | 工具链 | **无 Go、无 Docker、无 Node**（因此走交叉编译 + 静态二进制） |
 | init / 登录 | systemd（running）；root SSH 密钥免密登录 |
-| 升级前服务 | `llm-api-gateway` `509c486` active/enabled；nginx active，反向代理已配置 |
+| 升级前服务 | `llm-freepool` `509c486` active/enabled；nginx active，反向代理已配置 |
 | 防火墙 | ufw inactive，iptables INPUT ACCEPT |
 
 因为目标机没有 Go 也没有 Docker，**不能**用 `make build` 在远端编译，也不能用
@@ -27,20 +27,20 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
 ## 2. 部署后的形态
 
 ```
-/opt/llm-api-gateway/            # 程序（root 拥有，0755）
-    bin/gateway                  #   静态二进制，CGO_ENABLED=0
+/opt/llm-freepool/            # 程序（root 拥有，0755）
+    bin/freepool                  #   静态二进制，CGO_ENABLED=0
     bin/mockupstream             #   本地 mock 中转站（演练用）
     VERSION                      #   部署的构建身份
     README.md
-/etc/llm-api-gateway/            # 只放密钥（root:llm-gateway 0750，服务**不可写**）
-    env                          #   0640 root:llm-gateway —— 唯一放密钥的地方
-/var/lib/llm-api-gateway/        # 状态与配置（llm-gateway:llm-gateway 0700）
+/etc/llm-freepool/            # 只放密钥（root:llm-freepool 0750，服务**不可写**）
+    env                          #   0640 root:llm-freepool —— 唯一放密钥的地方
+/var/lib/llm-freepool/        # 状态与配置（llm-freepool:llm-freepool 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
     pool.json  stats.json  keys.json  budget.json  users.json
     events.jsonl  requests.jsonl  tasks.jsonl
-    gateway.lock  backups/
-/etc/systemd/system/llm-api-gateway.service
-用户 llm-gateway                 # --system --shell /usr/sbin/nologin
+    freepool.lock  backups/
+/etc/systemd/system/llm-freepool.service
+用户 llm-freepool                 # --system --shell /usr/sbin/nologin
 ```
 
 ### 2.1 为什么配置不在 /etc
@@ -51,10 +51,10 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
 /etc 时，控制台每次保存都报
 
 ```
-store: temp file: open /etc/llm-api-gateway/config.json.tmp-1382586159: read-only file system
+store: temp file: open /etc/llm-freepool/config.json.tmp-1382586159: read-only file system
 ```
 
-而且这不止于挂载：即使解开只读挂载，`/etc/llm-api-gateway` 是 `0750`，组只有 `r-x`，
+而且这不止于挂载：即使解开只读挂载，`/etc/llm-freepool` 是 `0750`，组只有 `r-x`，
 服务账户同样建不了临时文件。
 
 两种修法里选了"配置移进状态目录"：
@@ -85,8 +85,8 @@ store: temp file: open /etc/llm-api-gateway/config.json.tmp-1382586159: read-onl
 make check-scripts && make test          # 门禁：脚本卫生 + 单元测试
 make build                               # 产出静态二进制，stamp 版本号
 mkdir -p tmp/bundle/bin tmp/bundle/deploy
-cp bin/gateway bin/mockupstream tmp/bundle/bin/
-cp deploy/{install.sh,verify.sh,setkey.sh,llm-api-gateway.service} tmp/bundle/deploy/
+cp bin/freepool bin/mockupstream tmp/bundle/bin/
+cp deploy/{install.sh,verify.sh,setkey.sh,llm-freepool.service} tmp/bundle/deploy/
 cp config.example.json README.md tmp/bundle/
 (cd tmp/bundle && tar czf ../bundle.tar.gz .)
 scp tmp/bundle.tar.gz root@<host>:/tmp/
@@ -95,18 +95,18 @@ scp tmp/bundle.tar.gz root@<host>:/tmp/
 远端：
 
 ```bash
-STAGE=~/deploy/llm-gateway; rm -rf $STAGE; mkdir -p $STAGE
+STAGE=~/deploy/llm-freepool; rm -rf $STAGE; mkdir -p $STAGE
 tar xzf /tmp/bundle.tar.gz -C $STAGE
 cd $STAGE && sudo ./deploy/install.sh
-sudo systemctl restart llm-api-gateway
+sudo systemctl restart llm-freepool
 ```
 
 `install.sh` 的行为：已有 `bin/` 产物则跳过构建 → 安装二进制并把
-`gateway version` 落盘为 `VERSION` → 幂等地创建用户/配置/env/单元 →
+`freepool version` 落盘为 `VERSION` → 幂等地创建用户/配置/env/单元 →
 `daemon-reload` + `enable --now`。
 **它不会覆盖已存在的 `config.json` 与 `env`**，所以升级不会丢密钥与配置。
 
-若检测到旧路径的 `/etc/llm-api-gateway/config.json`，脚本只打印提示、**不删除**
+若检测到旧路径的 `/etc/llm-freepool/config.json`，脚本只打印提示、**不删除**
 （静默删运维的配置比留个副本更糟），确认新配置无误后自行 `rm` 即可。
 
 ### 3.2 填密钥（只经 stdin，不进 argv/历史/日志）
@@ -115,9 +115,9 @@ sudo systemctl restart llm-api-gateway
 printf '%s' "$KEY" | ssh root@<host> 'sudo ~/deploy/setkey.sh openrouter openrouter'
 ```
 
-`setkey.sh` 把 stdin 的内容交给 `gateway setkey -value -`，密钥经 AES-256-GCM
-加密后写进 `/var/lib/llm-api-gateway/secrets.json`（密钥文件 `secrets.key` 单独
-存放，均 0600，属主 `llm-gateway`）。**`/etc/llm-api-gateway/env` 不再放上游密钥**
+`setkey.sh` 把 stdin 的内容交给 `freepool setkey -value -`，密钥经 AES-256-GCM
+加密后写进 `/var/lib/llm-freepool/secrets.json`（密钥文件 `secrets.key` 单独
+存放，均 0600，属主 `llm-freepool`）。**`/etc/llm-freepool/env` 不再放上游密钥**
 （只剩 `GW_ADMIN_TOKEN`，D23）。密钥不出现在命令行参数里（否则会在目标机 `ps`
 中可见一段时间），也不需要人工登录编辑。
 
@@ -137,7 +137,7 @@ printf '%s' "$KEY" | ssh root@<host> 'sudo ~/deploy/setkey.sh openrouter openrou
 一条命令覆盖全部关键面：
 
 ```bash
-sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
+sudo /opt/llm-freepool/deploy/verify.sh     # 退出码 = 失败数
 ```
 
 > 这个路径**在 2026-09-30 之前是不存在的**，而本文档一直这么写。一次真实部署照着敲
@@ -167,12 +167,12 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 | check-config | 0 error / 0 warning |
 | check-key | `label=sk-or-v1-32d...a4d free_tier=false remaining=3.0000 limit=3.0000`；不耗推理额度 |
 | 池状态 | 20 个条目：15 available / 2 degraded / 3 quarantined；重启后保留 |
-| 完整验证 | `/opt/llm-api-gateway/deploy/verify.sh` 全部通过 |
+| 完整验证 | `/opt/llm-freepool/deploy/verify.sh` 全部通过 |
 | 公网反代 | `http://123.57.151.189/healthz` 与 `/readyz` 均 200，版本为 `770602d` |
 | count_tokens | 匿名请求 401；认证后、未声明上游能力时返回 503 `count_tokens_unavailable`，未调用推理 |
 | SSH | `BatchMode=yes` 下 root 密钥免密登录成功 |
-| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway` |
-| 配置与隔离 | 状态目录和配置可写，`/etc/llm-api-gateway` 对服务账户不可写；已有配置与密钥未被升级覆盖 |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-freepool` |
+| 配置与隔离 | 状态目录和配置可写，`/etc/llm-freepool` 对服务账户不可写；已有配置与密钥未被升级覆盖 |
 | 回滚 | 旧二进制、VERSION、deploy 脚本和 systemd unit 备份在 `/root/deploy-backups/509c486-20261027154119` |
 
 `/admin/` 匿名返回 200 是**设计如此**：那只是控制台的静态外壳（8.5 KB HTML，
@@ -191,10 +191,10 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 | systemd | active + enabled，重启后无 warning 日志 |
 | check-config | 0 error / **1 warning**：`source modelscope no credential is set`；这是该源未配密钥的既有状态，与本次升级无关 |
 | check-key | openrouter `remaining=3.0000 limit=3.0000`；modelscope 目录公开、凭据待首次请求验证；均不耗推理额度 |
-| 完整验证 | `sudo /opt/llm-api-gateway/deploy/verify.sh` 全部通过，退出码 0 |
+| 完整验证 | `sudo /opt/llm-freepool/deploy/verify.sh` 全部通过，退出码 0 |
 | 公网反代 | `/healthz`、`/readyz` 200，版本 `89d48f9`；`/admin/` 200 |
 | 策略 API | `GET /admin/api/policies` 返回 `default=auto`，`policies[0]` 为内建 `auto`（不可删除） |
-| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway` |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-freepool` |
 | 回滚 | 如需回退到 `fe8d6d8`，重新部署该版本的 bundle 即可；旧二进制不认识 `policies` 键，回退前先确认配置里尚未写入具名策略 |
 
 ### 4.3 本次真实升级的验证结果（2026-11-12，Responses API）
@@ -202,8 +202,8 @@ sudo /opt/llm-api-gateway/deploy/verify.sh     # 退出码 = 失败数
 升级内容：`POST /v1/responses`（FR-6.11 / D21）——按请求与流式事件在网关内翻译到 Chat
 Completions，指针路径状态化 SSE 转换；不涉及配置、管理面或密钥。沿用 §3.1 的交叉编译 +
 `install.sh` 流程，已有 `config.json` 与 `env` 未被覆盖
-（升级前另存了 `/var/lib/llm-api-gateway/config.json.bak-20261112231718`；`install.sh` 也只新增
-`/opt/llm-api-gateway/deploy/` 里的 verify.sh / setkey.sh）。
+（升级前另存了 `/var/lib/llm-freepool/config.json.bak-20261112231718`；`install.sh` 也只新增
+`/opt/llm-freepool/deploy/` 里的 verify.sh / setkey.sh）。
 
 | 项 | 结果 |
 |---|---|
@@ -212,10 +212,10 @@ Completions，指针路径状态化 SSE 转换；不涉及配置、管理面或�
 | systemd | active + enabled，重启后 `NRestarts=0`，无 warning 日志 |
 | check-config | 0 error；直接跑（不 sourcing `env`）3 warnings，加载 `env` 后 **0/0**——warnings 是 CLI 不读环境文件造成的假告警，与服务实际持有密钥无关 |
 | check-key | openrouter `catalog=468 usable=468`；modelscope `catalog=38 usable=36`；均不耗推理额度；`credential_verified=false` 是未送真实请求、只有目录抓取的预期结果 |
-| 完整验证 | `sudo /opt/llm-api-gateway/deploy/verify.sh` 全部通过，退出码 0 |
+| 完整验证 | `sudo /opt/llm-freepool/deploy/verify.sh` 全部通过，退出码 0 |
 | 公网反代 | `http://123.57.151.189/healthz`、`/readyz` 200，版本 `2c290cd`，`ready=true`（models=60，pool available=16 / candidate=28 / degraded=4 / quarantined=12） |
 | Responses 冒烟 | 匿名 `POST /v1/responses` → **401 `missing_api_key`**；认证后 `previous_response_id` → **400 `unsupported_previous_response_id`**、`store:true` → **400 `unsupported_store`**。为避免消耗上游推理额度，未在升级后打真实 Responses 调用；本地 SDK 冒烟（非流式/流式/函数调用/拒绝）已随 26/26 验收套件通过。冒烟用的一次性密钥已撤销（`key_470daab97290`，`revoked`） |
-| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-gateway`；`/etc/llm-api-gateway/env` 对服务账户不可写 |
+| 安全面 | 匿名 `/admin/api/*` 与推理均 401；`/metrics` 无凭据；状态文件 0600/0700 属主 `llm-freepool`；`/etc/llm-freepool/env` 对服务账户不可写 |
 | 回滚 | 如需回退到 `89d48f9`，重新部署该 bundle 即可；Responses 只是不认识的路由（404），不会影响 chat/messages 与 `policies` |
 
 ---
@@ -252,7 +252,7 @@ sudo ./deploy/nginx/issue-cert.sh 123.57.151.189         # 先 staging 再生产
 | 未暴露 | 其余路径 → 404（防止网关新增端点时被顺手发布） |
 | 鉴权 | `/v1/*` 需客户端密钥；`/admin/*` 需 `GW_ADMIN_TOKEN` + CSRF 头 |
 | 限流 | 推理每 IP `30r/s` burst 20；管理面 `5r/s` burst 10；超限 **429** |
-| 审计日志 | `/var/log/nginx/llm-api-gateway.access.log` 含 `model` / `src` / `attempts` / `rid` |
+| 审计日志 | `/var/log/nginx/llm-freepool.access.log` 含 `model` / `src` / `attempts` / `rid` |
 | 监听 / 防火墙 | 仅 22 / 80 在听；UFW 当前为 **inactive** |
 | TLS | 未配置，443 连接拒绝；旧证书有效期说明已过期，不能作为当前状态依据 |
 
@@ -295,17 +295,17 @@ chunked_transfer_encoding on;
 
 ```bash
 # 状态与健康
-sudo systemctl status llm-api-gateway
-sudo journalctl -u llm-api-gateway -f
+sudo systemctl status llm-freepool
+sudo journalctl -u llm-freepool -f
 curl -sS http://127.0.0.1:8787/healthz
 
 # 池 / 探测 / 上游配额（后两者不耗推理额度）
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway pool -config /etc/llm-api-gateway/config.json -state-dir /var/lib/llm-api-gateway
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway check-key -config /etc/llm-api-gateway/config.json
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool pool -config /etc/llm-freepool/config.json -state-dir /var/lib/llm-freepool
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool check-key -config /etc/llm-freepool/config.json
 
 # 客户端密钥（服务运行中执行也安全：1 秒内生效，状态文件属主不变）
-sudo /opt/llm-api-gateway/bin/gateway keys -config /etc/llm-api-gateway/config.json \
-  -state-dir /var/lib/llm-api-gateway -action create -label laptop -allow '*'
+sudo /opt/llm-freepool/bin/freepool keys -config /etc/llm-freepool/config.json \
+  -state-dir /var/lib/llm-freepool -action create -label laptop -allow '*'
 
 # 配置变更走管理 API/控制台（立即生效并落盘）
 curl -X PUT -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'X-Gateway-CSRF: 1' \
@@ -313,8 +313,8 @@ curl -X PUT -H "Authorization: Bearer $GW_ADMIN_TOKEN" -H 'X-Gateway-CSRF: 1' \
   http://127.0.0.1:8787/admin/api/policy
 
 # 改配置文件本身（注意路径在状态目录，不在 /etc），改完需 restart
-sudo -u llm-gateway nano /var/lib/llm-api-gateway/config.json
-sudo systemctl restart llm-api-gateway
+sudo -u llm-freepool nano /var/lib/llm-freepool/config.json
+sudo systemctl restart llm-freepool
 ```
 
 注意两个"内存 vs 磁盘"的差异，都是设计而非故障：
@@ -327,14 +327,14 @@ sudo systemctl restart llm-api-gateway
 
 ### 6.1 审计事件（events.jsonl）
 
-**每一次管理写操作**都追加一行 JSON 到 `/var/lib/llm-api-gateway/events.jsonl`。
+**每一次管理写操作**都追加一行 JSON 到 `/var/lib/llm-freepool/events.jsonl`。
 查询方式（两种等价）：
 
 ```bash
 # CLI（不需要 HTTP）
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events \
-  -config /var/lib/llm-api-gateway/config.json -since 24h
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway events -since 168h -route keys -json
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool events \
+  -config /var/lib/llm-freepool/config.json -since 24h
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool events -since 168h -route keys -json
 
 # 管理 API
 curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
@@ -377,12 +377,12 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ```bash
 # 客户端报错时给的 id 是什么
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -id req_1756363210123456789
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool requests -id req_1756363210123456789
 # 某个模型最近怎么样（含失败）
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 24h -model gpt-4o
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool requests -since 24h -model gpt-4o
 # 只看 502
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 7d -status 502
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway requests -since 168h -json
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool requests -since 7d -status 502
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool requests -since 168h -json
 
 # 管理 API（与 CLI 同一批文件）
 curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
@@ -414,9 +414,9 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ```bash
 # 只看失败（跨重启有效）
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks -failed -since 168h
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool tasks -failed -since 168h
 # 某个任务最近的运行
-sudo -u llm-gateway /opt/llm-api-gateway/bin/gateway tasks -job probe -since 24h
+sudo -u llm-freepool /opt/llm-freepool/bin/freepool tasks -job probe -since 24h
 
 # 管理 API
 curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
@@ -450,7 +450,7 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 
 ### 7.1 状态目录里每个文件是什么
 
-`/var/lib/llm-api-gateway/`（实测形态，2026-09-28）：
+`/var/lib/llm-freepool/`（实测形态，2026-09-28）：
 
 | 文件 | 谁写 | 写入方式 | 丢失 / 损坏的后果 | 自愈路径 |
 |---|---|---|---|---|
@@ -459,9 +459,9 @@ curl -s -H "Authorization: Bearer $GW_ADMIN_TOKEN" \
 | `budget.json` | persist 任务 | 原子写 + 7 份备份 | 当日探测配额计数归零 → **当天可能探测超预算，会碰到真实额度** | 读备份；仍不可读则计数归零 |
 | `keys.json` | persist 任务 / 密钥管理面 | 原子写 + 7 份备份 | **拒绝启动**（刻意，见 §7.3 组合 4） | 报错里给出 `chown` 命令；修好后重启，或删除以零客户端密钥启动 |
 | `config.json` | 管理面保存 | 原子写，**带缩进**（人读） | 回到上一次保存的配置 | rename 原子，不存在"半份配置"；手改坏了会在校验阶段**拒绝启动** |
-| `admin-token` | 首次启动生成一次 | 一次性写入 | 重新生成 → 运维手上的旧令牌失效 | 从 `/etc/llm-api-gateway/env` 读取则完全不受影响（推荐做法） |
+| `admin-token` | 首次启动生成一次 | 一次性写入 | 重新生成 → 运维手上的旧令牌失效 | 从 `/etc/llm-freepool/env` 读取则完全不受影响（推荐做法） |
 | `users.json` | persist 任务 / 用户管理面 | 原子写 + 7 份备份 | **拒绝启动**：谁持有 admin 角色必须已知 | 报错里给出 `chown` 命令。**不要删它来绕过**——那会丢掉全部账户，T7 落地后网关还会**新建一个 admin**，那是提权而不是修复 |
-| `gateway.lock` | 启动 / 退出 | 覆盖写 | 无 | 读方检查 PID 是否存活；下次启动覆盖 |
+| `freepool.lock` | 启动 / 退出 | 覆盖写 | 无 | 读方检查 PID 是否存活；下次启动覆盖 |
 | `events.jsonl` | 审计钩子（管理写操作） | **只追加**，非原子 | 崩溃留下半行 | 跳过该行并计入 `skipped`，API 与 CLI 都报出 |
 | `requests.jsonl` | 请求路径（缓冲，persist 落盘） | 只追加 | 同上 | 同上 |
 | `tasks.jsonl` | 调度任务 | 只追加 | 同上 | 同上 |
@@ -506,9 +506,9 @@ stats.json  2026-09-28 17:31:25.655628913 +0800    ← 6 ms，典型的冷面 ti
 | 1 | 冷面写完、热面未写 | 新身份 + 旧统计；新条目统计为 0；已删条目的统计残留 | 统计偏旧 | **自动**：合并时冷面没有的统计直接丢弃，冷面没有的热面记录不进入池；统计由后续请求自然重建 |
 | 2 | `stats.json` 丢失且无可用备份 | 池的身份/健康完整，**全部统计与熔断器归零** | **已跳闸（tripped）的模型重新成为路由候选**，会再失败几次才重新跳闸；成功率信号归零，路由权重回落到"最新" | **自动**（刻意选择：坏掉的统计不值得赔上整个池）。`journalctl` 里有 `pool statistics unreadable, continuing without them`；熔断由 `MinSamples` 重新触发 |
 | 3 | `budget.json` 丢失 | 探测配额计数归零 | **当天可能探测超预算，消耗真实上游额度** | 自动（计数从零重新累计）。**这是唯一一处一致性缺口会碰到钱**，所以 §7.4 把它列为已知缺口 |
-| 4 | `keys.json` 损坏或不可读 | 密钥集不可信 | **拒绝启动** | 人：按报错里的 `chown llm-gateway:llm-gateway .../keys.json` 修好，或删除以零密钥启动。**为什么这么严**：带着回滚的密钥集运行 = 备份之后撤销的密钥会复活。注意**从备份恢复也不算通过**——`store.Load` 回退成功时仍然返回错误，所以"悄悄回滚"不会发生 |
+| 4 | `keys.json` 损坏或不可读 | 密钥集不可信 | **拒绝启动** | 人：按报错里的 `chown llm-freepool:llm-freepool .../keys.json` 修好，或删除以零密钥启动。**为什么这么严**：带着回滚的密钥集运行 = 备份之后撤销的密钥会复活。注意**从备份恢复也不算通过**——`store.Load` 回退成功时仍然返回错误，所以"悄悄回滚"不会发生 |
 | 5 | `config.json` 半写 | 不可能 | — | `rename` 是原子的。手工改坏 JSON 会在校验阶段拒绝启动，而不是静默用默认值 |
-| 6 | 三个 `.jsonl` 崩在半行 | 末尾一行不完整 | 该条记录丢失 | **自动**：跳过并计入 `skipped`；`gateway events/requests/tasks` 会打印 `warning: N unreadable line(s) skipped`，API 也有 `skipped` 字段 |
+| 6 | 三个 `.jsonl` 崩在半行 | 末尾一行不完整 | 该条记录丢失 | **自动**：跳过并计入 `skipped`；`freepool events/requests/tasks` 会打印 `warning: N unreadable line(s) skipped`，API 也有 `skipped` 字段 |
 | 7 | 轮转崩在 `rename` 之后、重新 `open` 之前 | 活动文件不存在 | 无 | **自动**：`Open` 重建活动文件；已轮转出去的文件仍可读 |
 | 8 | 服务与 CLI 同时写同一状态目录 | 两个写者 | **明确不支持** | 人：`lock` 文件只打印警告不阻止；`liveOwner` 会报 `another gateway is running…`，CLI 的改动只落盘不影响在服务的路由 |
 
@@ -523,48 +523,48 @@ stats.json  2026-09-28 17:31:25.655628913 +0800    ← 6 ms，典型的冷面 ti
   便宜得多，因为已经有事务边界了。
 - **`config.json` 不在 persist 任务的路径里**：管理面保存是独立的一次原子写。它与池之间
   没有任何一致性关系，也不该有。
-- **单写者假设**：没有文件锁。`gateway.lock` 是提示，不是互斥。
+- **单写者假设**：没有文件锁。`freepool.lock` 是提示，不是互斥。
 
 ### 7.5 怎么判断当前是否健康
 
 ```bash
 # 部署后校验（含 state/events/tasks/trace 三项可写性与"无正文"检查）
-sudo bash ~/deploy/llm-gateway/deploy/verify.sh
+sudo bash ~/deploy/llm-freepool/deploy/verify.sh
 
 # 落盘是否在动：两个面的时间戳不同是正常的（一次只写一个面）
-sudo stat -c '%n  %y' /var/lib/llm-api-gateway/pool.json /var/lib/llm-api-gateway/stats.json
+sudo stat -c '%n  %y' /var/lib/llm-freepool/pool.json /var/lib/llm-freepool/stats.json
 
 # 有没有从备份恢复过（store.Load 回退成功时也会打这条）
-sudo journalctl -u llm-api-gateway --since today --no-pager \
+sudo journalctl -u llm-freepool --since today --no-pager \
   | grep -E 'recovered from|unreadable|continuing without'
 
 # 三个历史文件里有多少行读不出来（崩溃缺口）
-G=/opt/llm-api-gateway/bin/gateway
-C=/var/lib/llm-api-gateway/config.json
-sudo -u llm-gateway $G events   -config $C -since 24h
-sudo -u llm-gateway $G requests -config $C -since 24h
-sudo -u llm-gateway $G tasks    -config $C -failed -since 168h
+G=/opt/llm-freepool/bin/freepool
+C=/var/lib/llm-freepool/config.json
+sudo -u llm-freepool $G events   -config $C -since 24h
+sudo -u llm-freepool $G requests -config $C -since 24h
+sudo -u llm-freepool $G tasks    -config $C -failed -since 168h
 ```
 
 **注意 `-config` 不能省**。CLI 找不到配置文件时会**静默使用一个合成的单源配置**
 （`no config file; using synthetic single-source config`），状态目录也就落到当前工作目录
-而不是 `/var/lib/llm-api-gateway`——命令仍然"成功"，但查的是另一份数据。凡是在
-`/var/lib/llm-api-gateway` 之外的工作目录里跑，都必须显式给 `-config`（`-state-dir`
+而不是 `/var/lib/llm-freepool`——命令仍然"成功"，但查的是另一份数据。凡是在
+`/var/lib/llm-freepool` 之外的工作目录里跑，都必须显式给 `-config`（`-state-dir`
 同理，缺省取配置里的 `state_dir`）。
 
 ## 8. 故障排查（本次实测踩到的真实故障）
 
 | 症状（日志原文） | 根因 | 处置 |
 |---|---|---|
-| `could not reload the api keys file ... permission denied; recovered from keys-*.json`，随后**每秒重复**；新密钥 401 | 曾用 `sudo gateway keys -action create`，原子写把 `keys.json` 变成 root 拥有，服务读不到 | **已修复**（`447f468`）：状态文件继承状态目录所有者；告警按错误内容去重；权限变化纳入变更检测。仍出现时按提示 `chown llm-gateway:llm-gateway /var/lib/llm-api-gateway/keys.json` |
+| `could not reload the api keys file ... permission denied; recovered from keys-*.json`，随后**每秒重复**；新密钥 401 | 曾用 `sudo freepool keys -action create`，原子写把 `keys.json` 变成 root 拥有，服务读不到 | **已修复**（`447f468`）：状态文件继承状态目录所有者；告警按错误内容去重；权限变化纳入变更检测。仍出现时按提示 `chown llm-freepool:llm-freepool /var/lib/llm-freepool/keys.json` |
 | `error: load api keys: ...recovered from ...` + `restart counter is at 7` | 启动时密钥文件不可读且只能回退备份。这是**刻意**的致命错误：宁可拒绝启动，也不带着回滚的密钥集运行（否则备份之后撤销的密钥会复活） | 已把错误信息改成给出具体 `chown` 命令；单元加了 `StartLimitBurst=5`，5 次/分钟后进入 failed 可见状态。修好文件后 `systemctl restart` |
-| `store: temp file: open /etc/.../config.json.tmp-XXXX: read-only file system` | 单元的 `ProtectSystem=strict` 让 /etc 对进程只读，而管理面改配置要原子写。控制台"路由策略"页因此**每次保存都失败** | **已修复**：配置移到 `/var/lib/llm-api-gateway/config.json`（状态目录本就可写），`/etc` 只留 `env`。`sudo deploy/verify.sh` 的 "config persistence" 一节会持续检查这一点 |
-| `Permission denied`（在 /etc 下 touch） | `/etc/llm-api-gateway` 是 0750 root:llm-gateway，服务账户无写位 | **这是期望的隔离**：凭据目录必须只读。需要改配置请用状态目录里的那份 |
+| `store: temp file: open /etc/.../config.json.tmp-XXXX: read-only file system` | 单元的 `ProtectSystem=strict` 让 /etc 对进程只读，而管理面改配置要原子写。控制台"路由策略"页因此**每次保存都失败** | **已修复**：配置移到 `/var/lib/llm-freepool/config.json`（状态目录本就可写），`/etc` 只留 `env`。`sudo deploy/verify.sh` 的 "config persistence" 一节会持续检查这一点 |
+| `Permission denied`（在 /etc 下 touch） | `/etc/llm-freepool` 是 0750 root:llm-freepool，服务账户无写位 | **这是期望的隔离**：凭据目录必须只读。需要改配置请用状态目录里的那份 |
 | `unknown log format "gateway"` / `unknown directive "http2"` | `log_format` 未定义；`http2 on;` 是 nginx 1.25.1+ 的写法，Ubuntu 24.04 的 1.24 不认 | 用 `listen 443 ssl http2;` 旧式写法；`log_format` 必须在 `http` 块内声明。两者都由 `nginx -t` 在 `reload` 前拦下
 | 一周后客户端突然全部连不上（仅在启用 TLS 时） | 6 天 IP 证书续期失败：80 端口的 ACME 路径被改成纯跳转，或 certbot timer 停了 | `sudo deploy/verify.sh` 的 certificate / acme 项会报；检查 `systemctl list-timers | grep certbot` |
 | `verify.sh` 报 `admin console ... config says blocked but /admin/ answered HTTP 200` | 站点配置里的 `verify: admin-console=` 标记与实际行为不符 | 标记是这套检查的依据；改行为就改标记（或删掉对应 location） |
 | `verify.sh` 报 `https healthz -> HTTP 000, ssl_verify=1` 且地址是 `172.17.x` | 公网 IP 是 EIP/NAT，本机唯一接口地址是 Docker 网桥；证书签给公网 IP，连网桥会名称不匹配 | verify.sh 现在会校验"是否为公网地址"并依次尝试多个回显服务；必要时 `PUBIP=x.x.x.x sudo deploy/verify.sh`
-| `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-api-gateway/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-api-gateway/env` 后再跑 |
+| `check-config` 报 "no credential is set" / "GW_ADMIN_TOKEN is unset"，但服务明明正常 | 手动跑 CLI 不会读 `/etc/llm-freepool/env`（只有 systemd 读） | 用 `sudo deploy/verify.sh`（会自己加载 env），或 `. /etc/llm-freepool/env` 后再跑 |
 | `./deploy/install.sh: 8: set: Illegal option -o pipefail` | 该脚本是仓库里唯一没有 shebang 的脚本，裸执行时落到 `sh`(dash) | **已修复**（`3203c78`）：补 shebang，并加 `make check-scripts` 挂进 `make test` 防回归 |
 | `label=sk-or-v1-32d...a4d` 出现在日志/响应里 | OpenRouter 的 `/key` 把凭据放在 `label` 字段返回（截断形式） | **已加固**（`6a03697`）：中转站自报字段按不可信输入脱敏，已截断的原样保留、可疑形状用 `upstream.Mask` |
 | 偶发 `content: null` 而 `finish_reason: length` | 上游在 `max_tokens` 用尽前只输出了思考块、还没产出正文。网关按 FR-6.4 原生直通原样透传 | 不是故障。调大 `max_tokens` 即可（实测 24 → null，64 → 正常文本）。另外注意上游可能用 `reasoning`/`reasoning_details` 而非 OpenAI 的 `reasoning_content` 字段名，客户端需自行兼容 |
@@ -579,8 +579,8 @@ sudo -u llm-gateway $G tasks    -config $C -failed -since 168h
   `ProtectSystem=strict` / `ProtectHome` / `RestrictAddressFamilies` /
   `SystemCallFilter=@system-service` / `UMask=0077` —— 进程除出站 TCP 外不需要
   任何特权
-- 密钥只来自环境变量，落在 `env`（0640 root:llm-gateway）；状态文件 0600 属主
-  `llm-gateway`，状态目录 0700
+- 密钥只来自环境变量，落在 `env`（0640 root:llm-freepool）；状态文件 0600 属主
+  `llm-freepool`，状态目录 0700
 - 客户端 API 必须带密钥（`require_client_key=true`，实测匿名 401）；管理 API 需
   `GW_ADMIN_TOKEN`；`/metrics` 与 `/healthz` 是唯一公开面，且不含敏感值
 - 服务账户是 `--system` + `nologin`
@@ -598,7 +598,7 @@ sudo -u llm-gateway $G tasks    -config $C -failed -since 168h
    先限制暴露面，再签发有效证书并启用 443。
 2. **证书续期监控**：启用 TLS 后，把 `verify.sh` 的 certificate 检查挂到 cron，
    或对 `/healthz` 做外部探活。
-3. **状态备份**：`/var/lib/llm-api-gateway` 只有轮转副本。
+3. **状态备份**：`/var/lib/llm-freepool` 只有轮转副本。
    加一条每日 cron 打包到异地，密钥文件 `env` 单独加密备份。
 4. **磁盘水位告警**：状态目录会缓慢增长（探测轨迹、备份轮转），当前用量可忽略，
    但 40 GB 的盘值得一条 80% 告警。

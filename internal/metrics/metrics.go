@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // buckets are the request-latency histogram bounds in seconds.

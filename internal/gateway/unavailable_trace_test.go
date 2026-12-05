@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/upstream"
 )
 
 // These cover the observability of the refused-request path (FR-5.10).
@@ -51,7 +51,7 @@ func tracedServer(t *testing.T, entries []pool.Entry, upstreamURL string) (*Serv
 // key into the request context.
 //
 // Routes() deliberately contains no auth middleware — authentication is wired in
-// cmd/gateway — so without this the key would never reach the request context and
+// cmd/freepool — so without this the key would never reach the request context and
 // the billing assertions below would pass for the wrong reason: nothing was charged
 // because nothing was ever charged against.
 func serveTraced(t *testing.T, srv *Server, keys *auth.Store) (url string, keyID string) {

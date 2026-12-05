@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/secretstore"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/secretstore"
 )
 
 // finding is one pre-flight result.
@@ -221,7 +221,7 @@ func checkSources(r *checkReport, cfg config.Config, secrets *secretstore.Store)
 		case present > 0:
 			r.ok("source "+src.ID, "1/1 credential(s) present ("+names+")")
 		default:
-			r.warn("source "+src.ID, "no credential is set; add one in the console or with 'gateway setkey' ("+names+")")
+			r.warn("source "+src.ID, "no credential is set; add one in the console or with 'freepool setkey' ("+names+")")
 		}
 
 		if len(src.EffectiveProtocols()) == 0 {

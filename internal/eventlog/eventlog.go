@@ -27,7 +27,7 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/journal"
+	"llm-freepool/internal/journal"
 )
 
 // FileName is the active log inside the state directory.

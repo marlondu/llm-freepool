@@ -376,7 +376,7 @@ make test   → make web（若 dist 缺失）&& go test ./...
 | install 时长 / node_modules / 产物体积 / 构建时长 | 本地真实 `npm install` + `vite build` 实测（§2.1） |
 | 产物零外部引用 | 实测 `grep -c 'cdn\|unpkg\|jsdelivr\|googleapis' dist/**` → 0 |
 | 远端无 node/npm | `ssh admin@112.126.66.21 'command -v node npm'` → 无 |
-| 当前二进制 12.4 MB | `ls -la bin/gateway` |
+| 当前二进制 12.4 MB | `ls -la bin/freepool` |
 
 ---
 

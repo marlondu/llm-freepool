@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 func withPaid() entryOpt { return func(e *pool.Entry) { e.IsFree = false } }

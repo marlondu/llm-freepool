@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // logger is a short alias so helper signatures stay readable.
@@ -27,7 +27,7 @@ func newLogger(format string) *slog.Logger { return newLoggerTo(os.Stdout, forma
 
 // newLoggerTo builds a logger writing to w. A command whose stdout is machine
 // readable sends its diagnostics to stderr instead, which is the convention that
-// makes `gateway accounts -tsv | ...` work without the consumer having to filter
+// makes `freepool accounts -tsv | ...` work without the consumer having to filter
 // timestamps out of the data it is reading.
 func newLoggerTo(w io.Writer, format string) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: slog.LevelInfo}

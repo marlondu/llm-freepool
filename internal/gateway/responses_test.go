@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/upstream"
 )
 
 // responsesMock is a relay that serves both wire formats with scripted replies,

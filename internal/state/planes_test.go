@@ -6,8 +6,8 @@ import (
 	"sort"
 	"testing"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/store"
 )
 
 func jsonKeys(t *testing.T, v any) map[string]bool {

@@ -6,8 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
 )
 
 // modelsResponse is the shape handleModelsList returns. Only the fields these

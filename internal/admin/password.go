@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
 )
 
 // passwordPath is the one endpoint an account may reach while it is required to

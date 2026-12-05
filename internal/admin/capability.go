@@ -4,8 +4,8 @@ import (
 	"context"
 	"net/http"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
 )
 
 // Capability names one thing a caller is allowed to do (FR-14.6).

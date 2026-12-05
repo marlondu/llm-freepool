@@ -59,11 +59,11 @@
 
 ```bash
 # 密钥只存名字，值加密进 <state_dir>/secrets.json（D23）
-printf 'sk-...' | gateway setkey -config config.json -source modelscope -name modelscope -value -
-gateway check-config -config config.json      # 配置与凭据预检（不联网）
-gateway check-key    -config config.json      # 源自检（不耗推理额度）
-gateway discover     -config config.json      # 抓目录（不耗推理额度）
-gateway probe        -config config.json      # 探测（受每日预算限制）
+printf 'sk-...' | freepool setkey -config config.json -source modelscope -name modelscope -value -
+freepool check-config -config config.json      # 配置与凭据预检（不联网）
+freepool check-key    -config config.json      # 源自检（不耗推理额度）
+freepool discover     -config config.json      # 抓目录（不耗推理额度）
+freepool probe        -config config.json      # 探测（受每日预算限制）
 ```
 
 > **服务在跑时不要用 CLI 改状态**：CLI 只改磁盘文件，运行中的服务只写不读。改运行中实例
@@ -84,9 +84,9 @@ gateway probe        -config config.json      # 探测（受每日预算限制�
 | `internal/catalog/<site>.go` | 新适配器：实现 `Provider`，按需实现 `Endpointer`（有 L1 统计才实现）、`KeyInspector`（有配额端点才实现）、`SelfChecker` |
 | `internal/config/config.go` | 类型常量（**别名 catalog 的常量**，防止两套词表漂移）、`validSourceType()`、需要的新 `free_rules` 字段 |
 | `internal/catalog/free.go` | 只有在需要**新的免费判据**时才动（如 R6） |
-| `cmd/gateway/main.go` | 无需改：`discoverSource` 与 `check-key` 已通过 `KindForType` 走工厂 |
+| `cmd/freepool/main.go` | 无需改：`discoverSource` 与 `check-key` 已通过 `KindForType` 走工厂 |
 | `internal/probe/probe.go` | 无需改：`probeL1` 用类型断言判断适配器是否支持 L1 |
-| `cmd/gateway/ops.go` | 无需改：管理面"源自检"复用同一套 `SelfChecker` / `KeyInspector` 逻辑 |
+| `cmd/freepool/ops.go` | 无需改：管理面"源自检"复用同一套 `SelfChecker` / `KeyInspector` 逻辑 |
 
 ### 3.2 能力接口（按需实现，别做一个大接口）
 

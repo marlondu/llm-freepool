@@ -15,7 +15,7 @@ import (
 // in-memory pool and only writes state out. This lock file lets those commands
 // detect a live owner and say so instead of silently doing nothing useful.
 
-const lockFileName = "gateway.lock"
+const lockFileName = "freepool.lock"
 
 func lockPath(stateDir string) string { return filepath.Join(stateDir, lockFileName) }
 

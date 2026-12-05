@@ -1,4 +1,4 @@
-# llm-api-gateway 需求文档
+# llm-freepool 需求文档
 
 | 项 | 值 |
 |---|---|
@@ -64,7 +64,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 
 ```
                       ┌──────────────────────────────────────────┐
-   客户端              │           llm-api-gateway (单进程)        │
+   客户端              │           llm-freepool (单进程)        │
  (OpenAI SDK /        │                                          │
   Anthropic SDK /     │  ┌──────────────┐   ┌─────────────────┐  │
   Claude Code /  …)   │  │ 兼容入口层    │   │  Web 控制台      │  │
@@ -176,7 +176,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | FR-4.3 | 人工干预：置顶、锁定（禁止被自动淘汰）、禁用、备注、修改人工权重 | P0 |
 | FR-4.4 | 淘汰规则：连续隔离超过 N 天（默认 7）→ 归档；源被删除 → 级联归档；归档条目不再参与路由但保留统计 | P1 |
 | FR-4.5 | 池快照：导出/导入 JSON（便于备份与迁移），导入支持 merge / replace 两种模式 | P1 |
-| FR-4.6 | 对外暴露：`GET /v1/models` 返回**路由策略名**（OpenAI 格式），置于列表最前，`owned_by="gateway"`、`created=0`、带 `description` 说明其解析到的策略。**真实模型不进这个列表**（D22）：客户端只选策略名，具体上游模型由网关决定，避免客户端钉住某个模型绕过"最新免费模型优先"的路由；需要看原始池走管理面 `GET /admin/api/models` 或 `gateway pool` CLI。`?scope=` 仍被接受但忽略（旧客户端不会因此报错）。虚拟模型不属于池，因此池为空时也照常返回（否则新建部署时客户端无可选） | P0 |
+| FR-4.6 | 对外暴露：`GET /v1/models` 返回**路由策略名**（OpenAI 格式），置于列表最前，`owned_by="gateway"`、`created=0`、带 `description` 说明其解析到的策略。**真实模型不进这个列表**（D22）：客户端只选策略名，具体上游模型由网关决定，避免客户端钉住某个模型绕过"最新免费模型优先"的路由；需要看原始池走管理面 `GET /admin/api/models` 或 `freepool pool` CLI。`?scope=` 仍被接受但忽略（旧客户端不会因此报错）。虚拟模型不属于池，因此池为空时也照常返回（否则新建部署时客户端无可选） | P0 |
 | FR-4.7 | **策略名即虚拟模型名**：默认策略叫 `auto`（省略 `model` 字段等价于 `auto`）；配置里每多一个 `policies[]` 条目，`/v1/models` 就多一个可请求的名字，请求该名字即按该策略的开关、硬约束、权重与尝试次数路由。`auto` 不可删除；名字限制为 `^[a-z][a-z0-9_-]{0,31}$`，`free` 保留；不支持改名（先复制再删除，避免静默改名破坏调用方）。每个策略可以有自己的 `only_free` / `require_probe_pass` / `max_attempts` / `weights` / `penalties` / `require_tools` / `require_vision` / `min_context` / `sources` 白名单；熔断与探测是**部署级**设置，只能写在默认策略上。`/admin/api/policy` 保留为 `PUT /admin/api/policies/auto` 的兼容别名。<br>**历史**：`free` / `free:newest` 曾与 `auto` 并列，但三者在代码里返回**完全相同的候选集**——"仅免费"的过滤来自配置 `Policy.OnlyFree`，从来不是来自请求里的模型名。收敛之后，这两个名字**不静默路由**，而是返回 `503 model_name_removed` 并带 `replacement="auto"`：客户端没有做错任何事，它需要被告知改名，而不是收到"无此模型"（那读起来像拼写错误）。<br>**未知名字不走这里**：既不是策略名也不是池中具体模型的名字，仍按 FR-4.8 的钉住路径返回 `404 unknown_model`；删除一个策略后，仍在用它的客户端会收到这个答案，而不是被悄悄改投 `auto` | P0 |
 | FR-4.8 | **具名模型即钉住（严格语义，D21–D27）**：请求一个**具体**模型名时，候选集收窄为"`ModelID` 精确相同"的条目（即同一模型在不同上游），**不包含任何其他模型**。若这些条目无法服务该请求，**返回错误，不回退**——回退到别的模型会让客户端拿到 HTTP 200 却不知道拿到的不是自己要的东西。收窄之后的部分（能力校验、状态门控、熔断、打分、尝试预算）与虚拟路径完全一致。<br>**按 `ModelID` 精确匹配，不认 `Canonical`**：`Canonical` 不出现在 `GET /v1/models` 里，客户端无从发现，且认它会让"同名"变歧义（一个 slug 同时命中 `:free` 与非 `:free` 条目） | P0 |
 
@@ -335,7 +335,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
   "type": "openrouter",
   "base_url": "https://openrouter.ai/api",
   "api_key": "openrouter",
-  "extra_headers": { "HTTP-Referer": "https://example.com", "X-Title": "llm-api-gateway" },
+  "extra_headers": { "HTTP-Referer": "https://example.com", "X-Title": "llm-freepool" },
   "enabled": true,
   "weight": 1.0,
   "timeout_ms": 60000,
@@ -527,7 +527,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | D9 | 重试边界 | **仅首字节写入前可重试**；已开始输出后只记录并终止 | 流式响应无法回滚（FR-5.6） |
 | D10 | 依赖策略 | 优先 stdlib；引入第三方需有明确不可替代理由 | 供应链与长期可维护性 |
 | D21 | Responses API 的实现方式 | **只做出站翻译（Responses → Chat Completions），不做上游原生直通**；不支持的能力一律显式 `400`，不静默忽略 | 上游没有可用的原生 Responses：OpenRouter 的实现是**无状态**的，显式 `store:true` 与非空 `previous_response_id` 直接 400，且它的流式事件名（`response.content_part.delta`、`response.done`）与 OpenAI 标准不一致，官方 SDK 按标准事件解析会失败。直通要新增 `responses` 协议声明、配置校验与控制台下拉，还要为每个模型判断"是否真的支持"，收益远小于成本。翻译路径复用现成的抓取→探测→路由→计费→故障转移，源侧零改动。代价：翻译路径无法像 chat 直通那样原样转发未知字段，因此这类字段改为"接受但丢弃并记日志"，并在 FR-6.11 里逐项写明 |
-| D22 | `/v1/models` 是否列出真实模型 | **只列路由策略名，不列真实模型**；`?scope=` 接受但忽略；原始池走管理面 `GET /admin/api/models` 与 `gateway pool` CLI | 列出真实模型等于把"点名某个上游模型"的能力交给客户端，绕过了网关存在的理由——默认路由到最新可用免费模型。策略名已经覆盖了"我要什么能力"的表达（`auto`、`vision`、自定义策略），而具体模型是网关的运行时决定。隐藏不等于禁止：请求里直接写真实模型名仍然可路由（便于排障），只是不再被"推荐"。代价：客户端无法从列表里发现某个具体模型是否存在，排障要看管理面；这是有意的取舍 |
+| D22 | `/v1/models` 是否列出真实模型 | **只列路由策略名，不列真实模型**；`?scope=` 接受但忽略；原始池走管理面 `GET /admin/api/models` 与 `freepool pool` CLI | 列出真实模型等于把"点名某个上游模型"的能力交给客户端，绕过了网关存在的理由——默认路由到最新可用免费模型。策略名已经覆盖了"我要什么能力"的表达（`auto`、`vision`、自定义策略），而具体模型是网关的运行时决定。隐藏不等于禁止：请求里直接写真实模型名仍然可路由（便于排障），只是不再被"推荐"。代价：客户端无法从列表里发现某个具体模型是否存在，排障要看管理面；这是有意的取舍 |
 | D23 | 上游密钥的存放方式 | **加密存放在 `<state_dir>/secrets.json`，密钥文件 `secrets.key` 与之分离（均 0600）**；`config.json` 只写密钥**名字**（`sources[].api_key`，一个源一把，D24）；页面只显示掩码；不再从环境变量读取 | 环境变量由启动者掌握：改一个 key 要改 `/etc/.../env` 并重启，CLI 完全无法读写，运维必须知道部署的密钥布局。放进状态目录后，控制台、CLI、服务看到的是同一份数据。加密而不是明文：状态目录会被打包、备份、scp 出去排障，明文 JSON 会让"我复制一份状态看看"变成"我泄露了所有上游密钥"；密钥文件单独存放，复制走的状态目录没有它就解不开。这不是口令派生方案——没有口令可丢，它防的是误拷贝，不是 root 入侵（root 两个文件都能读，权限也拦不住）。旧的 `api_key_env` 写法仍然能加载：变量名会被当作密钥名，首次启动时把值搬进加密库 |
 | D24 | 一个抓取源对应几把 api_key | **一把**；`sources[].api_key` 是单值，新增源时 `id` **必填**并同时指定密钥 | 多账号绕配额是另一个功能，原来的"名字列表"让控制台要求运维给每个名字起一个他并不需要的名字。单值让配置、控制台、CLI 三处的形状一致：一个源、一个 id、一个密钥。代价：同一站点要用多账号只能建成多个源（各自有独立 id 与池条目），这本来也是更清晰的模型 |
 
@@ -543,7 +543,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | **M3 流式 + Anthropic 兼容** ✅ 2026-09-21 | FR-6.2/6.3/6.5/6.6/6.7/6.8（Anthropic 入口、字段与 SSE 双向映射、错误信封）、FR-6.4（协议直通优先） | ✅ 完成：`POST /v1/messages` 与 OpenAI 入口并存；协议直通优先，必要时双向翻译（含工具调用与 SSE 事件）；官方 `anthropic` SDK 四项冒烟通过；演示脚本同时展示两条路径。证据见 `docs/tech-spike.md` §8 |
 | **M4 调度 + 管理 API + Web** ✅ 核心交付 | FR-7、FR-8、FR-9、FR-10、FR-11、内部管理面与控制台、网关自身鉴权、指标与路由追溯、SDK 冒烟（Anthropic 原生直通） | ✅ 完成核心：多源配置持久化、探测预算与逆退、状态机、熔断、请求统计回写、协议直通、管理面基础、控制台登录与静态资产、官方 Anthropic SDK 测试通过。未做完的部分：完整 CSS 细节、所有表格的筛选/分页、完整监控图表面板、任务运行历史完整呈现。
 | 证据参考 | `docs/tech-spike.md` §8（协议直通与映射证据）、`scripts/demo.sh`（第 13/14 步）、`scripts/sdk-smoke-anthropic.py`（Anthropic SDK 冒烟 4/4 PASS）、`internal/auth/keys_test.go`（鉴权 7 用例）、`internal/router/router_test.go`（打分与熔断 12 用例）、`internal/admin/admin_test.go`（管理面基础 3 用例） |
-| **M5 观测 + 打包 + 验收** ✅ 2026-09-22 | FR-11、FR-12、NFR 达标验证、Docker/systemd、配置预检、验收自动化 | ✅ 完成：容器镜像（37.3MB，非 root + 健康检查 + 卷持久化）、compose 编排、systemd 单元与安装脚本、`gateway check-config` 预检、`cmd/loadgen` 压测（非流式附加开销 p50 **+0.5ms**、流式 TTFT 附加 **+0.4ms**、100 并发流 4316 req/s 零错误）、AT-1~AT-14 **14/14 通过**。详见 `docs/M5.md` |
+| **M5 观测 + 打包 + 验收** ✅ 2026-09-22 | FR-11、FR-12、NFR 达标验证、Docker/systemd、配置预检、验收自动化 | ✅ 完成：容器镜像（37.3MB，非 root + 健康检查 + 卷持久化）、compose 编排、systemd 单元与安装脚本、`freepool check-config` 预检、`cmd/loadgen` 压测（非流式附加开销 p50 **+0.5ms**、流式 TTFT 附加 **+0.4ms**、100 并发流 4316 req/s 零错误）、AT-1~AT-14 **14/14 通过**。详见 `docs/M5.md` |
 
 ---
 
@@ -596,7 +596,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | Q1 | 是否允许"免费优先、付费兜底"？（若允许，需要用户自备付费 key 与预算上限） | 影响路由策略与池分类 |
 | Q2 | 是否需要 embeddings / 图像 / 语音端点？ | 影响协议层范围 |
 | Q3 | 是否需要多用户（各自独立的网关 key 与配额）？ | 影响鉴权与限额设计（FR-10） |
-| Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-api-gateway.service`+`deploy/install.sh`（systemd 支持开机自启） |
+| Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-freepool.service`+`deploy/install.sh`（systemd 支持开机自启） |
 | Q5 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
 | Q6 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |
 | Q7 | 探测预算默认值是否按"50 请求/日"账号设定（即 L2 每日 ≤10）？ | 影响 FR-3.2 默认参数 |

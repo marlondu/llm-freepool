@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"llm-api-gateway/internal/config"
+	"llm-freepool/internal/config"
 )
 
 // policyServer wires an in-memory config store that behaves like the real one:

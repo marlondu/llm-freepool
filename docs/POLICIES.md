@@ -21,7 +21,7 @@
   字段为 `only_free` / `require_probe_pass` / `max_attempts` / `weights` / `penalties` / `breaker`。
 - 路由器的 `Options` 也只有一组值（`internal/router/router.go:65`）：
   `Weights`、`OnlyFree`、`IncludeUnverified`、源级熔断阈值。
-  `cmd/gateway/main.go:1674` 与 `cmd/gateway/ops.go:63` 在启动和配置热更新时把
+  `cmd/freepool/main.go:1674` 与 `cmd/freepool/ops.go:63` 在启动和配置热更新时把
   `cfg.Policy` 投影进去。
 - **虚拟模型只有一个硬编码常量** `auto`（`internal/router/virtual.go:18`），
   `IsVirtual()` 判断的是"空名或 auto"，`VirtualModels()` 返回一个静态列表。
@@ -54,8 +54,8 @@
 
 ### 1.4 顺带发现的缺陷：`max_attempts` 改了不生效
 
-`gateway.Server.MaxAttempts` 只在启动时从配置取一次（`cmd/gateway/main.go:1692`），
-`ops.ApplyConfig()`（`cmd/gateway/ops.go:38`）热更新了 router/prober，**没有更新它**；
+`gateway.Server.MaxAttempts` 只在启动时从配置取一次（`cmd/freepool/main.go:1692`），
+`ops.ApplyConfig()`（`cmd/freepool/ops.go:38`）热更新了 router/prober，**没有更新它**；
 而 `Routes()` 之后没有任何地方写这个字段。于是：
 
 - 控制台保存 `max_attempts: 3` → config.json 写入了 3；
@@ -540,7 +540,7 @@ mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 
 ## 9. 实施拆分（建议顺序）
 
-1. ~~**配置与路由**（`config`、`router`、`cmd/gateway`）：类型、校验、策略解析、
+1. ~~**配置与路由**（`config`、`router`、`cmd/freepool`）：类型、校验、策略解析、
    `/v1/models`、每策略尝试次数；此时没有任何管理接口，靠手写 config 验证。~~
    **已完成。**
 2. ~~**管理 API**（`admin`）：四个路由、矩阵、审计、`ApplyConfig` 重建策略集合。~~
@@ -590,7 +590,7 @@ mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 
 1. **`auto` 永远存在，即使用配置里没有它。** `router.normalise` 在策略列表缺少
    `auto` 时补在最前。理由：省略 `model` 会解析到 `auto`（FR-4.7），没有它的
-   router 会拒绝每个尚未选名的客户端。`cmd/gateway.buildPolicies` 仍然显式把
+   router 会拒绝每个尚未选名的客户端。`cmd/freepool.buildPolicies` 仍然显式把
    `auto` 放在第一个，补充逻辑只是兜底。
 2. **`PUT /admin/api/policies/auto` 是 `/admin/api/policy` 的完整替代。** 它同时接受
    `breaker` 与 `probe`（都只对 `auto` 生效）；具名策略收到这两块分别返回
@@ -602,7 +602,7 @@ mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
    `unknown_policy`。复制是深拷贝：两个策略不共享 `Weights`/`Penalties`/`Sources`。
 5. **保留名表只列 `auto` 与 `free`。** `free:newest` 无法写成策略，因为名字文法
    不允许 `:`；把它留在表里等于留一段永远不会执行的分支。
-6. **管理写操作现在是事务性的。** `cmd/gateway` 的 `updateConfig` 改为
+6. **管理写操作现在是事务性的。** `cmd/freepool` 的 `updateConfig` 改为
    `cfg.Clone()` → mutate → `Validate()` → 才替换 live 配置。此前处理器先改 live
    config 再校验（或压根不校验），一次被拒绝的保存会在内存里留下半成品。
    `config.Clone` 负责深拷贝所有可变容器，并有测试守着。

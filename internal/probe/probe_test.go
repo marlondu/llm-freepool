@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/upstream"
 )
 
 func discardLogger() *slog.Logger {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/journal"
+	"llm-freepool/internal/journal"
 )
 
 // clock is a manually advanced clock, so rotation and expiry are tested without

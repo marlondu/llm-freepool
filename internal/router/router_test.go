@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 var testNow = time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)

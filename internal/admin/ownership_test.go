@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/routes"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/routes"
 )
 
 // ownedServer builds a gateway with two accounts, one key per account, and one

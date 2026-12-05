@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/anthropic"
+	"llm-freepool/internal/anthropic"
 )
 
 // RequestToOpenAI converts an Anthropic Messages request into an OpenAI chat

@@ -127,7 +127,7 @@ onMounted(loadSession)
 <template>
   <div class="shell" :class="{ 'shell--auth': isAuthView }">
     <header v-if="session.state === 'ready'" class="topbar">
-      <strong class="brand">llm-api-gateway</strong>
+      <strong class="brand">llm-freepool</strong>
       <!-- 身份与退出归成一组、靠右。分组而不是给身份加 margin-left:auto：
            前者是"这两件事都属于右上角"这个结构，后者是一个只对当前这三个子元素成立的
            推挤技巧——加第四个子元素（比如语言切换）时它会落到左边，而没人会想到

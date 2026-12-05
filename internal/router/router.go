@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // Weights configures the routing score (FR-5.1). Every weight is exposed so the

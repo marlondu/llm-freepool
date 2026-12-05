@@ -1,23 +1,23 @@
-// Command gateway is the llm-api-gateway server and CLI.
+// Command freepool is the llm-freepool server and CLI.
 //
 // Subcommands:
 //
-//	gateway                 serve the compatible API (default)
-//	gateway discover        fetch catalogs, refresh the free-model pool
-//	gateway probe           verify pooled models and update their state
-//	gateway pool            list the model pool
-//	gateway events          read the management audit stream
-//	gateway requests        search the persisted request trace
-//	gateway tasks          task run history (what failed while you were away)
-//	gateway check-key       report upstream quota for each source
-//	gateway init            write a sample config.json
+//	freepool                 serve the compatible API (default)
+//	freepool discover        fetch catalogs, refresh the free-model pool
+//	freepool probe           verify pooled models and update their state
+//	freepool pool            list the model pool
+//	freepool events          read the management audit stream
+//	freepool requests        search the persisted request trace
+//	freepool tasks          task run history (what failed while you were away)
+//	freepool check-key       report upstream quota for each source
+//	freepool init            write a sample config.json
 //
 // Examples:
 //
-//	gateway init -config config.json
-//	gateway discover -config config.json
-//	gateway probe -config config.json -max 5
-//	gateway pool -config config.json -state available
+//	freepool init -config config.json
+//	freepool discover -config config.json
+//	freepool probe -config config.json -max 5
+//	freepool pool -config config.json -state available
 package main
 
 import (
@@ -36,30 +36,30 @@ import (
 	"syscall"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/admin"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/buildinfo"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/eventlog"
-	"llm-api-gateway/internal/gateway"
-	"llm-api-gateway/internal/journal"
-	"llm-api-gateway/internal/metrics"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/secretstore"
-	"llm-api-gateway/internal/state"
-	"llm-api-gateway/internal/upstream"
-	"llm-api-gateway/internal/web"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/admin"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/buildinfo"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/eventlog"
+	"llm-freepool/internal/gateway"
+	"llm-freepool/internal/journal"
+	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/state"
+	"llm-freepool/internal/upstream"
+	"llm-freepool/internal/web"
 )
 
-const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
+const usage = `llm-freepool — free-model pool with an OpenAI-compatible front door
 
-usage: gateway [command] [flags]
+usage: freepool [command] [flags]
 
 commands:
   serve        run the HTTP gateway (default)
@@ -77,7 +77,7 @@ commands:
   init         write a sample config.json
   version      print the build identity (release, commit, go version)
 
-run "gateway <command> -h" for the flags of a command.`
+run "freepool <command> -h" for the flags of a command.`
 
 // accountsLoadError explains a fatal account-directory load failure.
 //
@@ -149,7 +149,7 @@ func keysLoadError(err error, stateDir string) error {
 
 // serviceUnitName is the systemd unit the install script manages. It appears in
 // operator-facing error text; the process does not talk to systemd itself.
-const serviceUnitName = "llm-api-gateway"
+const serviceUnitName = "llm-freepool"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -1786,7 +1786,7 @@ func cmdServe(args []string) error {
 		MaxAttempts:  currentCfg.Policy.MaxAttempts,
 		MaxBodyBytes: currentCfg.Security.MaxBodyBytes,
 		// The full build identity, not just the release name: verify.sh compares
-		// this against /opt/llm-api-gateway/VERSION, so an exact match proves the
+		// this against /opt/llm-freepool/VERSION, so an exact match proves the
 		// running process and the installed file are the same build. A forgotten
 		// field would report an empty version, which the same check catches.
 		Version: buildinfo.Describe(),

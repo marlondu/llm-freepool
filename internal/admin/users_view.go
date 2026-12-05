@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
 )
 
 // Reading the account directory (FR-14.8). Both routes are CapViewUsers, which

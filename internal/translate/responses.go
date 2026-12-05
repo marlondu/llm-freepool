@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/responses"
+	"llm-freepool/internal/responses"
 )
 
 // ResponseRequestToOpenAI converts a Responses request into a chat

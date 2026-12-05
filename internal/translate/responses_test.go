@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/responses"
+	"llm-freepool/internal/responses"
 )
 
 func parseResponses(t *testing.T, body string) responses.Request {

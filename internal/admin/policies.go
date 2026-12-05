@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/router"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/router"
 )
 
 // The routing policies (FR-4.7): one default policy named "auto" plus any number

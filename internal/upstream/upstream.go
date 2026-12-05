@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/ratelimit"
+	"llm-freepool/internal/ratelimit"
 )
 
 // NewHTTPClient returns a client suitable for both catalog calls and long-lived

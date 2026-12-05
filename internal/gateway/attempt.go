@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/upstream"
 )
 
 // attemptSpec describes how one client request maps onto a candidate.

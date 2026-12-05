@@ -1,3 +1,3 @@
-module llm-api-gateway
+module llm-freepool
 
 go 1.27.1

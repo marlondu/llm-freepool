@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"llm-api-gateway/internal/router"
+	"llm-freepool/internal/router"
 )
 
 // chatRequest is the subset of the OpenAI request the gateway must understand.

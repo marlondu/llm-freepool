@@ -7,8 +7,8 @@
 # output keeps "only Go is installed" true for contributors and CI (D17).
 /web/node_modules/
 /web/.vite/
-# `go build ./cmd/gateway` without -o drops the binary in the repo root
-/gateway
+# `go build ./cmd/freepool` without -o drops the binary in the repo root
+/freepool
 /mockupstream
 /loadgen
 

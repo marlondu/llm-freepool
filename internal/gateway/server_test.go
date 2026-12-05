@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/upstream"
 )
 
 // gatedUpstream is a mock relay that emits its first SSE chunk immediately and

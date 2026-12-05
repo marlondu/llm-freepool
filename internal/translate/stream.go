@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/sse"
 )
 
 // O2AStream converts an OpenAI SSE stream into Anthropic Messages events

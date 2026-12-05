@@ -4,7 +4,7 @@
 //
 // Why a file at all, when the environment already works: the environment is
 // owned by whoever starts the process. Rotating a key meant editing
-// /etc/llm-api-gateway/env and restarting, and the CLI could not read or write
+// /etc/llm-freepool/env and restarting, and the CLI could not read or write
 // it at all — an operator had to know the deployment's secret layout. A file in
 // the state directory is the same artifact the rest of the gateway already
 // persists, so the console, the CLI and the service see one source of truth.
@@ -35,7 +35,7 @@ import (
 	"strings"
 	"sync"
 
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/store"
 )
 
 // FileName is the credential file inside the state directory.

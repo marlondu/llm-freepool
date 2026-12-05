@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/routes"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/routes"
 )
 
 // tracedServer wires a route log with a durable trace, which is how the gateway

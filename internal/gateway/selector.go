@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"llm-api-gateway/internal/router"
+	"llm-freepool/internal/router"
 )
 
 // X-Gateway-* diagnostic headers (FR-5.5).

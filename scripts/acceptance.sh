@@ -49,8 +49,8 @@ skip() { printf '  SKIP  %-34s %s\n' "$1" "$2"; SKIP=$((SKIP+1)); }
 section() { printf '\n=== %s ===\n' "$1"; }
 
 start_gateway() { # start_gateway <extra flags...>
-  GW_ADMIN_TOKEN="$ADMIN" "$BIN/gateway" serve -config "$WORK/config.json" "$@" \
-    >"$WORK/gateway.log" 2>&1 &
+  GW_ADMIN_TOKEN="$ADMIN" "$BIN/freepool" serve -config "$WORK/config.json" "$@" \
+    >"$WORK/freepool.log" 2>&1 &
   GW_PID=$!
   for _ in $(seq 1 80); do
     curl -sf "$GW_URL/healthz" >/dev/null 2>&1 && return 0
@@ -126,7 +126,7 @@ cat > "$WORK/config.json" <<EOF
 }
 EOF
 
-start_gateway -discover-on-start -probe-on-start || { echo "gateway did not start"; cat "$WORK/gateway.log"; exit 1; }
+start_gateway -discover-on-start -probe-on-start || { echo "gateway did not start"; cat "$WORK/freepool.log"; exit 1; }
 AUTH=(-H "Authorization: Bearer $ADMIN" -H "X-Gateway-CSRF: 1")
 KEY=$(curl -sS -X POST "${AUTH[@]}" -H 'Content-Type: application/json' \
         -d '{"label":"acceptance","rpm_limit":0}' "$GW_URL/admin/api/keys" |
@@ -220,7 +220,7 @@ cfg["state_dir"] = sys.argv[2].replace("empty.json", "state-empty")
 cfg["server"]["port"] = 8793
 json.dump(cfg, open(sys.argv[2], "w"))
 PY
-GW_ADMIN_TOKEN="$ADMIN" "$BIN/gateway" serve -config "$EMPTY_CFG" >"$WORK/empty.log" 2>&1 &
+GW_ADMIN_TOKEN="$ADMIN" "$BIN/freepool" serve -config "$EMPTY_CFG" >"$WORK/empty.log" 2>&1 &
 EMPTY_PID=$!
 for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:8793/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 # The empty instance enforces client keys too, so mint one there first: the
@@ -280,7 +280,7 @@ check "AT-12 restart preserves pool" $? "before=$BEFORE12 after=$AFTER12 key_aft
 
 section "AT-13 no plaintext credential leaks"
 LEAK_API=$(curl -sS -H "Authorization: Bearer $ADMIN" "$GW_URL/admin/api/keys" | grep -c "$KEY")
-LEAK_LOG=$(grep -c "$KEY" "$WORK/gateway.log")
+LEAK_LOG=$(grep -c "$KEY" "$WORK/freepool.log")
 LEAK_TOKEN=$(curl -sS -H "Authorization: Bearer $ADMIN" "$GW_URL/admin/api/status" | grep -c "$ADMIN")
 [[ "$LEAK_API" == "0" && "$LEAK_LOG" == "0" && "$LEAK_TOKEN" == "0" ]]
 check "AT-13 no plaintext keys" $? "api=$LEAK_API log=$LEAK_LOG admin=$LEAK_TOKEN"

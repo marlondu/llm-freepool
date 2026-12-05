@@ -2,15 +2,15 @@
 # be exercised end to end without spending upstream quota.
 #
 #   docker compose up --build
-#   docker compose exec gateway gateway keys -config /home/gw/config.json -action create -label demo
+#   docker compose exec freepool freepool keys -config /home/gw/config.json -action create -label demo
 #
 # For a real deployment, drop the mockupstream service and set OPENROUTER_API_KEY
 # (and a fixed GW_ADMIN_TOKEN) in an .env file next to this file.
 
 services:
-  gateway:
+  freepool:
     build: .
-    image: llm-api-gateway:dev
+    image: llm-freepool:dev
     container_name: gw
     # GW_HOST_PORT lets the stack coexist with a gateway already bound to 8787.
     ports:
@@ -36,7 +36,7 @@ services:
   # Zero-quota exercise target. Remove for a real deployment.
   mockupstream:
     build: .
-    image: llm-api-gateway:dev
+    image: llm-freepool:dev
     container_name: gw-mock
     entrypoint: ["/usr/local/bin/mockupstream"]
     command: ["-addr", "0.0.0.0:9099", "-fail-model", "mock/alpha:free"]

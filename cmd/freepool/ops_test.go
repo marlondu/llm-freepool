@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/secretstore"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/secretstore"
 )
 
 func testLogger() logger {

@@ -13,17 +13,17 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/metrics"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/secretstore"
-	"llm-api-gateway/internal/state"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/state"
+	"llm-freepool/internal/upstream"
 )
 
 // Operations are the runtime actions the admin API delegates to the server

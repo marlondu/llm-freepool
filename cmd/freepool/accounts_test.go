@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/config"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/config"
 )
 
 // The accounts command is what deploy/verify.sh asks about the account directory,

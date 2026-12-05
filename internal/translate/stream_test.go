@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/sse"
 )
 
 // feedOpenAI runs an OpenAI SSE stream through the converter and returns the

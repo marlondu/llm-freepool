@@ -10,15 +10,15 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/admin"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/secretstore"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/admin"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/upstream"
 )
 
 // adminOps implements admin.Operations against the running server, which owns
@@ -332,7 +332,7 @@ func cmdKeys(args []string) error {
 	case "list":
 		views := store.List()
 		if len(views) == 0 {
-			fmt.Println("no keys yet; create one with: gateway keys -action create -label laptop")
+			fmt.Println("no keys yet; create one with: freepool keys -action create -label laptop")
 			return nil
 		}
 		fmt.Printf("%-14s %-16s %-14s %-8s %-22s %-6s %-10s %s\n",

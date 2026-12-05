@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
 )
 
 // fetchModels performs GET /v1/models (with the given query) and decodes it.

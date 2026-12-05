@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/store"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/store"
+	"llm-freepool/internal/upstream"
 )
 
 // SchemaVersion is the current config schema.
@@ -929,7 +929,7 @@ func durationOrDefault(seconds int, def time.Duration) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// Sample returns the example configuration written by `gateway init`.
+// Sample returns the example configuration written by `freepool init`.
 func Sample() Config {
 	cfg := Default()
 	cfg.SchemaVersion = SchemaVersion

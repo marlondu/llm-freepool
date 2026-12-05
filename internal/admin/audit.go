@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/eventlog"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/eventlog"
 )
 
 // statusRecorder captures the status code a handler wrote, so the audit record

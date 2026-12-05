@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/sched"
+	"llm-freepool/internal/sched"
 )
 
 // taskServer wires a scheduler with a persisted history, which is how the gateway

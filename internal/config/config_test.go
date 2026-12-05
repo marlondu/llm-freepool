@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/upstream"
 )
 
 func write(t *testing.T, body string) string {
