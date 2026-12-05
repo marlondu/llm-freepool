@@ -164,6 +164,28 @@ func TestAPIKeyIsANameNotASecret(t *testing.T) {
 	}
 }
 
+// TestPreD24ExtraKeyEnvsStillLoads guards a real deployment failure: a config
+// written by the D23 build carried "extra_api_key_envs", and rejecting the
+// unknown field crash-looped the service on upgrade. The field is accepted and
+// ignored (D24), and it must not re-seed credentials.
+func TestPreD24ExtraKeyEnvsStillLoads(t *testing.T) {
+	t.Setenv("OR_KEY_2", "sk-two")
+
+	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
+		"api_key":"openrouter","extra_api_key_envs":["OR_KEY_2"]}]}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	src := cfg.Sources[0]
+	if got := src.KeyName(); got != "openrouter" {
+		t.Fatalf("KeyName = %q, want openrouter", got)
+	}
+	if src.UsesLegacyEnv() {
+		t.Fatal("UsesLegacyEnv = true: extra_api_key_envs must be a no-op under D24")
+	}
+}
+
 func TestOptionalPolicySections(t *testing.T) {
 	base := `{"sources": [{"id":"a","type":"openrouter","base_url":"https://x"}]`
 

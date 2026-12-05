@@ -29,9 +29,10 @@ func cmdSetkey(args []string) error {
 	fs := flag.NewFlagSet("setkey", flag.ExitOnError)
 	var cf commonFlags
 	addCommon(fs, &cf, true)
-	action := fs.String("action", "set", "set|list|delete")
+	action := fs.String("action", "set", "set|list|rename|delete")
 	source := fs.String("source", "", "source id (required except for list)")
 	name := fs.String("name", "", "credential name (defaults to the source id)")
+	newName := fs.String("new-name", "", "new credential name (rename only)")
 	value := fs.String("value", "", "credential value, or - to read stdin")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -59,6 +60,20 @@ func cmdSetkey(args []string) error {
 		for _, n := range names {
 			fmt.Printf("%-32s %s\n", n, upstream.Mask(store.Get(n)))
 		}
+		return nil
+
+	case "rename":
+		if *source == "" {
+			return fmt.Errorf("-source is required for rename")
+		}
+		if *newName == "" {
+			return fmt.Errorf("-new-name is required for rename")
+		}
+		old := credentialName(*source, *name)
+		if err := store.Rename(old, *newName); err != nil {
+			return err
+		}
+		fmt.Printf("rename: %s -> %s ok\n", old, *newName)
 		return nil
 
 	case "delete":
@@ -107,7 +122,7 @@ func cmdSetkey(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown action %q (set|list|delete)", *action)
+		return fmt.Errorf("unknown action %q (set|list|rename|delete)", *action)
 	}
 }
 

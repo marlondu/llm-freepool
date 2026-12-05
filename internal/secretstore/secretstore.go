@@ -195,6 +195,33 @@ func (s *Store) Delete(name string) error {
 	return s.saveLocked()
 }
 
+// Rename moves one credential to a new name.
+//
+// It exists because the store key is the source id (D24): renaming a source in
+// config must move the credential with it, or the source silently loses its key.
+// Renaming onto an existing name is refused rather than overwriting: the other
+// credential would become unreachable with no trace of what happened.
+func (s *Store) Rename(oldName, newName string) error {
+	if oldName == "" || newName == "" {
+		return fmt.Errorf("secretstore: rename needs both names")
+	}
+	if oldName == newName {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.values[oldName]
+	if !ok {
+		return fmt.Errorf("secretstore: no credential named %q", oldName)
+	}
+	if _, exists := s.values[newName]; exists {
+		return fmt.Errorf("secretstore: a credential named %q already exists", newName)
+	}
+	delete(s.values, oldName)
+	s.values[newName] = value
+	return s.saveLocked()
+}
+
 // Names lists the credential names in a stable order.
 func (s *Store) Names() []string {
 	s.mu.RLock()

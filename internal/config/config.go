@@ -96,6 +96,12 @@ type Source struct {
 	// nothing reads the environment afterwards.
 	APIKeyEnv string `json:"api_key_env,omitempty"`
 
+	// ExtraAPIKeyEnvs is the pre-D24 spelling of "more than one credential per
+	// source". It is accepted and ignored (D24): a config written by an older
+	// build must keep loading, and the field is only ever a list of variable
+	// names, never a credential.
+	ExtraAPIKeyEnvs []string `json:"extra_api_key_envs,omitempty"`
+
 	ExtraHeaders map[string]string `json:"extra_headers"`
 
 	// Protocols lists the wire formats this relay accepts. Empty means
@@ -885,6 +891,9 @@ func (s Source) KeyName() string {
 
 // UsesLegacyEnv reports whether this source still relies on the pre-D23
 // env-var spelling, so the wiring can seed the secret store once.
+//
+// ExtraAPIKeyEnvs is deliberately excluded: D24 made it a no-op, and treating
+// it as legacy would re-seed credentials the operator has since replaced.
 func (s Source) UsesLegacyEnv() bool { return s.APIKeyEnv != "" }
 
 // DiscoveryInterval returns the catalog refresh period.
