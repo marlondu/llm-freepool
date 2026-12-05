@@ -37,7 +37,7 @@
   "name": "ModelScope API-Inference",
   "type": "modelscope",
   "base_url": "https://api-inference.modelscope.cn/v1",
-  "api_key_env": "MODELSCOPE_API_KEY",
+  "api_keys": ["modelscope"],
   "protocols": ["openai"],
   "rpm_limit": 10,
   "weight": -0.5,
@@ -55,10 +55,11 @@
 > （Anthropic-only 的源再多一跳），所以只要 `protocols` 里含 `openai` 或 `anthropic`，
 > 该源就能服务 Responses 客户端。`protocols` 里没有 `responses` 这个取值，也不要加。
 
-装好密钥后三步自检：
+配好密钥后三步自检：
 
 ```bash
-export MODELSCOPE_API_KEY=...                 # 只从环境变量读，不入配置文件（FR-10.2）
+# 密钥只存名字，值加密进 <state_dir>/secrets.json（D23）
+printf 'sk-...' | gateway setkey -config config.json -source modelscope -name modelscope -value -
 gateway check-config -config config.json      # 配置与凭据预检（不联网）
 gateway check-key    -config config.json      # 源自检（不耗推理额度）
 gateway discover     -config config.json      # 抓目录（不耗推理额度）

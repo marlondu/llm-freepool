@@ -20,6 +20,7 @@ func (c Config) Clone() Config {
 	out.Sources = make([]Source, len(c.Sources))
 	for i, src := range c.Sources {
 		out.Sources[i] = src
+		out.Sources[i].APIKeys = cloneStrings(src.APIKeys)
 		out.Sources[i].ExtraAPIKeyEnvs = cloneStrings(src.ExtraAPIKeyEnvs)
 		out.Sources[i].Protocols = cloneStrings(src.Protocols)
 		out.Sources[i].Enabled = cloneBool(src.Enabled)

@@ -112,16 +112,23 @@ sudo systemctl restart llm-api-gateway
 ### 3.2 填密钥（只经 stdin，不进 argv/历史/日志）
 
 ```bash
-printf 'OPENROUTER_API_KEY=%s\n' "$KEY" | ssh root@<host> 'sudo bash ~/deploy/setkey.sh'
+printf '%s' "$KEY" | ssh root@<host> 'sudo ~/deploy/setkey.sh openrouter openrouter'
 ```
 
-`setkey.sh` 逐字替换 `env` 里的 `OPENROUTER_API_KEY` 一行，保留
-`GW_ADMIN_TOKEN` 与注释，并拒绝写入空值。密钥不出现在命令行参数里（否则会在
-目标机 `ps` 中可见一段时间），也不需要人工登录编辑。
+`setkey.sh` 把 stdin 的内容交给 `gateway setkey -value -`，密钥经 AES-256-GCM
+加密后写进 `/var/lib/llm-api-gateway/secrets.json`（密钥文件 `secrets.key` 单独
+存放，均 0600，属主 `llm-gateway`）。**`/etc/llm-api-gateway/env` 不再放上游密钥**
+（只剩 `GW_ADMIN_TOKEN`，D23）。密钥不出现在命令行参数里（否则会在目标机 `ps`
+中可见一段时间），也不需要人工登录编辑。
 
 > 教训（本次实测踩到）：`printf ... | ssh 'sudo sh -s' <<'HEREDOC'` 这种写法里
 > **heredoc 会覆盖管道**，ssh 的 stdin 只有一个来源，密钥根本没送到。
 > 辅助脚本要先 `scp` 上去，再单独用管道喂 stdin。
+
+> 从 D23 之前的版本升级：旧的 `api_key_env` 写法仍然能加载。首次启动时，变量名
+> 会被当作密钥名，值从环境变量搬进加密库，日志里会有一条
+> `seeded the credential store from environment variables`。之后环境变量就不再
+> 被读取，改密钥走 `setkey.sh` 或控制台。
 
 ---
 

@@ -12,6 +12,7 @@ import (
 	"llm-api-gateway/internal/account"
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/secretstore"
 )
 
 // finding is one pre-flight result.
@@ -70,8 +71,17 @@ func cmdCheckConfig(args []string) error {
 	report.Listen = cfg.Server.Addr()
 	report.ok("config", fmt.Sprintf("loaded %d source(s) from %s", len(cfg.Sources), report.ConfigPath))
 
+	// Credentials live in the encrypted store, so the check needs it open. A
+	// store that cannot be opened is itself a finding rather than a fatal
+	// error: check-config's job is to report, and refusing to report because
+	// one artifact is unreadable would hide the rest.
+	secrets, secretErr := secretstore.Open(cfg.StateDir)
+	if secretErr != nil {
+		report.fail("secrets", secretErr.Error())
+	}
+
 	checkStateDir(&report, cfg)
-	checkSources(&report, cfg)
+	checkSources(&report, cfg, secrets)
 	checkPolicy(&report, cfg)
 	checkAdmin(&report, cfg)
 	checkProbe(&report, cfg)
@@ -192,7 +202,7 @@ func checkStateDir(r *checkReport, cfg config.Config) {
 
 // checkSources reports credential availability and protocol coverage without
 // ever printing a secret (FR-10.2): only environment variable names appear.
-func checkSources(r *checkReport, cfg config.Config) {
+func checkSources(r *checkReport, cfg config.Config, secrets *secretstore.Store) {
 	enabled := 0
 	for _, src := range cfg.Sources {
 		if !src.IsEnabled() {
@@ -200,16 +210,24 @@ func checkSources(r *checkReport, cfg config.Config) {
 		}
 		enabled++
 
-		envs := src.KeyEnvs()
+		names := src.KeyNames()
+		present := 0
+		if secrets != nil {
+			for _, name := range names {
+				if secrets.Get(name) != "" {
+					present++
+				}
+			}
+		}
 		switch {
-		case len(envs) == 0:
+		case len(names) == 0:
 			r.ok("source "+src.ID, "no credentials required")
-		case len(src.Secrets()) > 0:
+		case present > 0:
 			r.ok("source "+src.ID, fmt.Sprintf("%d/%d credential(s) present (%s)",
-				len(src.Secrets()), len(envs), strings.Join(envs, ", ")))
+				present, len(names), strings.Join(names, ", ")))
 		default:
-			r.warn("source "+src.ID, fmt.Sprintf("no credential is set; export one of: %s",
-				strings.Join(envs, ", ")))
+			r.warn("source "+src.ID, fmt.Sprintf("no credential is set; add one in the console or with 'gateway setkey' (%s)",
+				strings.Join(names, ", ")))
 		}
 
 		if len(src.EffectiveProtocols()) == 0 {

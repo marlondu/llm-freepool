@@ -21,6 +21,7 @@ import (
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/secretstore"
 	"llm-api-gateway/internal/state"
 	"llm-api-gateway/internal/upstream"
 )
@@ -89,6 +90,11 @@ type Server struct {
 
 	// Registry exposes redacted upstream key state (FR-8.2).
 	Registry *upstream.Registry
+
+	// Secrets is the encrypted credential store (D23). Nil means no
+	// credentials are configured, which the source views report as
+	// "missing" rather than pretending a key exists.
+	Secrets *secretstore.Store
 
 	// Throttle limits repeated login attempts (FR-14.5). Nil disables it, which is
 	// only appropriate for tests and for a single-user deployment behind something
@@ -339,10 +345,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
 	sources := make([]map[string]any, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
-		var missing bool
-		if len(src.KeyEnvs()) > 0 && len(src.Secrets()) == 0 {
-			missing = true
+		names := src.KeyNames()
+		present := 0
+		for _, name := range names {
+			if s.Secrets != nil && s.Secrets.Get(name) != "" {
+				present++
+			}
 		}
+		missing := len(names) > 0 && present == 0
 		sources = append(sources, map[string]any{
 			"id":             src.ID,
 			"name":           src.Name,
@@ -352,7 +362,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"protocols":      src.EffectiveProtocols(),
 			"count_tokens":   src.CountTokens,
 			"rpm_limit":      src.RPM,
-			"credentials":    len(src.Secrets()),
+			"credentials":    present,
+			"key_names":      names,
 			"missing_secret": missing,
 		})
 	}

@@ -16,6 +16,7 @@ import (
 	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/upstream"
 )
 
 // --- sources (FR-8.1) ---
@@ -32,24 +33,41 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0, len(sources))
 	for _, src := range sources {
+		names := src.KeyNames()
+		// Never send the credential itself: the console shows a masked form
+		// derived here, so the plaintext stays server-side (FR-10.2).
+		masked := make([]string, 0, len(names))
+		present := 0
+		for _, name := range names {
+			value := ""
+			if s.Secrets != nil {
+				value = s.Secrets.Get(name)
+			}
+			if value == "" {
+				masked = append(masked, "")
+				continue
+			}
+			present++
+			masked = append(masked, upstream.Mask(value))
+		}
 		view := map[string]any{
-			"id":             src.ID,
-			"name":           src.Name,
-			"type":           src.Type,
-			"base_url":       src.BaseURL,
-			"enabled":        src.IsEnabled(),
-			"protocols":      src.EffectiveProtocols(),
-			"count_tokens":   src.CountTokens,
-			"rpm_limit":      src.RPM,
-			"weight":         src.Weight,
-			"extra_headers":  src.ExtraHeaders,
-			"api_key_env":    src.APIKeyEnv,
-			"extra_key_envs": src.ExtraAPIKeyEnvs,
-			"credentials":    len(src.Secrets()),
-			"key_envs":       src.KeyEnvs(),
-			"free_rules":     src.FreeRules,
-			"budget_today":   s.Budget.Used(src.ID, s.clock()),
-			"models":         countModels(s.Pool, src.ID),
+			"id":            src.ID,
+			"name":          src.Name,
+			"type":          src.Type,
+			"base_url":      src.BaseURL,
+			"enabled":       src.IsEnabled(),
+			"protocols":     src.EffectiveProtocols(),
+			"count_tokens":  src.CountTokens,
+			"rpm_limit":     src.RPM,
+			"weight":        src.Weight,
+			"extra_headers": src.ExtraHeaders,
+			"api_keys":      names,
+			"key_names":     names,
+			"masked_keys":   masked,
+			"credentials":   present,
+			"free_rules":    src.FreeRules,
+			"budget_today":  s.Budget.Used(src.ID, s.clock()),
+			"models":        countModels(s.Pool, src.ID),
 		}
 		if h, ok := health[src.ID]; ok {
 			view["health"] = h
@@ -60,19 +78,21 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 }
 
 type sourceRequest struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	Type            string            `json:"type"`
-	BaseURL         string            `json:"base_url"`
-	APIKeyEnv       string            `json:"api_key_env"`
-	ExtraAPIKeyEnvs []string          `json:"extra_api_key_envs"`
-	ExtraHeaders    map[string]string `json:"extra_headers"`
-	Enabled         *bool             `json:"enabled"`
-	RPM             int               `json:"rpm_limit"`
-	Weight          float64           `json:"weight"`
-	Protocols       []string          `json:"protocols"`
-	CountTokens     *bool             `json:"count_tokens"`
-	FreeRules       *config.FreeRules `json:"free_rules"`
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Type    string   `json:"type"`
+	BaseURL string   `json:"base_url"`
+	APIKeys []string `json:"api_keys"`
+	// APIKeyValues carries plaintext credentials on write. Empty entries are
+	// skipped; the field is never echoed back.
+	APIKeyValues map[string]string `json:"api_key_values"`
+	ExtraHeaders map[string]string `json:"extra_headers"`
+	Enabled      *bool             `json:"enabled"`
+	RPM          int               `json:"rpm_limit"`
+	Weight       float64           `json:"weight"`
+	Protocols    []string          `json:"protocols"`
+	CountTokens  *bool             `json:"count_tokens"`
+	FreeRules    *config.FreeRules `json:"free_rules"`
 }
 
 func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
@@ -102,10 +122,21 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 	err := s.withConfig(func(cfg *config.Config) error {
 		src := config.Source{
 			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeyEnv: req.APIKeyEnv, ExtraAPIKeyEnvs: req.ExtraAPIKeyEnvs,
+			APIKeys:      req.APIKeys,
 			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
 			Protocols: req.Protocols, Enabled: req.Enabled,
 			CountTokens: req.CountTokens != nil && *req.CountTokens,
+		}
+		// Credentials go to the encrypted store, never to the config file. A
+		// value that arrives empty means "leave the stored one alone", which is
+		// what the console sends when the operator edits another field.
+		if len(req.APIKeyValues) > 0 {
+			if s.Secrets == nil {
+				return fmt.Errorf("credential store is not available")
+			}
+			if err := s.Secrets.SetMany(req.APIKeyValues); err != nil {
+				return fmt.Errorf("store credentials: %w", err)
+			}
 		}
 		if req.FreeRules != nil {
 			src.FreeRules = *req.FreeRules
@@ -308,12 +339,13 @@ type modelCreateRequest struct {
 	Vision        bool   `json:"vision"`
 	JSON          bool   `json:"json"`
 	// A manual source can be created on the fly by providing base_url.
-	BaseURL     string   `json:"base_url"`
-	APIKeyEnv   string   `json:"api_key_env"`
-	Protocols   []string `json:"protocols"`
-	SourceName  string   `json:"source_name"`
-	AssumedFree bool     `json:"assumed_free"`
-	State       string   `json:"state"`
+	BaseURL      string            `json:"base_url"`
+	APIKeys      []string          `json:"api_keys"`
+	APIKeyValues map[string]string `json:"api_key_values"`
+	Protocols    []string          `json:"protocols"`
+	SourceName   string            `json:"source_name"`
+	AssumedFree  bool              `json:"assumed_free"`
+	State        string            `json:"state"`
 }
 
 // handleModelCreate adds a model by hand (FR-8.3), optionally creating a
@@ -340,7 +372,7 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request) {
 		src := sourceRequest{
 			ID: req.SourceID, Name: firstNonEmpty(req.SourceName, req.SourceID),
 			Type: config.TypeManual, BaseURL: req.BaseURL,
-			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols,
+			APIKeys: req.APIKeys, Protocols: req.Protocols,
 		}
 		if err := s.upsertSource(src); err != nil {
 			writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
@@ -1120,8 +1152,16 @@ func (s *Server) upsertSource(req sourceRequest) error {
 	return s.withConfig(func(cfg *config.Config) error {
 		src := config.Source{
 			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols, RPM: req.RPM,
+			APIKeys: req.APIKeys, Protocols: req.Protocols, RPM: req.RPM,
 			CountTokens: req.CountTokens != nil && *req.CountTokens,
+		}
+		if len(req.APIKeyValues) > 0 {
+			if s.Secrets == nil {
+				return fmt.Errorf("credential store is not available")
+			}
+			if err := s.Secrets.SetMany(req.APIKeyValues); err != nil {
+				return fmt.Errorf("store credentials: %w", err)
+			}
 		}
 		for i := range cfg.Sources {
 			if cfg.Sources[i].ID == req.ID {

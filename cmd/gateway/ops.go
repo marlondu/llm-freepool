@@ -17,6 +17,7 @@ import (
 	"llm-api-gateway/internal/pool"
 	"llm-api-gateway/internal/probe"
 	"llm-api-gateway/internal/router"
+	"llm-api-gateway/internal/secretstore"
 	"llm-api-gateway/internal/upstream"
 )
 
@@ -30,6 +31,8 @@ type adminOps struct {
 	prober   *probe.Prober
 	registry func() *upstream.Registry
 	router   *router.Router
+	// secrets is the encrypted credential store (D23).
+	secrets *secretstore.Store
 	// setRegistry swaps the registry used by the request path.
 	setRegistry func(*upstream.Registry)
 	discover    func(ctx context.Context, cfg config.Config, sourceID string) (admin.DiscoverResult, error)
@@ -40,7 +43,7 @@ func (o *adminOps) ApplyConfig() error {
 
 	// Rebuild the upstream registry so edits to sources, protocols and limits
 	// take effect without a restart.
-	reg, missing := buildRegistry(cfg, o.log)
+	reg, missing := buildRegistry(cfg, o.secrets, o.log)
 	for _, m := range missing {
 		o.log.Warn("no credentials for source", "source", m)
 	}
@@ -149,7 +152,7 @@ func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.Sourc
 		if sourceID != "" && src.ID != sourceID {
 			continue
 		}
-		provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalogOptions(src, upstream.NewHTTPClient()))
+		provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalogOptions(src, o.secrets, upstream.NewHTTPClient()))
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		res, err := sourceSelfCheck(ctx, provider)
 		cancel()

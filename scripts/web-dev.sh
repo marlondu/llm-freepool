@@ -52,7 +52,11 @@ else
   # 副本放在 state 目录里，所以整个开发会话的可写产物集中在一个可删的目录内。
   DEV_CONFIG="$STATE_DIR/config.json"
   cp "$ROOT/config.example.json" "$DEV_CONFIG"
-  GW_ADMIN_TOKEN="$DEV_TOKEN" OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-dev-placeholder}" \
+  # 开发用的占位凭证直接写进加密库：环境变量已不再被读取（D23），
+  # 不给的话源会显示"缺密钥"，控制台的抓取/测试按钮点了就报错。
+  printf '%s' "dev-placeholder" | "$ROOT/bin/gateway" setkey -config "$DEV_CONFIG" \
+    -source openrouter -name openrouter -value - >/dev/null 2>&1 || true
+  GW_ADMIN_TOKEN="$DEV_TOKEN" \
     "$ROOT/bin/gateway" serve -config "$DEV_CONFIG" \
     -state-dir "$STATE_DIR" >"$LOG" 2>&1 &
   GW_PID=$!

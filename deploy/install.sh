@@ -83,13 +83,14 @@ if [[ ! -f "$CONF_DIR/env" ]]; then
   cat > "$CONF_DIR/env" <<EOF
 # Secrets for llm-api-gateway. Mode 0640 root:llm-gateway: readable by the
 # service account, writable only by root. Never commit this file.
-OPENROUTER_API_KEY=
+# Upstream credentials are NOT here any more: they live encrypted in
+# \$STATE_DIR/secrets.json (D23). This file now only carries the admin token.
 # Generated for you; rotate it by editing this file and restarting the service.
 GW_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 EOF
   chown root:llm-gateway "$CONF_DIR/env"
   chmod 0640 "$CONF_DIR/env"
-  echo "    wrote $CONF_DIR/env (fill in OPENROUTER_API_KEY, then restart)"
+  echo "    wrote $CONF_DIR/env (admin token generated)"
 fi
 
 echo "==> systemd unit"
@@ -99,8 +100,10 @@ systemctl enable --now llm-api-gateway
 
 echo
 echo "installed. next steps:"
-echo "  1. put your upstream key in $CONF_DIR/env (edit it, or pipe the key in without"
-echo "     putting it on a command line:  printf 'OPENROUTER_API_KEY=%s\n' \"\$KEY\" | sudo bash $PREFIX/deploy/setkey.sh)"
+echo "  1. store your upstream key (encrypted, not in env):"
+echo "       printf '%s' \"\$OPENROUTER_KEY\" | sudo -u llm-gateway $PREFIX/bin/gateway setkey \\"
+echo "         -config $STATE_DIR/config.json -source openrouter -name openrouter -value -"
+echo "     (or fill it in the console's 抓取源 page after step 4)"
 echo "  2. adjust $STATE_DIR/config.json (sources, policy, probe budget)"
 echo "  3. systemctl restart llm-api-gateway"
 echo "  4. create a client key:  $PREFIX/bin/gateway keys -action create -label first -allow '*:free'"

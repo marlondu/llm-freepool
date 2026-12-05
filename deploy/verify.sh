@@ -61,13 +61,30 @@ fi
 
 echo
 echo "== configuration =="
-if out=$(sudo -u llm-gateway env ${OPENROUTER_API_KEY:+OPENROUTER_API_KEY="$OPENROUTER_API_KEY"} \
-    ${GW_ADMIN_TOKEN:+GW_ADMIN_TOKEN="$GW_ADMIN_TOKEN"} \
+if out=$(sudo -u llm-gateway env ${GW_ADMIN_TOKEN:+GW_ADMIN_TOKEN="$GW_ADMIN_TOKEN"} \
     "$BIN" check-config -config "$CONF" -state-dir "$STATE" 2>&1 | grep -v '^time='); then
   pass "check-config" "$(printf '%s' "$out" | tail -1)"
   printf '%s\n' "$out" | grep -E '^(WARN|FAIL)' | sed 's/^/     /' || true
 else
   bad "check-config" "see output above"
+fi
+
+echo "== upstream credential store =="
+if sudo -u llm-gateway test -f "$STATE/secrets.json"; then
+  if sudo -u llm-gateway test -f "$STATE/secrets.key"; then
+    pass "secret store" "secrets.json + secrets.key present"
+  else
+    bad "secret store" "secrets.json exists but secrets.key is missing; credentials cannot be decrypted"
+  fi
+  # The store must never be group/world readable.
+  mode=$(sudo stat -c '%a' "$STATE/secrets.json" 2>/dev/null || sudo stat -f '%Lp' "$STATE/secrets.json")
+  if [[ "$mode" == "600" ]]; then
+    pass "secret perms" "secrets.json is 0600"
+  else
+    bad "secret perms" "secrets.json is $mode, want 600"
+  fi
+else
+  bad "secret store" "no secrets.json; sources with credentials will report missing"
 fi
 
 echo

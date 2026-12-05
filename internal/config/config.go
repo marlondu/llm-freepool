@@ -82,11 +82,16 @@ type Source struct {
 	Type    string `json:"type"`
 	BaseURL string `json:"base_url"`
 
-	// APIKeyEnv names the environment variable holding the credential, so
-	// secrets stay out of the config file (FR-10.2).
-	APIKeyEnv string `json:"api_key_env"`
-	// ExtraAPIKeyEnvs adds more accounts for the same relay (FR-1.3).
-	ExtraAPIKeyEnvs []string `json:"extra_api_key_envs"`
+	// APIKeys names the credentials for this relay in the encrypted secret
+	// store (FR-10.2 as amended by D23). The names are not secrets; the values
+	// live in <state_dir>/secrets.json and never in this file.
+	APIKeys []string `json:"api_keys"`
+
+	// APIKeyEnv and ExtraAPIKeyEnvs are the pre-D23 spelling, kept so an
+	// existing config keeps loading. They are read only to seed the secret
+	// store on first start; nothing reads the environment afterwards.
+	APIKeyEnv       string   `json:"api_key_env,omitempty"`
+	ExtraAPIKeyEnvs []string `json:"extra_api_key_envs,omitempty"`
 
 	ExtraHeaders map[string]string `json:"extra_headers"`
 
@@ -493,12 +498,12 @@ func Default() Config {
 			LoginBackoffDecaySeconds: 1800,
 		},
 		Sources: []Source{{
-			ID:        "openrouter",
-			Name:      "OpenRouter",
-			Type:      TypeOpenRouter,
-			BaseURL:   "https://openrouter.ai/api/v1",
-			APIKeyEnv: "OPENROUTER_API_KEY",
-			Enabled:   &enabled,
+			ID:      "openrouter",
+			Name:    "OpenRouter",
+			Type:    TypeOpenRouter,
+			BaseURL: "https://openrouter.ai/api/v1",
+			APIKeys: []string{"OPENROUTER_API_KEY"},
+			Enabled: &enabled,
 		}},
 	}
 }
@@ -861,33 +866,39 @@ func (c *Config) ApplyEnvOverrides() {
 
 func intPtr(v int) *int { return &v }
 
-// KeyEnvs returns every environment variable name holding a credential, for
-// the "which secrets are missing" startup report.
-func (s Source) KeyEnvs() []string {
-	out := make([]string, 0, 1+len(s.ExtraAPIKeyEnvs))
+// KeyNames returns the credential names for this source in the secret store.
+//
+// The pre-D23 env-var spelling is folded in so an existing config keeps
+// working: the variable name becomes the store name. Nothing here reads the
+// environment; that is the point of D23.
+func (s Source) KeyNames() []string {
+	out := make([]string, 0, len(s.APIKeys)+1+len(s.ExtraAPIKeyEnvs))
+	out = append(out, s.APIKeys...)
 	if s.APIKeyEnv != "" {
 		out = append(out, s.APIKeyEnv)
 	}
 	out = append(out, s.ExtraAPIKeyEnvs...)
-	return out
+	return dedupeStrings(out)
 }
 
-// Secrets resolves the configured credentials, skipping unset variables.
-func (s Source) Secrets() []Secret {
-	envs := s.KeyEnvs()
-	out := make([]Secret, 0, len(envs))
-	for _, env := range envs {
-		if v := os.Getenv(env); v != "" {
-			out = append(out, Secret{Env: env, Value: v})
+// UsesLegacyEnv reports whether this source still relies on the pre-D23
+// env-var spelling, so the wiring can seed the secret store once.
+func (s Source) UsesLegacyEnv() bool {
+	return s.APIKeyEnv != "" || len(s.ExtraAPIKeyEnvs) > 0
+}
+
+// dedupeStrings removes duplicates, keeping the first occurrence.
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		if v == "" || seen[v] {
+			continue
 		}
+		seen[v] = true
+		out = append(out, v)
 	}
 	return out
-}
-
-// Secret is one resolved credential.
-type Secret struct {
-	Env   string
-	Value string
 }
 
 // DiscoveryInterval returns the catalog refresh period.

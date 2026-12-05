@@ -16,9 +16,10 @@ User=llm-gateway
 Group=llm-gateway
 WorkingDirectory=/opt/llm-api-gateway
 
-# Secrets live in this file (mode 0600, owned by the service user):
-#   OPENROUTER_API_KEY=sk-or-v1-...
+# Only the admin token lives here (mode 0640, root:llm-gateway):
 #   GW_ADMIN_TOKEN=<long random value>
+# Upstream credentials are encrypted in the state directory instead
+# (secrets.json + secrets.key, both 0600) — see D23.
 EnvironmentFile=-/etc/llm-api-gateway/env
 
 # -probe-on-start spends a few upstream requests once so a fresh deployment has

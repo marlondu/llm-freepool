@@ -12,6 +12,7 @@ import (
 
 	"llm-api-gateway/internal/auth"
 	"llm-api-gateway/internal/config"
+	"llm-api-gateway/internal/secretstore"
 )
 
 func testLogger() logger {
@@ -249,9 +250,39 @@ func TestKeysCreateEchoesItsLimits(t *testing.T) {
 func TestBuildRegistryCarriesCountTokensCapability(t *testing.T) {
 	reg, _ := buildRegistry(config.Config{Sources: []config.Source{{
 		ID: "claude", Type: config.TypeAnthropicOnly, BaseURL: "http://upstream", CountTokens: true,
-	}}}, quietLogger())
+	}}}, nil, quietLogger())
 	src, ok := reg.Get("claude")
 	if !ok || !src.CountTokens {
 		t.Fatal("buildRegistry dropped the count_tokens capability")
+	}
+}
+
+// TestBuildRegistryResolvesCredentialsFromTheStore pins D23: keys come from
+// the encrypted store, and a source with no stored value is reported missing
+// rather than silently unauthenticated.
+func TestBuildRegistryResolvesCredentialsFromTheStore(t *testing.T) {
+	dir := t.TempDir()
+	store, err := secretstore.Open(dir)
+	if err != nil {
+		t.Fatalf("open secret store: %v", err)
+	}
+	if err := store.Set("openrouter", "sk-or-v1-test"); err != nil {
+		t.Fatalf("set credential: %v", err)
+	}
+
+	cfg := config.Config{Sources: []config.Source{{
+		ID: "or", Type: config.TypeOpenRouter, BaseURL: "http://upstream",
+		APIKeys: []string{"openrouter", "absent"},
+	}}}
+	reg, missing := buildRegistry(cfg, store, quietLogger())
+	src, ok := reg.Get("or")
+	if !ok {
+		t.Fatal("source was not registered")
+	}
+	if got := src.KeyStates(); len(got) != 1 {
+		t.Fatalf("keys = %+v, want exactly the stored one", got)
+	}
+	if len(missing) != 0 {
+		t.Fatalf("missing = %v, want none: one credential was found", missing)
 	}
 }

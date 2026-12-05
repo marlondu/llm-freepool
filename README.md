@@ -35,8 +35,9 @@
 ## 快速开始
 
 ```bash
-# 0. 依赖：Go 1.27+（见文末），以及可选的上游密钥
-export OPENROUTER_API_KEY=sk-or-v1-...
+# 0. 依赖：Go 1.27+（见文末）
+#    上游密钥不再从环境变量读：启动后在控制台「抓取源」里填，
+#    或用 `gateway setkey -source <id> -name <名字> -value <密钥>`（D23）。
 
 # 1. 生成配置（可手改）
 make init                       # -> config.json
@@ -111,7 +112,7 @@ gateway init           生成示例 config.json
 |---|---|---|
 | `state_dir` | | 运行态目录，默认 `state` |
 | `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
-| `sources[]` | `id`, `type`, `base_url`, `api_key_env`, `extra_api_key_envs`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；**密钥只从环境变量读**，不写进配置文件。`protocols` 默认 `["openai"]`，`type: openrouter` 默认 `["openai","anthropic"]` |
+| `sources[]` | `id`, `type`, `base_url`, `api_keys`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；`api_keys` 只是**密钥名**，真正的密钥加密存放在 `<state_dir>/secrets.json`（D23），配置文件与页面都不出现明文。`protocols` 默认 `["openai"]`，`type: openrouter` 默认 `["openai","anthropic"]` |
 | `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels`, `interval_seconds` | 探测策略与**预算** |
 | `policy` | `only_free`, `require_probe_pass`, `max_attempts`, `weights`, `penalties`, `breaker` | 路由策略与打分权重；`require_probe_pass` 默认 true |
 | `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |

@@ -51,6 +51,7 @@ import (
 	"llm-api-gateway/internal/router"
 	"llm-api-gateway/internal/routes"
 	"llm-api-gateway/internal/sched"
+	"llm-api-gateway/internal/secretstore"
 	"llm-api-gateway/internal/state"
 	"llm-api-gateway/internal/upstream"
 	"llm-api-gateway/internal/web"
@@ -71,6 +72,7 @@ commands:
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|update|revoke|delete)
+  setkey       manage upstream credentials in the encrypted store (set|list|delete)
   accounts     show the account directory (read-only; -tsv for scripts)
   init         write a sample config.json
   version      print the build identity (release, commit, go version)
@@ -184,6 +186,8 @@ func run(args []string) error {
 		return cmdCheckConfig(args)
 	case "keys":
 		return cmdKeys(args)
+	case "setkey":
+		return cmdSetkey(args)
 	case "accounts":
 		return cmdAccounts(args)
 	case "init":
@@ -276,19 +280,26 @@ func loadConfig(cf commonFlags, log logger) (config.Config, error) {
 }
 
 // buildRegistry turns configured sources into an upstream registry, resolving
-// credentials from the environment only (FR-10.2).
-func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string) {
+// credentials from the encrypted secret store (FR-10.2, D23).
+func buildRegistry(cfg config.Config, secrets *secretstore.Store, log logger) (*upstream.Registry, []string) {
 	reg := upstream.NewRegistry()
 	var missing []string
 
 	for _, s := range cfg.Sources {
-		secrets := s.Secrets()
-		keys := make([]*upstream.Key, 0, len(secrets))
-		for i, secret := range secrets {
-			keys = append(keys, upstream.NewKey(fmt.Sprintf("%s-key%d", s.ID, i+1), secret.Value))
+		names := s.KeyNames()
+		keys := make([]*upstream.Key, 0, len(names))
+		for i, name := range names {
+			value := ""
+			if secrets != nil {
+				value = secrets.Get(name)
+			}
+			if value == "" {
+				continue
+			}
+			keys = append(keys, upstream.NewKey(fmt.Sprintf("%s-key%d", s.ID, i+1), value))
 		}
-		if len(keys) == 0 && len(s.KeyEnvs()) > 0 {
-			missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, strings.Join(s.KeyEnvs(), ", ")))
+		if len(keys) == 0 && len(names) > 0 {
+			missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, strings.Join(names, ", ")))
 		}
 
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
@@ -498,13 +509,13 @@ func looksLikeCredential(s string) bool {
 // --- discovery ---
 
 // catalogOptions builds adapter options for a source.
-func catalogOptions(s config.Source, httpClient *http.Client) catalog.Options {
+func catalogOptions(s config.Source, secrets *secretstore.Store, httpClient *http.Client) catalog.Options {
 	if httpClient == nil {
 		httpClient = upstream.NewHTTPClient()
 	}
 	return catalog.Options{
 		BaseURL:           s.BaseURL,
-		APIKey:            sourceKey(s),
+		APIKey:            sourceKey(s, secrets),
 		HTTP:              httpClient,
 		ExcludeIDPatterns: s.FreeRules.ExcludeIDPatterns,
 	}
@@ -548,7 +559,7 @@ func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceChec
 
 // discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
 func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
-	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
+	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, openSecrets(cfg, log), nil))
 	policy := catalog.FreePolicy{
 		Allowlist:          s.FreeRules.Allowlist,
 		Denylist:           s.FreeRules.Denylist,
@@ -587,13 +598,65 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 	return inserted, updated, len(freeModels), nil
 }
 
+// openSecrets opens the encrypted credential store, seeding it from the
+// pre-D23 environment variables on first run (D23).
+//
+// A store that cannot be opened is logged and nil is returned: the gateway
+// then starts with no upstream credentials, which is visible (every request
+// fails) rather than silently using stale keys.
+func openSecrets(cfg config.Config, log logger) *secretstore.Store {
+	store, err := secretstore.Open(cfg.StateDir)
+	if err != nil {
+		log.Error("could not open the credential store; upstream calls will be unauthenticated",
+			"err", err, "hint", "check "+cfg.StateDir+" is owned by the service user")
+		return nil
+	}
+	seedLegacyEnv(cfg, store, log)
+	return store
+}
+
+// seedLegacyEnv copies credentials from the environment into the store once,
+// for configs written before D23. The variable name becomes the store name, so
+// an existing config keeps working without an edit.
+func seedLegacyEnv(cfg config.Config, store *secretstore.Store, log logger) {
+	for _, src := range cfg.Sources {
+		if !src.UsesLegacyEnv() {
+			continue
+		}
+		names := src.KeyNames()
+		pending := map[string]string{}
+		for _, name := range names {
+			if store.Get(name) != "" {
+				continue
+			}
+			if v := os.Getenv(name); v != "" {
+				pending[name] = v
+			}
+		}
+		if len(pending) == 0 {
+			continue
+		}
+		if err := store.SetMany(pending); err != nil {
+			log.Error("could not seed the credential store from the environment", "source", src.ID, "err", err)
+			continue
+		}
+		log.Info("seeded the credential store from environment variables",
+			"source", src.ID, "credentials", len(pending),
+			"hint", "the environment is no longer read; manage keys in the console")
+	}
+}
+
 // sourceKey returns the first configured credential for a source.
-func sourceKey(s config.Source) string {
-	secrets := s.Secrets()
-	if len(secrets) == 0 {
+func sourceKey(s config.Source, secrets *secretstore.Store) string {
+	if secrets == nil {
 		return ""
 	}
-	return secrets[0].Value
+	for _, name := range s.KeyNames() {
+		if v := secrets.Get(name); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func cmdDiscover(args []string) error {
@@ -783,7 +846,7 @@ func cmdProbe(args []string) error {
 		return err
 	}
 
-	reg, missing := buildRegistry(cfg, log)
+	reg, missing := buildRegistry(cfg, openSecrets(cfg, log), log)
 	for _, m := range missing {
 		log.Warn("no credentials for source; probes will be unauthenticated", "source", m)
 	}
@@ -1246,7 +1309,7 @@ func cmdCheckKey(args []string) error {
 			continue
 		}
 
-		provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
+		provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, openSecrets(cfg, log), nil))
 		res, err := sourceSelfCheck(ctx, provider)
 		if err != nil {
 			// Not every relay exposes a quota endpoint; that is not fatal, but a
@@ -1359,7 +1422,8 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	reg, missing := buildRegistry(cfg, log)
+	secrets := openSecrets(cfg, log)
+	reg, missing := buildRegistry(cfg, secrets, log)
 	for _, m := range missing {
 		log.Warn("no credentials for source", "source", m)
 	}
@@ -1749,6 +1813,7 @@ func cmdServe(args []string) error {
 		prober:      prober,
 		registry:    server.Sources,
 		router:      rt,
+		secrets:     secrets,
 		setRegistry: server.SetSources,
 	}
 	var adminSrv *admin.Server
@@ -1796,6 +1861,7 @@ func cmdServe(args []string) error {
 		RouteLog:     routeLog,
 		Metrics:      metricsReg,
 		Registry:     server.Sources(),
+		Secrets:      secrets,
 		Events:       eventLog,
 		Version:      buildinfo.Version,
 		Started:      time.Now(),

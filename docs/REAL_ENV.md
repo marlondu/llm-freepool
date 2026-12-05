@@ -15,7 +15,7 @@
 | 项 | 说明 |
 |---|---|
 | Go 工具链 | `/usr/local/go/bin`（`export PATH=$PATH:/usr/local/go/bin`） |
-| 上游密钥 | 例如 `export OPENROUTER_API_KEY=sk-or-v1-...`；配置文件里只写**环境变量名**（`api_key_env`），不写明文 |
+| 上游密钥 | 不再从环境变量读：在控制台「抓取源」里填，或 `printf 'sk-...' \| gateway setkey -source <id> -name <名字> -value -`；值加密存 `<state_dir>/secrets.json`（D23） |
 | 管理面令牌 | `export GW_ADMIN_TOKEN="..."`；若不设置，启动时会生成到 `<state_dir>/admin-token`（权限 0600），启动日志会打印路径 |
 | 编译 | `make build`（产出 `bin/gateway`、`bin/mockupstream`） |
 
@@ -24,8 +24,11 @@
 ## 1. 启动网关（持续运行）
 
 ```bash
-export OPENROUTER_API_KEY="sk-or-v1-..."
 export GW_ADMIN_TOKEN="choose-a-long-random-value"
+
+# 上游密钥先写进加密库（只需一次；之后改密钥也在这一步）
+printf 'sk-or-v1-...' | ./bin/gateway setkey -config config.json \
+  -source openrouter -name openrouter -value -
 
 # 前台运行（调试用）
 ./bin/gateway serve -config config.json -discover-on-start -probe-on-start

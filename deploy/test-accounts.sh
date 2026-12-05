@@ -81,7 +81,7 @@ make_state() {
   cat > "$dir/config.json" <<JSON
 {"schema_version":${SCHEMA:-1},"state_dir":"$dir","server":{"bind":"127.0.0.1","port":8787},
  "sources":[{"id":"openrouter","name":"OpenRouter","type":"openrouter",
- "base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY",
+ "base_url":"https://openrouter.ai/api/v1","api_keys":["openrouter"],
  "protocols":["openai"]}]}
 JSON
 }
