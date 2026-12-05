@@ -36,13 +36,30 @@ make pool                       # 查看模型池
 make serve                      # 起服务，默认 127.0.0.1:8787
 ```
 
-上游密钥不写在配置文件里：启动后在控制台「抓取源」填写，或用
-`freepool setkey -source <id> -name <名字> -value -`（加密存 `<state_dir>/secrets.json`）。
+控制台在 `http://127.0.0.1:8787/admin/`（未设置 `GW_ADMIN_TOKEN` 时，首次启动会生成管理令牌并写入 `<state_dir>/admin-token`）。
+
+抓取源（中转站）直接在控制台「抓取源」页面新增 / 编辑 / 删除，每个源只需填一把上游密钥
+（D24）；密钥加密存 `<state_dir>/secrets.json`，页面只显示掩码。也可以在 `config.json`
+的 `sources[]` 里预先写好，或用 CLI 注入：
+
+```bash
+freepool setkey -source <id> -value -      # -name 可选，默认取源 id
+```
+
+环境变量不再是配置方式：只在首次启动时对已存在的配置做一次兼容搬运（旧配置的 `api_key_env`
+或与之同名的变量），之后不再读取。
+
+客户端 Key（`/v1/*` 默认必须携带）生成一次即可：
+
+```bash
+freepool keys -action create -label first -allow '*:free'
+```
 
 客户端调用（OpenAI 格式，流式）：
 
 ```bash
 curl -N -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <gw-key>' \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hello"}]}' \
   http://127.0.0.1:8787/v1/chat/completions
 ```
@@ -65,12 +82,12 @@ X-Request-Id: req_...
 ```bash
 # OpenAI Chat Completions
 curl -N http://127.0.0.1:8787/v1/chat/completions \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer <gw-key>' \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 
 # OpenAI Responses
 curl -N http://127.0.0.1:8787/v1/responses \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer <gw-key>' \
   -d '{"model":"auto","stream":true,"input":"hi"}'
 
 # Anthropic Messages（x-api-key，anthropic-version 缺省 2023-06-01）
@@ -95,9 +112,10 @@ print(resp.output_text, resp.usage.total_tokens)
 
 | 段 | 关键字段 | 说明 |
 |---|---|---|
-| `state_dir` | | 运行态目录，默认 `state` |
+| `state_dir` | | 运行态目录，默认 `state`；可用 `GW_STATE_DIR` 覆盖 |
 | `server` | `bind`, `port` | 监听地址；可用 `GW_BIND` / `GW_PORT` 覆盖 |
-| `sources[]` | `id`, `type`, `base_url`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；`id` 必填，一个源一把密钥（`api_key` 只是密钥名） |
+| `sources[]` | `id`, `name`, `type`, `base_url`, `api_key`, `enabled`, `rpm_limit`, `protocols`, `free_rules` | 每源一份；`id` 必填，一个源一把密钥（`api_key` 只是密钥名，值在加密库）；也可在控制台「抓取源」增删改 |
+| `security` | `require_client_key`, `admin_token_env`, `log_payloads` | `/v1/*` 鉴权、管理令牌来源、日志策略 |
 | `probe` | `enabled`, `daily_l2_limit_per_source`, `concurrency`, `timeout_ms`, `trust_l1`, `levels` | 探测策略与预算 |
 | `policy` | `only_free`, `require_probe_pass`, `max_attempts`, `weights`, `penalties`, `breaker` | 路由策略与打分权重 |
 | `schedule` | `discover_seconds`, `probe_seconds`, `persist_seconds` | 周期任务间隔 |
@@ -131,7 +149,7 @@ print(resp.output_text, resp.usage.total_tokens)
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 设计说明：免费判定、探测预算、状态机、协议翻译、路由打分、熔断 |
 | [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | 开发环境、构建、测试与验收、控制台开发、发布 |
 | [`docs/requirements.md`](docs/requirements.md) | 需求文档（FR-1~FR-12、NFR、数据模型、验收标准、决策记录） |
-| [`docs/requirements-20260929.md`](docs/requirements-20260929.md) | M9 需求与决策记录（FR-15、D14~D20、T19~T28） |
+| [`docs/requirements-20260929.md`](docs/requirements-20260929.md) | 管理控制台重构（Vue）调研与实现记录（FR-15、D14~D20、T19~T28） |
 | [`docs/requirements-20260928.md`](docs/requirements-20260928.md) | 存储后端选型与账户模块调研（FR-13/FR-14 草案） |
 | [`docs/POLICIES.md`](docs/POLICIES.md) | 路由策略（虚拟模型）设计与实现记录 |
 | [`docs/SOURCES.md`](docs/SOURCES.md) | 接入新中转站指南 |
@@ -152,9 +170,9 @@ GW_HOST_PORT=8788 GW_ADMIN_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d
 ```
 
 镜像基于 alpine + 静态二进制，非 root 运行，`HEALTHCHECK` 打 `/healthz`，状态落在卷里
-（`pool.json` / `budget.json` / `keys.json` / `backups/`，权限 0600）。`docker-compose.yml`
-默认连本地 mock 中转站，可零配额演练；接真实上游时删掉 `mockupstream` 服务、把
-`container/config.json` 换成你的源即可。
+（`pool.json` / `stats.json` / `budget.json` / `keys.json` / `users.json` / `backups/`，
+权限 0600）。`docker-compose.yml` 默认连本地 mock 中转站，可零配额演练；接真实上游时删掉
+`mockupstream` 服务、把 `container/config.json` 换成你的源即可。
 
 ### systemd
 
@@ -163,8 +181,9 @@ sudo ./deploy/install.sh          # 建用户、装二进制、生成配置与�
 sudo systemctl status llm-freepool
 ```
 
-安装后：把上游密钥写进 `/etc/llm-freepool/env`（或用 `freepool setkey`），按需改
-`/var/lib/llm-freepool/config.json`，再 `systemctl restart llm-freepool`。
+安装后：上游密钥在控制台「抓取源」页面填写，或用 `freepool setkey`（部署脚本也提供
+`deploy/setkey.sh`）；`/etc/llm-freepool/env` 只放 `GW_ADMIN_TOKEN`（D23）。配置在
+`/var/lib/llm-freepool/config.json`，按需修改后 `systemctl restart llm-freepool`。
 单元带沙箱（`ProtectSystem=strict`、`SystemCallFilter=@system-service`、
 `StateDirectory=llm-freepool`），`SIGTERM` 时留 30s 落盘。
 

@@ -3,7 +3,7 @@
 本文记录 llm-freepool 的核心机制：免费模型判定、探测与预算、状态机、协议兼容与翻译、
 路由打分、熔断。需求编号（FR-x.y）对应 [`requirements.md`](requirements.md)。
 
-## 免费模型判定（R1–R5）
+## 免费模型判定（R1–R6）
 
 按序求值，白/黑名单优先级最高，每条判定都记录 `free_evidence`：
 

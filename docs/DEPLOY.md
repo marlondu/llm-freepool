@@ -33,7 +33,7 @@ compose 编排。方案是本地交叉编译 → 传二进制 → 用项目自�
     VERSION                      #   部署的构建身份
     README.md
 /etc/llm-freepool/            # 只放密钥（root:llm-freepool 0750，服务**不可写**）
-    env                          #   0640 root:llm-freepool —— 唯一放密钥的地方
+    env                          #   0640 root:llm-freepool —— 只放 GW_ADMIN_TOKEN（D23）
 /var/lib/llm-freepool/        # 状态与配置（llm-freepool:llm-freepool 0700）
     config.json                  #   0600 —— 配置在状态目录，理由见 §3.1
     pool.json  stats.json  keys.json  budget.json  users.json

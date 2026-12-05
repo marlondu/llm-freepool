@@ -4,8 +4,9 @@
 #   docker compose up --build
 #   docker compose exec freepool freepool keys -config /home/gw/config.json -action create -label demo
 #
-# For a real deployment, drop the mockupstream service and set OPENROUTER_API_KEY
-# (and a fixed GW_ADMIN_TOKEN) in an .env file next to this file.
+# For a real deployment, drop the mockupstream service, replace the sources in
+# container/config.json, and set OPENROUTER_API_KEY (a legacy one-time seed, D23)
+# plus a fixed GW_ADMIN_TOKEN in an .env file next to this file.
 
 services:
   freepool:
