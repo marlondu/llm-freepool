@@ -3,7 +3,7 @@ package state
 import (
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // FileStats holds the hot plane of the pool: the per-entry request statistics

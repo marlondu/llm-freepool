@@ -59,9 +59,21 @@ func main() {
 		]}`))
 	})
 	mux.HandleFunc("POST /chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		// Both tool shapes are accepted: chat completions nest the function
+		// under "function", while the Responses entry point flattens it. The
+		// gateway translates Responses into the chat shape, but accepting both
+		// keeps this mock usable as a direct probe of either protocol.
 		var req struct {
 			Model  string `json:"model"`
 			Stream bool   `json:"stream"`
+			Tools  []struct {
+				Type     string `json:"type"`
+				Name     string `json:"name"`
+				Function *struct {
+					Name      string          `json:"name"`
+					Arguments json.RawMessage `json:"arguments"`
+				} `json:"function"`
+			} `json:"tools"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 
@@ -72,8 +84,45 @@ func main() {
 			return
 		}
 
+		// A request that offers tools answers with a function call, which is
+		// what lets the SDK smoke test exercise the tool path on both entry
+		// points without a real model.
+		toolCalls := make([]map[string]any, 0, len(req.Tools))
+		for _, tool := range req.Tools {
+			if tool.Type != "" && tool.Type != "function" {
+				continue
+			}
+			name := tool.Name
+			if tool.Function != nil && tool.Function.Name != "" {
+				name = tool.Function.Name
+			}
+			if name == "" {
+				continue
+			}
+			toolCalls = append(toolCalls, map[string]any{
+				"id":   "call_mock_" + name,
+				"type": "function",
+				"function": map[string]any{
+					"name":      name,
+					"arguments": "{}",
+				},
+			})
+		}
+
 		if !req.Stream {
+			log.Printf("non-stream chat for %s: tools=%d", req.Model, len(req.Tools))
 			w.Header().Set("Content-Type", "application/json")
+			// Content is always an explicit string, even for a tool call: the
+			// chat protocol allows null there, and a null would make the
+			// gateway's Responses rendering indistinguishable from an empty
+			// answer.
+			message := map[string]any{"role": "assistant", "content": "mock response from " + req.Model}
+			finish := "stop"
+			if len(toolCalls) > 0 {
+				message["content"] = ""
+				message["tool_calls"] = toolCalls
+				finish = "tool_calls"
+			}
 			resp := map[string]any{
 				"id":      "chatcmpl-mock",
 				"object":  "chat.completion",
@@ -81,8 +130,8 @@ func main() {
 				"model":   req.Model,
 				"choices": []map[string]any{{
 					"index":         0,
-					"message":       map[string]any{"role": "assistant", "content": "mock response from " + req.Model},
-					"finish_reason": "stop",
+					"message":       message,
+					"finish_reason": finish,
 				}},
 				"usage": map[string]int{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
 			}
@@ -94,6 +143,46 @@ func main() {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
 		flusher := w.(http.Flusher)
+
+		if len(toolCalls) > 0 {
+			for _, call := range toolCalls {
+				// The name arrives first and the arguments stream as fragments,
+				// which is what the Responses converter has to reassemble.
+				first := map[string]any{
+					"id":      "chatcmpl-mock",
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   req.Model,
+					"choices": []map[string]any{{
+						"index": 0,
+						"delta": map[string]any{"tool_calls": []map[string]any{{
+							"index": 0, "id": call["id"], "type": "function",
+							"function": map[string]any{
+								"name": call["function"].(map[string]any)["name"], "arguments": "",
+							},
+						}}},
+						"finish_reason": nil,
+					}},
+				}
+				b, _ := json.Marshal(first)
+				fmt.Fprintf(w, "data: %s\n\n", b)
+				flusher.Flush()
+				time.Sleep(*delay)
+			}
+			final := map[string]any{
+				"id":      "chatcmpl-mock",
+				"object":  "chat.completion.chunk",
+				"created": time.Now().Unix(),
+				"model":   req.Model,
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}},
+			}
+			b, _ := json.Marshal(final)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			log.Printf("streamed a tool call for %s", req.Model)
+			return
+		}
 
 		for i := 1; i <= *chunks; i++ {
 			payload := map[string]any{

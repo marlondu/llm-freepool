@@ -10,14 +10,15 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/admin"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/admin"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/upstream"
 )
 
 // adminOps implements admin.Operations against the running server, which owns
@@ -30,6 +31,8 @@ type adminOps struct {
 	prober   *probe.Prober
 	registry func() *upstream.Registry
 	router   *router.Router
+	// secrets is the encrypted credential store (D23).
+	secrets *secretstore.Store
 	// setRegistry swaps the registry used by the request path.
 	setRegistry func(*upstream.Registry)
 	discover    func(ctx context.Context, cfg config.Config, sourceID string) (admin.DiscoverResult, error)
@@ -40,7 +43,7 @@ func (o *adminOps) ApplyConfig() error {
 
 	// Rebuild the upstream registry so edits to sources, protocols and limits
 	// take effect without a restart.
-	reg, missing := buildRegistry(cfg, o.log)
+	reg, missing := buildRegistry(cfg, o.secrets, o.log)
 	for _, m := range missing {
 		o.log.Warn("no credentials for source", "source", m)
 	}
@@ -69,6 +72,9 @@ func (o *adminOps) ApplyConfig() error {
 		opts.IncludeUnverified = !cfg.Policy.ProbeRequired()
 		opts.MinSourceSamples = breakerPolicy.MinSamples
 		opts.SourceErrorRate = breakerPolicy.ErrorRate
+		// Replacing the whole slice (rather than editing elements) is what keeps
+		// the snapshot safe for concurrent readers; see router.Options.Policies.
+		opts.Policies = buildPolicies(cfg)
 	})
 
 	// Probing parameters that the prober reads per run.
@@ -146,7 +152,7 @@ func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.Sourc
 		if sourceID != "" && src.ID != sourceID {
 			continue
 		}
-		provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalogOptions(src, upstream.NewHTTPClient()))
+		provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalogOptions(src, o.secrets, upstream.NewHTTPClient()))
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		res, err := sourceSelfCheck(ctx, provider)
 		cancel()
@@ -326,7 +332,7 @@ func cmdKeys(args []string) error {
 	case "list":
 		views := store.List()
 		if len(views) == 0 {
-			fmt.Println("no keys yet; create one with: gateway keys -action create -label laptop")
+			fmt.Println("no keys yet; create one with: freepool keys -action create -label laptop")
 			return nil
 		}
 		fmt.Printf("%-14s %-16s %-14s %-8s %-22s %-6s %-10s %s\n",

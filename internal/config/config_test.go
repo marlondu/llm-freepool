@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/upstream"
 )
 
 func write(t *testing.T, body string) string {
@@ -128,27 +128,61 @@ func TestValidateProblems(t *testing.T) {
 	}
 }
 
-// TestSecretsComeFromEnv keeps credentials out of the config file (FR-10.2).
-func TestSecretsComeFromEnv(t *testing.T) {
-	t.Setenv("OR_KEY_1", "sk-one")
-	t.Setenv("OR_KEY_2", "sk-two")
-
+// TestLegacyEnvNameBecomesKeyName keeps an existing config loading unchanged:
+// the pre-D23 env-var spelling becomes the credential name, and the
+// environment is no longer consulted (FR-10.2, D23).
+func TestLegacyEnvNameBecomesKeyName(t *testing.T) {
 	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
-		"api_key_env":"OR_KEY_1","extra_api_key_envs":["OR_KEY_2","OR_MISSING"]}]}`)
+		"api_key_env":"OR_KEY_1"}]}`)
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	if got := cfg.Sources[0].KeyName(); got != "OR_KEY_1" {
+		t.Fatalf("KeyName = %q, want OR_KEY_1", got)
+	}
+	if !cfg.Sources[0].UsesLegacyEnv() {
+		t.Fatal("UsesLegacyEnv = false, want true for the old spelling")
+	}
+}
 
-	secrets := cfg.Sources[0].Secrets()
-	if len(secrets) != 2 {
-		t.Fatalf("secrets = %+v, want 2 (unset env vars are skipped)", secrets)
+// TestAPIKeyIsANameNotASecret pins the new spelling: the config carries the
+// credential's name, and nothing in the file is the credential itself.
+func TestAPIKeyIsANameNotASecret(t *testing.T) {
+	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
+		"api_key":"openrouter"}]}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
 	}
-	if secrets[0].Value != "sk-one" || secrets[1].Value != "sk-two" {
-		t.Fatalf("secrets = %+v", secrets)
+	src := cfg.Sources[0]
+	if got := src.KeyName(); got != "openrouter" {
+		t.Fatalf("KeyName = %q", got)
 	}
-	if got := cfg.Sources[0].KeyEnvs(); len(got) != 3 {
-		t.Fatalf("KeyEnvs = %v, want 3 entries including the unset one", got)
+	if src.UsesLegacyEnv() {
+		t.Fatal("UsesLegacyEnv = true, want false for the new spelling")
+	}
+}
+
+// TestPreD24ExtraKeyEnvsStillLoads guards a real deployment failure: a config
+// written by the D23 build carried "extra_api_key_envs", and rejecting the
+// unknown field crash-looped the service on upgrade. The field is accepted and
+// ignored (D24), and it must not re-seed credentials.
+func TestPreD24ExtraKeyEnvsStillLoads(t *testing.T) {
+	t.Setenv("OR_KEY_2", "sk-two")
+
+	path := write(t, `{"sources": [{"id":"or","type":"openrouter","base_url":"https://x",
+		"api_key":"openrouter","extra_api_key_envs":["OR_KEY_2"]}]}`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	src := cfg.Sources[0]
+	if got := src.KeyName(); got != "openrouter" {
+		t.Fatalf("KeyName = %q, want openrouter", got)
+	}
+	if src.UsesLegacyEnv() {
+		t.Fatal("UsesLegacyEnv = true: extra_api_key_envs must be a no-op under D24")
 	}
 }
 

@@ -23,14 +23,14 @@ bad()  { printf 'FAIL %-46s %s\n' "$1" "${2:-}"; fail=1; }
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 
-# Always build, and build somewhere temporary. Reusing bin/gateway would mean a
+# Always build, and build somewhere temporary. Reusing bin/freepool would mean a
 # stale binary silently decides what the test measures: the first run of this script
 # tested a build from before the accounts command existed, reported seven failures
 # that had nothing to do with the checks, and would have looked like a broken test
 # rather than a stale artifact.
-BIN="$workdir/gateway"
+BIN="$workdir/freepool"
 echo "building $BIN"
-(cd "$ROOT" && PATH=/usr/local/go/bin:$PATH CGO_ENABLED=0 go build -o "$BIN" ./cmd/gateway) || exit 1
+(cd "$ROOT" && PATH=/usr/local/go/bin:$PATH CGO_ENABLED=0 go build -o "$BIN" ./cmd/freepool) || exit 1
 
 # run_section extracts the "== accounts ==" block from verify.sh and runs it with
 # just the helpers it needs. Extracting the real text is the point: a test that
@@ -42,7 +42,7 @@ run_accounts_section() {
     eval "$(sed -n '/^pass() {/,/^note() {/p;/^note() /p' "$ROOT/deploy/verify.sh")"
     fail=0
     STATE="$state"; CONF="$conf"; BIN="$bin"
-    # The block calls `sudo -u llm-gateway "$BIN" ...`. There is no llm-gateway user
+    # The block calls `sudo -u llm-freepool "$BIN" ...`. There is no llm-freepool user
     # here and this test is not necessarily root, so the stub drops the -u pair and
     # runs the command as whoever is running the test. A stub that forwarded the
     # arguments unchanged would exec "-u" and fail, which looks like a broken check.
@@ -81,7 +81,7 @@ make_state() {
   cat > "$dir/config.json" <<JSON
 {"schema_version":${SCHEMA:-1},"state_dir":"$dir","server":{"bind":"127.0.0.1","port":8787},
  "sources":[{"id":"openrouter","name":"OpenRouter","type":"openrouter",
- "base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY",
+ "base_url":"https://openrouter.ai/api/v1","api_keys":["openrouter"],
  "protocols":["openai"]}]}
 JSON
 }

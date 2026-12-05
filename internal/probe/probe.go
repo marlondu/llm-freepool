@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/upstream"
 )
 
 // Levels, cheapest first (FR-3.1).

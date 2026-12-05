@@ -25,10 +25,10 @@
 go vet ./... && go test ./...
 
 # G2（真实网络，不消耗推理配额：/models 是公开端点）
-go run ./cmd/gateway -discover -top 10
+go run ./cmd/freepool -discover -top 10
 
 # G2b（读取上游配额，同样不消耗推理配额）
-go run ./cmd/gateway -check-key
+go run ./cmd/freepool -check-key
 
 # G3 + G4（本地 mock，零上游消耗）
 ./scripts/m0-demo.sh
@@ -39,7 +39,7 @@ go run ./cmd/gateway -check-key
 ## 2. 已落地的实现（垂直切片）
 
 ```
-cmd/gateway/          服务进程：目录发现、池、路由、OpenAI 兼容入口、周期任务
+cmd/freepool/          服务进程：目录发现、池、路由、OpenAI 兼容入口、周期任务
 cmd/mockupstream/     OpenAI 兼容 mock 中转站（流式/非流式/可注入 429）
 internal/catalog/     目录抓取（FR-2.1）、免费判定规则 R1–R5（FR-2.2）、配额查询（FR-1.4）
 internal/pool/        池条目、状态机常量、newest-free-first 候选排序与过滤（FR-4、FR-5.1）
@@ -55,7 +55,7 @@ internal/sse/         SSE 编解码（为 M3 的 Anthropic 翻译预留）
 ## 3. 真实上游验证记录
 
 ```
-$ go run ./cmd/gateway -discover -top 5
+$ go run ./cmd/freepool -discover -top 5
 catalog   : https://openrouter.ai/api/v1
 fetched   : 447 models in 10.951s
 free      : 25 models
@@ -68,7 +68,7 @@ newest 5 free models:
   inclusionai/ling-3.0-flash-sante:free ctx=262144  created=2026-09-04  tools=true  evidence=R1
   inclusionai/ling-3.0-flash-fin:free   ctx=262144  created=2026-08-27  tools=true  evidence=R1
 
-$ go run ./cmd/gateway -check-key
+$ go run ./cmd/freepool -check-key
 label        : sk-or-v1-32d...a4d
 free tier    : false
 limit remain : 0.9750
@@ -168,7 +168,7 @@ M2 里程碑（OpenAI 入口补完 + 路由打分 + 熔断 + 统计回写）完�
 |---|---|---|
 | 请求能力门控（FR-5.2 / FR-6.1） | ✅ 解析 `tools`/`tool_choice`/`response_format` 与消息内容，得出"需工具 / 需视觉 / 需 JSON / 需上下文"；不满足的模型**直接被过滤**（不再只是打分排序） | `TestRequestCapabilitiesFilterCandidates`；演示第 8 步：普通请求选最新模型，带 tools 的请求自动跳过它 |
 | 路由打分（FR-5.1 完整式） | ✅ `internal/router`：`score = w_new·新近度 + w_success·成功率 + w_latency·延迟 + w_ctx·上下文余量 + w_manual·人工权重 − p_ratelimit·限流率 − p_recentfail·近期失败`；权重/惩罚全部可在 `config.json` 调整，固定场景（pinned）优先，显式指定的模型提到最前 | `internal/router` 12 个用例：新近度默认胜出、改权重后成功率/人工权重可翻盘、限流惩罚可翻盘、上下文余量项有效、未验证模型默认排除 |
-| 请求统计回写（FR-4.2） | ✅ 每次真实请求记录 calls/success/failures/rate_limited/client_errors、延迟与 TTFT 环形样本（保留 32 个，可算真实 p50/p95，非估算）；窗口 24h 滚动 | `TestSuccessRecordsLatencyAndTTFT`、`TestStatsCountOutcomes`；`gateway pool` 新增 CALLS/OK%/p50 列 |
+| 请求统计回写（FR-4.2） | ✅ 每次真实请求记录 calls/success/failures/rate_limited/client_errors、延迟与 TTFT 环形样本（保留 32 个，可算真实 p50/p95，非估算）；窗口 24h 滚动 | `TestSuccessRecordsLatencyAndTTFT`、`TestStatsCountOutcomes`；`freepool pool` 新增 CALLS/OK%/p50 列 |
 | 熔断（FR-5.4） | ✅ 模型级：最小样本数 + 错误率阈值开启，冷却指数退避（2m→15m 封顶），半开探测窗口限制只放行一批；成功即恢复；4xx（请求自身问题）**不计入**熔断。源级：由各条目标本聚合的错误率避开整源，且不会把可用源全部避开 | `internal/pool/stats_test.go` 8 个用例（含半开窗口、退避增长、客户端错误不计）、`TestClientErrorsDoNotCountAgainstTheModel`、`TestUnhealthySourceIsAvoided` |
 | 官方 SDK 冒烟（AT-4/AT-5） | ✅ `make sdk-smoke`：用官方 `openai` Python SDK 跑非流式、流式、`/v1/models`、工具调用四项，并验证路由头（`X-Gateway-Model`/`Attempts`/`Request-Id`）可达 SDK 用户 | `scripts/sdk-smoke.py`，四项全部 PASS |
 | 未知字段处理（FR-6.9） | ✅ 保留白名单之外的字段继续透传，但记入 debug 日志，避免"静默行为差异" | `unknownRequestFields` + 请求路径日志 |

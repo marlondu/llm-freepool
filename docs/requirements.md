@@ -1,4 +1,4 @@
-# llm-api-gateway 需求文档
+# llm-freepool 需求文档
 
 | 项 | 值 |
 |---|---|
@@ -36,7 +36,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 - N1 不做多租户 / 用户体系（只有单个管理员视角 + 网关 API key）
 - N2 不做计费、账单、成本核算（仅供免费模型使用）
 - N3 不做高可用集群 / 分布式部署（单进程单机）
-- N4 不做模型微调、训练、本地推理（不是 MAX 的 serve 场景）
+- N4 不做模型微调、训练、本地推理
 - N5 不做 embeddings / 图像生成 / 语音（除非后续提出，见 Q2）
 - N6 不做请求/响应内容的长期存储（只存统计与元数据，不存对话内容）
 
@@ -52,7 +52,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | **可用模型池（Pool）** | 所有池条目的集合，按状态（candidate/available/degraded/quarantined/disabled）分类 |
 | **探测（Probe）** | 主动向源发起的最小成本请求，用于判定模型可用性 |
 | **路由（Route）** | 一次客户端请求 → 选出具体池条目的决策过程 |
-| **虚拟模型（Alias）** | 客户端可请求的伪模型名，如 `auto`、`free`、`free:newest`，由路由策略解析为真实模型 |
+| **虚拟模型（Alias）** | 客户端可请求的伪模型名：`auto`（默认路由策略）或配置里任意具名策略名，由该策略解析为真实模型（FR-4.7） |
 | **直通（Pass-through）** | 不做协议转换，直接把请求转发给上游（上游原生支持该协议时） |
 | **翻译（Translate）** | 在 OpenAI 与 Anthropic 协议之间做请求/响应/SSE 的字段映射 |
 
@@ -64,7 +64,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 
 ```
                       ┌──────────────────────────────────────────┐
-   客户端              │           llm-api-gateway (单进程)        │
+   客户端              │           llm-freepool (单进程)        │
  (OpenAI SDK /        │                                          │
   Anthropic SDK /     │  ┌──────────────┐   ┌─────────────────┐  │
   Claude Code /  …)   │  │ 兼容入口层    │   │  Web 控制台      │  │
@@ -124,7 +124,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 |---|---|---|
 | FR-1.1 | 支持多源配置，每源一个适配器类型：`openrouter`（内置，含免费判定与配额查询）、`openai_compatible`（通用 `/v1/models` + `/v1/chat/completions`）、`anthropic_compatible`（`/v1/messages`）、`manual`（不自动发现，仅承载手动添加的模型） | P0 |
 | FR-1.2 | 源字段：`id`、`name`、`type`、`base_url`、`api_key`（加密存储）、`extra_headers`（如 `HTTP-Referer`、`X-Title`）、`enabled`、`weight`（人工优先级权重）、`timeout_ms`、`max_concurrency`、`rpm_limit`（网关侧自我限速）、`probe_policy`（覆盖默认探测策略）、`free_rules`（覆盖默认免费判定）、`tier`（`free` / `credited`，影响可用配额推断） | P0 |
-| FR-1.3 | 一个源可配置**多个 api_key**（同一站点多账号以绕开单账号配额）；遇到 429/402 自动轮换；记录每个 key 的最近错误、限额与冷却时间 | P1 |
+| FR-1.3 | 一个源**一把** api_key（同一站点要多账号就建成多个源，各自独立 id 与池条目）；遇到 429/402 由源级熔断与故障转移兜底 | P1 |
 | FR-1.4 | 源连通性自检：调用目录端点（或 OpenRouter 的 `GET /api/v1/key`）验证 key 有效并读取剩余配额；在 Web 页面与 CLI 可触发 | P0 |
 | FR-1.5 | 源级开关：`enabled=false` 时不再抓取/探测，且其池条目立即退出路由（保留历史数据） | P0 |
 
@@ -176,8 +176,8 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | FR-4.3 | 人工干预：置顶、锁定（禁止被自动淘汰）、禁用、备注、修改人工权重 | P0 |
 | FR-4.4 | 淘汰规则：连续隔离超过 N 天（默认 7）→ 归档；源被删除 → 级联归档；归档条目不再参与路由但保留统计 | P1 |
 | FR-4.5 | 池快照：导出/导入 JSON（便于备份与迁移），导入支持 merge / replace 两种模式 | P1 |
-| FR-4.6 | 对外暴露：`GET /v1/models` 返回池中模型（OpenAI 格式），支持 `?scope=available|all|free` 过滤——这样客户端下拉框里只出现真正可用的模型。**同时返回内置虚拟模型**（仅 `auto`，见 FR-4.7），置于列表最前，`owned_by="gateway"`、`created=0`、带 `description` 说明其解析到的策略。虚拟模型不属于池，因此**不受 `scope` 过滤影响**，池为空时也照常返回（否则新建部署时客户端无可选） | P0 |
-| FR-4.7 | 虚拟模型**只有一个名字 `auto`**（外加省略 `model` 字段，等价于 `auto`）：按默认策略选（FR-5.1"最新可用免费模型优先"）。<br>**历史**：`free` / `free:newest` 曾与 `auto` 并列，但三者在代码里返回**完全相同的候选集**——"仅免费"的过滤来自配置 `Policy.OnlyFree`，从来不是来自请求里的模型名。本条曾声称 `free` 表示"仅免费且 available"，该区分**从未实现**。收敛为一个名字是把既有行为说准，而不是新增行为。<br>已删除的名字**不静默路由**，而是返回 `503 model_name_removed` 并带 `replacement="auto"`：客户端没有做错任何事，它需要被告知改名，而不是收到"无此模型"（那读起来像拼写错误） | P0 |
+| FR-4.6 | 对外暴露：`GET /v1/models` 返回**路由策略名**（OpenAI 格式），置于列表最前，`owned_by="gateway"`、`created=0`、带 `description` 说明其解析到的策略。**真实模型不进这个列表**（D22）：客户端只选策略名，具体上游模型由网关决定，避免客户端钉住某个模型绕过"最新免费模型优先"的路由；需要看原始池走管理面 `GET /admin/api/models` 或 `freepool pool` CLI。`?scope=` 仍被接受但忽略（旧客户端不会因此报错）。虚拟模型不属于池，因此池为空时也照常返回（否则新建部署时客户端无可选） | P0 |
+| FR-4.7 | **策略名即虚拟模型名**：默认策略叫 `auto`（省略 `model` 字段等价于 `auto`）；配置里每多一个 `policies[]` 条目，`/v1/models` 就多一个可请求的名字，请求该名字即按该策略的开关、硬约束、权重与尝试次数路由。`auto` 不可删除；名字限制为 `^[a-z][a-z0-9_-]{0,31}$`，`free` 保留；不支持改名（先复制再删除，避免静默改名破坏调用方）。每个策略可以有自己的 `only_free` / `require_probe_pass` / `max_attempts` / `weights` / `penalties` / `require_tools` / `require_vision` / `min_context` / `sources` 白名单；熔断与探测是**部署级**设置，只能写在默认策略上。`/admin/api/policy` 保留为 `PUT /admin/api/policies/auto` 的兼容别名。<br>**历史**：`free` / `free:newest` 曾与 `auto` 并列，但三者在代码里返回**完全相同的候选集**——"仅免费"的过滤来自配置 `Policy.OnlyFree`，从来不是来自请求里的模型名。收敛之后，这两个名字**不静默路由**，而是返回 `503 model_name_removed` 并带 `replacement="auto"`：客户端没有做错任何事，它需要被告知改名，而不是收到"无此模型"（那读起来像拼写错误）。<br>**未知名字不走这里**：既不是策略名也不是池中具体模型的名字，仍按 FR-4.8 的钉住路径返回 `404 unknown_model`；删除一个策略后，仍在用它的客户端会收到这个答案，而不是被悄悄改投 `auto` | P0 |
 | FR-4.8 | **具名模型即钉住（严格语义，D21–D27）**：请求一个**具体**模型名时，候选集收窄为"`ModelID` 精确相同"的条目（即同一模型在不同上游），**不包含任何其他模型**。若这些条目无法服务该请求，**返回错误，不回退**——回退到别的模型会让客户端拿到 HTTP 200 却不知道拿到的不是自己要的东西。收窄之后的部分（能力校验、状态门控、熔断、打分、尝试预算）与虚拟路径完全一致。<br>**按 `ModelID` 精确匹配，不认 `Canonical`**：`Canonical` 不出现在 `GET /v1/models` 里，客户端无从发现，且认它会让"同名"变歧义（一个 slug 同时命中 `:free` 与非 `:free` 条目） | P0 |
 
 **验收要点**：`curl /v1/models` 只列出 `available`（或按 scope）的模型；人工置顶的模型在同等条件下优先被选中。
@@ -188,8 +188,8 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 
 | 编号 | 需求 | 优先级 |
 |---|---|---|
-| FR-5.1 | **默认策略 `newest_free_first`（"最新的可用免费模型优先"）** 的精确语义：<br>① 硬门控：仅 `available`（可含 `degraded` 作为次选）+ 满足请求能力要求 + 上下文长度足够 + 未在冷却中<br>② 主排序：`created_at` 降序（模型越新越靠前）<br>③ 同批次微调：按成功率、p95 延迟、人工权重调整顺序<br>④ 抖动：在同分档内随机抖动，避免所有请求打同一个模型<br>⑤ **新模型准入门槛**：`created_at` 最新但从未通过 L2 探测、也无任何真实成功记录的模型**不参与**路由（避免"最新但不可用"占位）<br>完整打分：`score = w_new·新近度 + w_success·成功率 + w_latency·延迟分 + w_ctx·上下文适配 + w_manual·人工权重 − p_rate_limit·限流惩罚 − p_recent_fail·近期失败惩罚`，权重全部可在 Web 页面调整 | P0 |
-| FR-5.2 | 请求级约束解析：所需能力（工具调用 / 视觉 / JSON / 最小上下文 / 最小 `max_tokens`）、用户显式指定的模型、`stream` 与否；不满足的池条目直接排除。<br>**排除的后果按路径而不同**：虚拟路径排除后从全池继续选；钉住路径（FR-4.8）排除后**报错**，因为该条目正是客户端点名要的那个 | P0 |
+| FR-5.1 | **默认策略 `newest_free_first`（"最新的可用免费模型优先"）** 的精确语义：<br>① 硬门控：仅 `available`（可含 `degraded` 作为次选）+ 满足请求能力要求 + 上下文长度足够 + 未在冷却中<br>② 主排序：`created_at` 降序（模型越新越靠前）<br>③ 同批次微调：按成功率、p95 延迟、人工权重调整顺序<br>④ 抖动：在同分档内随机抖动，避免所有请求打同一个模型<br>⑤ **新模型准入门槛**：`created_at` 最新但从未通过 L2 探测、也无任何真实成功记录的模型**不参与**路由（避免"最新但不可用"占位）<br>完整打分：`score = w_new·新近度 + w_success·成功率 + w_latency·延迟分 + w_ctx·上下文适配 + w_manual·人工权重 − p_rate_limit·限流惩罚 − p_recent_fail·近期失败惩罚`。**权重与惩罚项按策略各自保存**（FR-4.7），默认策略 `auto` 就是原先那套值；全部可在控制台调整，保存后即时生效 | P0 |
+| FR-5.2 | 请求级约束解析：所需能力（工具调用 / 视觉 / JSON / 最小上下文 / 最小 `max_tokens`）、用户显式指定的模型、`stream` 与否；不满足的池条目直接排除。策略还可以带一组**硬约束**（`require_tools` / `require_vision` / `min_context` / `sources` 白名单），它们只在请求的要求之上**追加**，不能放宽请求——例如请求要视觉时，策略不能靠"不要求视觉"把它放进候选。<br>**排除的后果按路径而不同**：虚拟路径排除后从全池继续选；钉住路径（FR-4.8）排除后**报错**，因为该条目正是客户端点名要的那个 | P0 |
 | FR-5.3 | 故障转移（单请求内最多 R 次重试，默认 2）：<br>429 → 该条目冷却 + 换条目（同源换 key 优先）<br>5xx / 超时 / 连接失败 → 换条目<br>401 / 403 → 标记源密钥失效 + 告警 + 换条目<br>400 → 请求本身问题，**不重试**（但可换一次模型，因为不同模型支持参数不同，需记录）<br>**本条只作用于虚拟路径**：钉住路径（FR-4.8）没有"换一次模型"可选，候选集只有同一个模型的不同上游。**已知偏差**：实现里 4xx 仍会换候选重试，与本条的"不重试"不符（本次未修，AT-15 只覆盖钉住路径） | P0 |
 | FR-5.4 | 熔断：模型级 + 源级滑动窗口（错误率阈值 + 最小样本数）；打开后进入半开状态定时放行探测请求 | P1 |
 | FR-5.5 | 可观测的路由结果：响应头返回实际使用的模型 `X-Gateway-Model`、`X-Gateway-Source`、`X-Gateway-Attempts`、以及网关请求 id | P0 |
@@ -217,8 +217,9 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | FR-6.8 | 错误对象映射：OpenAI `{error:{message,type,param,code}}` ↔ Anthropic `{type:"error",error:{type,message}}`，状态码映射（400 `invalid_request_error`、401 `authentication_error`、403 `permission_error`、404 `not_found_error`、413、429 `rate_limit_error`、500 `api_error`、529 `overloaded_error`） | P0 |
 | FR-6.9 | 未知字段处理：显式白名单之外的字段**忽略并记录**（不能静默丢弃造成行为差异），控制台可查看"被忽略字段"统计 | P1 |
 | FR-6.10 | 兼容性回归：内置一组针对官方 SDK（`openai`、`anthropic` Python SDK）的冒烟用例，覆盖非流式、流式、工具调用三类 | P0 |
+| FR-6.11 | **Responses API 兼容端点**：`POST /v1/responses`（含 `stream=true`、`tools`/`tool_choice`、function calling、`instructions`、图片输入、结构化输出）。<br>**一律翻译到 Chat Completions**，不依赖上游原生 Responses（见 D21）：源只支持 Anthropic 时走 `Responses → Chat → Anthropic`。<br>支持：`input` 字符串与结构化数组（`message`/`function_call`/`function_call_output`/`reasoning` 回放）、`instructions`、`max_output_tokens`、`temperature`、`top_p`、`metadata`、`parallel_tool_calls`、`text.format`、工具与工具选择。<br>**显式 `400` 拒绝**（网关无状态存储与后台执行）：`previous_response_id`、显式 `store:true`、`background:true`、`conversation`、`prompt`、`instructions` 为数组、内置工具（`web_search`/`file_search`/`mcp` 等）、`file_id`/`input_file`/`input_audio`、未知 `input[].type`；每项带专属 `code` 与出错字段路径。<br>接受但丢弃并记 debug 日志：`include`、`truncation`、`max_tool_calls`、`service_tier`、`safety_identifier`、`reasoning` 回放项（FR-6.9 在翻译路径上的例外）。<br>流式事件严格按 `response.created` → `response.in_progress` → `response.output_item.added` → `response.content_part.added` → `response.output_text.delta`* → `response.output_text.done` → `response.content_part.done` → `response.output_item.done` → `response.completed`，`sequence_number` 从 0 单调递增，不发 `[DONE]`；工具调用走 `response.function_call_arguments.delta/done`。`response.completed` 与非流式对象都带完整 `usage` 与 SDK `Response` 模型要求的全部字段 | P0 |
 
-**验收要点**：用 `openai` Python SDK 指向本网关完成一次流式对话；用 `anthropic` Python SDK 指向同一网关完成一次流式对话；两者都能看到 `X-Gateway-Model` 显示实际模型。
+**验收要点**：用 `openai` Python SDK 指向本网关完成一次流式对话；用 `anthropic` Python SDK 指向同一网关完成一次流式对话；两者都能看到 `X-Gateway-Model` 显示实际模型。`responses.create()` 的非流式、流式与函数调用见 AT-19。
 
 ---
 
@@ -272,7 +273,7 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
 | 编号 | 需求 | 优先级 |
 |---|---|---|
 | FR-10.1 | 网关自身 API key：`gw-` 前缀；存储仅保留 SHA-256 哈希与前缀；支持每个 key 的模型白名单、RPM 限制、每日 token 上限、过期时间、启用状态 | P0 |
-| FR-10.2 | 上游 api_key 加密存储：主密钥来自环境变量（如 `GW_MASTER_KEY`）；优先 AES-256-GCM（经 OpenSSL FFI）；若暂不可用则降级为 0600 权限文件并在启动时**显式告警** | P0 |
+| FR-10.2 | 上游 api_key **加密存储**在状态目录（`secrets.json`，AES-256-GCM，密钥文件 `secrets.key` 分离存放，均 0600）；配置文件只写密钥**名字**（`sources[].api_key`，一个源一把，D24）；页面只显示掩码；**不再从环境变量读取**（D23）。旧配置的 `api_key_env` 变量名会被当作密钥名，首次启动把值搬进加密库 | P0 |
 | FR-10.3 | 日志脱敏：`Authorization`、`x-api-key`、`api_key` 字段一律掩码；请求/响应正文默认不落盘（可配置开关，默认关） | P0 |
 | FR-10.4 | SSRF 防护：源 `base_url` 默认拒绝私网/回环地址（可配置白名单放行），仅允许 http/https | P0 |
 | FR-10.5 | 入站限制：请求体大小上限、请求超时、单 key 并发上限、全局并发上限（超出返回 429 + `Retry-After`） | P0 |
@@ -333,11 +334,8 @@ OpenRouter 本身提供了 `openrouter/free` 这种"随机挑一个免费模型"
   "name": "OpenRouter 主账号",
   "type": "openrouter",
   "base_url": "https://openrouter.ai/api",
-  "api_keys": [
-    { "id": "k1", "masked": "sk-or-…9f2c", "secret_ref": "enc:v1:...", "state": "active",
-      "last_error": null, "cooldown_until": null }
-  ],
-  "extra_headers": { "HTTP-Referer": "https://example.com", "X-Title": "llm-api-gateway" },
+  "api_key": "openrouter",
+  "extra_headers": { "HTTP-Referer": "https://example.com", "X-Title": "llm-freepool" },
   "enabled": true,
   "weight": 1.0,
   "timeout_ms": 60000,
@@ -486,7 +484,7 @@ POST   /admin/api/login              POST /admin/api/logout
 
 **结论：Go 1.27（单进程、单二进制、零第三方依赖）。**
 
-**为什么放弃 Mojo**（完整调研留痕见 §14 附录 A）：本项目的需求剖面是纯 IO 编排——HTTP 服务端+客户端、TLS、SSE 流式反代、定时任务、JSON、静态页面托管——而这恰是 Mojo 生态最薄弱处：Mojo 1.0 stdlib **没有**网络/HTTP/JSON/TLS（`std.net` 不存在），`async` 能解析但未完成，线程需 FFI；唯一可用的全栈网络库 flare 需要 pixi + conda 编译 C 依赖；同类库 lightbug_http 已于 2026-05 归档。Mojo 的优势区间（GPU 内核、数值计算、MAX 推理）与本项目无关。
+**为什么是 Go**：本项目的需求剖面是纯 IO 编排——HTTP 服务端+客户端、TLS、SSE 流式反代、定时任务、JSON、静态页面托管。Go 的 stdlib 把这些全部覆盖（`net/http`、`crypto/tls`、`http.Flusher`、`encoding/json`、`go:embed`），静态链接产出单二进制（NFR-5），并发模型天然适配流式转发（NFR-1），且零第三方依赖（D10）。
 
 **语言对比（对照本项目需求剖面）**：
 
@@ -511,7 +509,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | G3 服务端 + SSE 流式透传不缓冲 | ✅ mock 400ms/块 → 观测间隔 403/399/403ms；另有确定性 gated 测试 |
 | G4 后台周期任务不阻塞请求路径 | ✅ 5s 间隔任务按期执行；`Start()` <100ms 返回；任务不自我并发 |
 
-**被否决的方案**：① 全 Mojo + flare（生态风险高，需放弃 uv 改用 pixi + conda FFI 构建）；② Python + Mojo 核心（Mojo 成分被稀释，收益不明）；③ 二开 new-api / LiteLLM（AGPL 或许可受限，且**均未做「免费模型自动发现 + 最新优先」**这一核心差异化）。
+**被否决的方案**：二开 new-api / LiteLLM（AGPL 或许可受限，且**均未做「免费模型自动发现 + 最新优先」**这一核心差异化）。
 
 ### 8.2 其它决策
 
@@ -519,7 +517,7 @@ POST   /admin/api/login              POST /admin/api/logout
 |---|---|---|---|
 | D2 | 协议翻译策略 | **原生直通优先，翻译兜底** | OpenRouter 同时提供 OpenAI 与 Anthropic 两种协议入口，直通可零损耗 |
 | D3 | 免费判定实现 | **规则引擎（R1–R7）**，不用 LLM 推测 | 可解释、可测试、可配置；OpenRouter 上实测命中 R1/R2，R4 默认关闭。R6 用于目录无价格的源（ModelScope：35 条目录 → 33 条 chat → 全部 R6），R7 用于剔除混入的非 chat 条目 |
-| D8 | 虚拟模型如何暴露给客户端 | **`/v1/models` 与路由共用同一份词表（`router.VirtualModels()` / `IsVirtual`），虚拟名置顶、`created=0`、`owned_by=gateway`、带 description** | Agent 客户端（Cline/各类 SDK）只能从 `/v1/models` 里选模型，网关接受却不列出的名字等于不存在。两份词表会漂移，而漂移的症状是"客户端坏了"——两处必须同源。`created=0` 表示"非目录条目、无发布日期"，不伪造时间戳把策略排到所有真实模型之上；不受 scope 过滤是因为 scope 描述的是池，而虚拟名是网关的属性 |
+| D8 | 虚拟模型如何暴露给客户端 | **`/v1/models` 与路由共用同一份词表（`router.DefaultPolicyName` + `config.Policies`，经 `Router.Policies()` 读出），策略名置顶、`created=0`、`owned_by=gateway`、带 description** | Agent 客户端（Cline/各类 SDK）只能从 `/v1/models` 里选模型，网关接受却不列出的名字等于不存在。两份词表会漂移，而漂移的症状是"客户端坏了"——两处必须同源。`created=0` 表示"非目录条目、无发布日期"，不伪造时间戳把策略排到所有真实模型之上；不受 scope 过滤是因为 scope 描述的是池，而策略名是网关的属性。`auto` 即使没出现在 `policies[]` 里也必须被列出并可用（省略 `model` 会落到它） |
 | D7 | 多源目录形状差异 | **按源类型选可插拔 `catalog.Provider`**（`catalog.KindForType`），能力按需实现 | 抓取路径仍然是单一入口（`discoverSource`），新源接入只加适配器与配置，不动探测与路由；L1 端点统计与配额自检是可选能力，缺失时自动降级（不把 404 记成探测失败）。见 `docs/SOURCES.md` |
 | D4 | 存储 | **JSON 文件 + JSONL 日志**（原子写 + 备份轮转），SQLite 延后 | 单进程规模够用，免 CGO/依赖 |
 | D5 | "最新优先"落点 | 作为**默认策略**而非唯一规则；新模型必须通过探测才可路由 | 避免最新但不可用的模型拖垮服务质量 |
@@ -528,6 +526,10 @@ POST   /admin/api/login              POST /admin/api/logout
 | D8 | 出站 HTTP 客户端 | 自建 `http.Client`：**不设整体 Timeout**，只设连接/TLS/响应头等分阶段上界 | 整体超时会截断 SSE 流（NFR-1） |
 | D9 | 重试边界 | **仅首字节写入前可重试**；已开始输出后只记录并终止 | 流式响应无法回滚（FR-5.6） |
 | D10 | 依赖策略 | 优先 stdlib；引入第三方需有明确不可替代理由 | 供应链与长期可维护性 |
+| D21 | Responses API 的实现方式 | **只做出站翻译（Responses → Chat Completions），不做上游原生直通**；不支持的能力一律显式 `400`，不静默忽略 | 上游没有可用的原生 Responses：OpenRouter 的实现是**无状态**的，显式 `store:true` 与非空 `previous_response_id` 直接 400，且它的流式事件名（`response.content_part.delta`、`response.done`）与 OpenAI 标准不一致，官方 SDK 按标准事件解析会失败。直通要新增 `responses` 协议声明、配置校验与控制台下拉，还要为每个模型判断"是否真的支持"，收益远小于成本。翻译路径复用现成的抓取→探测→路由→计费→故障转移，源侧零改动。代价：翻译路径无法像 chat 直通那样原样转发未知字段，因此这类字段改为"接受但丢弃并记日志"，并在 FR-6.11 里逐项写明 |
+| D22 | `/v1/models` 是否列出真实模型 | **只列路由策略名，不列真实模型**；`?scope=` 接受但忽略；原始池走管理面 `GET /admin/api/models` 与 `freepool pool` CLI | 列出真实模型等于把"点名某个上游模型"的能力交给客户端，绕过了网关存在的理由——默认路由到最新可用免费模型。策略名已经覆盖了"我要什么能力"的表达（`auto`、`vision`、自定义策略），而具体模型是网关的运行时决定。隐藏不等于禁止：请求里直接写真实模型名仍然可路由（便于排障），只是不再被"推荐"。代价：客户端无法从列表里发现某个具体模型是否存在，排障要看管理面；这是有意的取舍 |
+| D23 | 上游密钥的存放方式 | **加密存放在 `<state_dir>/secrets.json`，密钥文件 `secrets.key` 与之分离（均 0600）**；`config.json` 只写密钥**名字**（`sources[].api_key`，一个源一把，D24）；页面只显示掩码；不再从环境变量读取 | 环境变量由启动者掌握：改一个 key 要改 `/etc/.../env` 并重启，CLI 完全无法读写，运维必须知道部署的密钥布局。放进状态目录后，控制台、CLI、服务看到的是同一份数据。加密而不是明文：状态目录会被打包、备份、scp 出去排障，明文 JSON 会让"我复制一份状态看看"变成"我泄露了所有上游密钥"；密钥文件单独存放，复制走的状态目录没有它就解不开。这不是口令派生方案——没有口令可丢，它防的是误拷贝，不是 root 入侵（root 两个文件都能读，权限也拦不住）。旧的 `api_key_env` 写法仍然能加载：变量名会被当作密钥名，首次启动时把值搬进加密库 |
+| D24 | 一个抓取源对应几把 api_key | **一把**；`sources[].api_key` 是单值，新增源时 `id` **必填**并同时指定密钥 | 多账号绕配额是另一个功能，原来的"名字列表"让控制台要求运维给每个名字起一个他并不需要的名字。单值让配置、控制台、CLI 三处的形状一致：一个源、一个 id、一个密钥。代价：同一站点要用多账号只能建成多个源（各自有独立 id 与池条目），这本来也是更清晰的模型 |
 
 ---
 
@@ -541,7 +543,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | **M3 流式 + Anthropic 兼容** ✅ 2026-09-21 | FR-6.2/6.3/6.5/6.6/6.7/6.8（Anthropic 入口、字段与 SSE 双向映射、错误信封）、FR-6.4（协议直通优先） | ✅ 完成：`POST /v1/messages` 与 OpenAI 入口并存；协议直通优先，必要时双向翻译（含工具调用与 SSE 事件）；官方 `anthropic` SDK 四项冒烟通过；演示脚本同时展示两条路径。证据见 `docs/tech-spike.md` §8 |
 | **M4 调度 + 管理 API + Web** ✅ 核心交付 | FR-7、FR-8、FR-9、FR-10、FR-11、内部管理面与控制台、网关自身鉴权、指标与路由追溯、SDK 冒烟（Anthropic 原生直通） | ✅ 完成核心：多源配置持久化、探测预算与逆退、状态机、熔断、请求统计回写、协议直通、管理面基础、控制台登录与静态资产、官方 Anthropic SDK 测试通过。未做完的部分：完整 CSS 细节、所有表格的筛选/分页、完整监控图表面板、任务运行历史完整呈现。
 | 证据参考 | `docs/tech-spike.md` §8（协议直通与映射证据）、`scripts/demo.sh`（第 13/14 步）、`scripts/sdk-smoke-anthropic.py`（Anthropic SDK 冒烟 4/4 PASS）、`internal/auth/keys_test.go`（鉴权 7 用例）、`internal/router/router_test.go`（打分与熔断 12 用例）、`internal/admin/admin_test.go`（管理面基础 3 用例） |
-| **M5 观测 + 打包 + 验收** ✅ 2026-09-22 | FR-11、FR-12、NFR 达标验证、Docker/systemd、配置预检、验收自动化 | ✅ 完成：容器镜像（37.3MB，非 root + 健康检查 + 卷持久化）、compose 编排、systemd 单元与安装脚本、`gateway check-config` 预检、`cmd/loadgen` 压测（非流式附加开销 p50 **+0.5ms**、流式 TTFT 附加 **+0.4ms**、100 并发流 4316 req/s 零错误）、AT-1~AT-14 **14/14 通过**。详见 `docs/M5.md` |
+| **M5 观测 + 打包 + 验收** ✅ 2026-09-22 | FR-11、FR-12、NFR 达标验证、Docker/systemd、配置预检、验收自动化 | ✅ 完成：容器镜像（37.3MB，非 root + 健康检查 + 卷持久化）、compose 编排、systemd 单元与安装脚本、`freepool check-config` 预检、`cmd/loadgen` 压测（非流式附加开销 p50 **+0.5ms**、流式 TTFT 附加 **+0.4ms**、100 并发流 4316 req/s 零错误）、AT-1~AT-14 **14/14 通过**。详见 `docs/M5.md` |
 
 ---
 
@@ -583,6 +585,7 @@ POST   /admin/api/login              POST /admin/api/logout
 | AT-16 | 请求一个池中不存在的名字 | `404 unknown_model`，`param` 回显该名字；**不再是 200 + 别的模型** |
 | AT-17 | 请求 `free` / `free:newest` | `503 model_name_removed` 且 `replacement="auto"` |
 | AT-18 | 请求一个存在但不支持本次所需能力的模型 | `400 model_lacks_capability`，`missing` 列出缺项；去掉该能力要求后同一模型正常 200 |
+| AT-19 | `POST /v1/responses`：非流式、流式、函数调用、不支持能力 | 非流式返回完整 `response` 对象与 `usage`；流式事件顺序为 `created`→…→`completed` 且 `sequence_number` 递增；工具调用产生 `function_call` 输出项；`previous_response_id` 等返回 `400 unsupported_previous_response_id` |
 
 ---
 
@@ -593,42 +596,14 @@ POST   /admin/api/login              POST /admin/api/logout
 | Q1 | 是否允许"免费优先、付费兜底"？（若允许，需要用户自备付费 key 与预算上限） | 影响路由策略与池分类 |
 | Q2 | 是否需要 embeddings / 图像 / 语音端点？ | 影响协议层范围 |
 | Q3 | 是否需要多用户（各自独立的网关 key 与配额）？ | 影响鉴权与限额设计（FR-10） |
-| Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-api-gateway.service`+`deploy/install.sh`（systemd 支持开机自启） |
-| Q5 | ~~D1 是否接受从 uv 切换到 pixi（方案 A）~~ | ✅ **已解决**：改用 **Go 1.27**（§8.1），Mojo 项目已移除 |
-| Q6 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
-| Q7 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |
-| Q8 | 探测预算默认值是否按"50 请求/日"账号设定（即 L2 每日 ≤10）？ | 影响 FR-3.2 默认参数 |
+| Q4 | ~~部署形态：本地单机 / Docker / systemd？~~ | ✅ **已解决**：三种都提供 —— 前台 `make serve`、`Dockerfile`+`docker-compose.yml`、`deploy/llm-freepool.service`+`deploy/install.sh`（systemd 支持开机自启） |
+| Q5 | 主要客户端清单（Claude Code / Cline / Continue / 自研）？用于确定兼容优先级 | 影响 FR-6 的实现顺序与字段覆盖 |
+| Q6 | 是否接受"网关自身不存储对话内容"？ | 影响调试能力（排障时无法回看请求体） |
+| Q7 | 探测预算默认值是否按"50 请求/日"账号设定（即 L2 每日 ≤10）？ | 影响 FR-3.2 默认参数 |
 
 ---
 
-## 13. 附录 A：Mojo 生态调研（决策留痕）
-
-> 本节记录 2026-09-19 的调研结果，用于解释 §8.1 “为什么放弃 Mojo”。技术上已不再约束本项目，仅作决策证明保留。
-
-| 能力 | Mojo 1.0 stdlib | 结论 |
-|---|---|---|
-| TCP/UDP socket、DNS、TLS | ❌ 无（`std.net` 不存在，仅有 `std.subprocess` 等；socket 仍是 roadmap 提案） | 必须依赖第三方库或 C FFI |
-| HTTP 服务端 / 客户端 / SSE | ❌ 无 | 同上 |
-| JSON 解析 | ❌ 无 | 需第三方库 |
-| 定时器 | ⚠️ 有 `std.time.sleep`/`global_perf_counter_ns`；无 stdlib 定时器 | 需自建循环或依赖库 |
-| 线程 / async | ⚠️ `async def`/`await` 能解析但未完成，勿用；线程需 FFI | 后台任务需特殊处理 |
-
-**当时评估的候选库**：
-
-| 库 | 作用 | 状态 | 与 Mojo 1.0 稳定版兼容 | 备注 |
-|---|---|---|---|---|
-| flare | 全栈网络：HTTP/1.1+2+3 服务端与客户端、TLS、SSE、流式代理面、连接池、重试、Prometheus 指标、TestClient | 活跃（v0.10.0） | ✅ `mojo >=1.0.0,<2.0.0` | 需 **pixi**（conda 依赖 OpenSSL/zlib/brotli + 激活期编译 FFI 包装）；客户端流式下载 ALPN 固定 http/1.1 |
-| floki | HTTP 客户端（libcurl） | 活跃（v0.4.0） | ✅ `mojo >=1.0.0,<1.1.0` | 需 libcurl C shim（`curl_wrapper`），仅客户端 |
-| EmberJson | JSON 库（纯 Mojo） | 活跃 | 未验证 | — |
-| lightbug_http | HTTP 框架 | ❌ **已于 2026-05-12 归档** | 不建议采用 | README 指向 flare/floki/EmberJson |
-
-**当时的 M0 门槛（四项）与结局**：前两项（工具链跑通、真实目录抓取）与第三项（SSE 转发）在 Go 下均轻松达成；第四项（后台任务）在 Mojo 下需依赖反应堆定时器/子进程/pthread FFI，而 Go 下即 `goroutine + ticker`。该差异是本次语言切换的直接依据。
-
-> 附注：Mojo/MAX 在 **GPU 内核与推理服务** 场景仍然是对的选择（工作区已无 Mojo 技能；若后续项目需要推理，可作为独立项目重新引入）。若后续需要本地推理或自定义 kernel，Mojo 仍可作为独立项目重新引入。
-
----
-
-## 14. 参考资料
+## 13. 参考资料
 
 - OpenRouter Models API（目录、`pricing`、免费变体）：<https://openrouter.ai/docs/guides/overview/models>
 - OpenRouter 模型变体与 `:free` 语义：<https://openrouter.ai/docs/guides/routing/model-variants/overview>
@@ -636,13 +611,6 @@ POST   /admin/api/login              POST /admin/api/logout
 - OpenRouter 速率与额度限制（免费档 20/分、50/日；充值 >$10 后 1000/日；`429`/`402` 处理）：<https://openrouter.ai/docs/api_reference/limits>
 - Anthropic Messages API 与流式事件：<https://platform.claude.com/docs/en/build-with-claude/streaming>
 - OpenAI Chat Completions 与 SSE 流式：<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/>
-- Mojo 模块与包：<https://mojolang.org/docs/manual/packages.md>
-- Mojo C FFI：<https://mojolang.org/docs/manual/c-ffi/>
-- flare（Mojo 全栈网络库，能力清单）：<https://github.com/ehsanmok/flare> · `docs/features.md`
-- floki（Mojo HTTP 客户端）：<https://github.com/thatstoasty/floki>
-- lightbug_http（**已归档**，替代关系说明）：<https://github.com/Lightbug-HQ/lightbug_http>
-- EmberJson（纯 Mojo JSON）：<https://github.com/bgreni/EmberJson>
-- flare（Mojo 全栈网络库）：<https://github.com/ehsanmok/flare>
 - Go 1.27 版本下载（官方 tarball）：<https://go.dev/dl/>
 - Go `net/http` 与 `httputil.ReverseProxy`（流式反代参考）：<https://pkg.go.dev/net/http/httputil>
 - new-api（Go 网关，架构参考）：<https://github.com/Calcium-Ion/new-api>

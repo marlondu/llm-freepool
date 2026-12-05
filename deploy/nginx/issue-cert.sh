@@ -62,8 +62,8 @@ echo "==> acme webroot"
 install -d -m 0755 "$ACME_ROOT/.well-known/acme-challenge"
 
 echo "==> bootstrap config (HTTP only, so http-01 can be answered)"
-install -m 0644 "$SRC/bootstrap.conf" "$NGINX_AVAIL/llm-api-gateway.conf"
-ln -sf "$NGINX_AVAIL/llm-api-gateway.conf" "$NGINX_ENABLED/llm-api-gateway.conf"
+install -m 0644 "$SRC/bootstrap.conf" "$NGINX_AVAIL/llm-freepool.conf"
+ln -sf "$NGINX_AVAIL/llm-freepool.conf" "$NGINX_ENABLED/llm-freepool.conf"
 rm -f "$NGINX_ENABLED/default"
 nginx -t
 systemctl reload nginx
@@ -101,7 +101,7 @@ echo "==> live config"
 # plain HTTP on purpose. The block needed to enable TLS lives in
 # tls-server-block.conf, so enabling it is a copy-paste rather than a rebuild, and
 # the ACME challenge location stays in place either way so renewal keeps working.
-install -m 0644 "$SRC/llm-api-gateway.conf" "$NGINX_AVAIL/llm-api-gateway.conf"
+install -m 0644 "$SRC/llm-freepool.conf" "$NGINX_AVAIL/llm-freepool.conf"
 nginx -t
 systemctl reload nginx
 
@@ -111,7 +111,7 @@ echo "  serving    http://<ip>/v1   (HTTP only, no TLS)"
 echo "  certificate on disk: /etc/letsencrypt/live/$IP/  (valid 6 days, not in use)"
 echo
 echo "to enable TLS (see tls-server-block.conf):"
-echo "  1. append its server{} block to $NGINX_AVAIL/llm-api-gateway.conf"
+echo "  1. append its server{} block to $NGINX_AVAIL/llm-freepool.conf"
 echo "  2. make the :80 server redirect instead of proxying:"
 echo "       location / { return 301 https://\$host\$request_uri; }"
 echo "  then: sudo nginx -t && sudo systemctl reload nginx"

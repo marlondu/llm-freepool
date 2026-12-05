@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/anthropic"
+	"llm-freepool/internal/anthropic"
 )
 
 func TestRequestToOpenAIBasics(t *testing.T) {

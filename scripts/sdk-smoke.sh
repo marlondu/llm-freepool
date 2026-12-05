@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run both official SDK smoke tests against a running gateway (AT-4/AT-5).
+# Run the official SDK smoke tests against a running gateway
+# (AT-4/AT-5, plus the Responses endpoint from FR-6.11).
 #
 #   GATEWAY_URL=http://127.0.0.1:8787 GW_ADMIN_TOKEN=... ./scripts/sdk-smoke.sh
 #
@@ -35,6 +36,10 @@ fi
 
 echo "=== OpenAI SDK against $GATEWAY_URL/v1 ==="
 GATEWAY_URL="$GATEWAY_URL/v1" .venv-smoke/bin/python scripts/sdk-smoke.py
+
+echo
+echo "=== Responses SDK against $GATEWAY_URL/v1 ==="
+GATEWAY_URL="$GATEWAY_URL/v1" .venv-smoke/bin/python scripts/sdk-smoke-responses.py
 
 echo
 echo "=== Anthropic SDK against $GATEWAY_URL ==="

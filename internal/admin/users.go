@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"llm-api-gateway/internal/account"
+	"llm-freepool/internal/account"
 )
 
 // User management (FR-14.9). Every route here is CapManageUser, which only

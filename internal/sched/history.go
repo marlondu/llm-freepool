@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"llm-api-gateway/internal/journal"
+	"llm-freepool/internal/journal"
 )
 
 // HistoryFileName is the job run history log inside the state directory.

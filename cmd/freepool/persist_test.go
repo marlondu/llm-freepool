@@ -7,10 +7,10 @@ import (
 	"os"
 	"testing"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/state"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/state"
 )
 
 // failingPoolStore fails every write, which is what an unwritable state directory

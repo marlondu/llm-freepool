@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Post-install verification for llm-api-gateway.
+# Post-install verification for llm-freepool.
 #
 #   sudo ./deploy/verify.sh
 #
 # Why this script exists: the systemd unit reads secrets from
-# /etc/llm-api-gateway/env, but a shell invocation of the CLI does not. Running
+# /etc/llm-freepool/env, but a shell invocation of the CLI does not. Running
 # `check-config` by hand after an install therefore reports "no credential is
 # set" and "GW_ADMIN_TOKEN is unset" even when the service is fully configured —
 # a false alarm that sends an operator chasing a problem that does not exist.
@@ -16,12 +16,12 @@
 
 set -euo pipefail
 
-PREFIX=${PREFIX:-/opt/llm-api-gateway}
-CONF=${CONF:-/var/lib/llm-api-gateway/config.json}
-STATE=${STATE:-/var/lib/llm-api-gateway}
-ENVF=${ENVF:-/etc/llm-api-gateway/env}
-UNIT=${UNIT:-llm-api-gateway.service}
-BIN="$PREFIX/bin/gateway"
+PREFIX=${PREFIX:-/opt/llm-freepool}
+CONF=${CONF:-/var/lib/llm-freepool/config.json}
+STATE=${STATE:-/var/lib/llm-freepool}
+ENVF=${ENVF:-/etc/llm-freepool/env}
+UNIT=${UNIT:-llm-freepool.service}
+BIN="$PREFIX/bin/freepool"
 PORT=${PORT:-8787}
 BASE="http://127.0.0.1:$PORT"
 
@@ -61,13 +61,30 @@ fi
 
 echo
 echo "== configuration =="
-if out=$(sudo -u llm-gateway env ${OPENROUTER_API_KEY:+OPENROUTER_API_KEY="$OPENROUTER_API_KEY"} \
-    ${GW_ADMIN_TOKEN:+GW_ADMIN_TOKEN="$GW_ADMIN_TOKEN"} \
+if out=$(sudo -u llm-freepool env ${GW_ADMIN_TOKEN:+GW_ADMIN_TOKEN="$GW_ADMIN_TOKEN"} \
     "$BIN" check-config -config "$CONF" -state-dir "$STATE" 2>&1 | grep -v '^time='); then
   pass "check-config" "$(printf '%s' "$out" | tail -1)"
   printf '%s\n' "$out" | grep -E '^(WARN|FAIL)' | sed 's/^/     /' || true
 else
   bad "check-config" "see output above"
+fi
+
+echo "== upstream credential store =="
+if sudo -u llm-freepool test -f "$STATE/secrets.json"; then
+  if sudo -u llm-freepool test -f "$STATE/secrets.key"; then
+    pass "secret store" "secrets.json + secrets.key present"
+  else
+    bad "secret store" "secrets.json exists but secrets.key is missing; credentials cannot be decrypted"
+  fi
+  # The store must never be group/world readable.
+  mode=$(sudo stat -c '%a' "$STATE/secrets.json" 2>/dev/null || sudo stat -f '%Lp' "$STATE/secrets.json")
+  if [[ "$mode" == "600" ]]; then
+    pass "secret perms" "secrets.json is 0600"
+  else
+    bad "secret perms" "secrets.json is $mode, want 600"
+  fi
+else
+  bad "secret store" "no secrets.json; sources with credentials will report missing"
 fi
 
 echo
@@ -170,12 +187,12 @@ echo "== config persistence =="
 # silently — every console edit then fails with "read-only file system" — so
 # check it here instead of discovering it from a failed save.
 confdir=$(dirname "$CONF")
-if sudo -u llm-gateway test -w "$confdir" 2>/dev/null; then
+if sudo -u llm-freepool test -w "$confdir" 2>/dev/null; then
   pass "config dir writable" "$confdir (console edits will persist)"
 else
   bad "config dir writable" "$confdir is not writable by the service user: console config edits will fail"
 fi
-if sudo -u llm-gateway test -w "$CONF" 2>/dev/null; then
+if sudo -u llm-freepool test -w "$CONF" 2>/dev/null; then
   pass "config writable" "$CONF"
 else
   note "config writable" "$CONF not directly writable; atomic replace relies on the directory instead"
@@ -183,7 +200,7 @@ fi
 # And the mirror-image invariant: the secrets directory must NOT be writable by
 # the service, or a compromised process could rewrite the upstream key.
 secretsdir=$(dirname "$ENVF")
-if sudo -u llm-gateway test -w "$secretsdir" 2>/dev/null; then
+if sudo -u llm-freepool test -w "$secretsdir" 2>/dev/null; then
   bad "secrets read-only" "$secretsdir is writable by the service user: it could replace $ENVF"
 else
   pass "secrets read-only" "$secretsdir is not writable by the service user"
@@ -238,7 +255,7 @@ if command -v nginx >/dev/null && systemctl is-active --quiet nginx; then
   if [[ -z "$PUBIP" ]]; then
     bad "public address" "could not determine it; re-run with PUBIP=<address>"
   else
-    siteconf=/etc/nginx/sites-available/llm-api-gateway.conf
+    siteconf=/etc/nginx/sites-available/llm-freepool.conf
     tls_on=no
     grep -qE '^\s*listen .*443' "$siteconf" 2>/dev/null && tls_on=yes
 
@@ -427,7 +444,7 @@ echo "== accounts =="
 if [[ ! -e "$STATE/users.json" ]]; then
   bad "accounts" "users.json is absent; the account system never initialised"
   accounts_reportable=0
-elif ! accounts_tsv=$(sudo -u llm-gateway "$BIN" accounts -config "$CONF" \
+elif ! accounts_tsv=$(sudo -u llm-freepool "$BIN" accounts -config "$CONF" \
     -state-dir "$STATE" -tsv 2>&1 |
       awk -F'\t' 'NF == 2 && $1 ~ /^[a-z_]+$/ { print $1 "\t" $2 }'); then
   # awk keeps only "key<TAB>value" lines, so a log line or an error on stderr cannot be
@@ -496,11 +513,11 @@ fi
 # and that no credential-looking value has been written into it. The second check
 # reads the file an operator would read, so it fails on the real artefact.
 if [[ -e "$STATE/events.jsonl" ]]; then
-  if sudo -u llm-gateway test -w "$STATE/events.jsonl" 2>/dev/null \
+  if sudo -u llm-freepool test -w "$STATE/events.jsonl" 2>/dev/null \
      || [[ -w "$STATE/events.jsonl" ]]; then
     pass "events writable" "the service can append to the audit stream"
   else
-    bad "events writable" "$STATE/events.jsonl is not writable by llm-gateway: every management write will log 'audit append failed'"
+    bad "events writable" "$STATE/events.jsonl is not writable by llm-freepool: every management write will log 'audit append failed'"
   fi
   if grep -qE '"(body|secret|password|token_value|api_key)"' "$STATE"/events*.jsonl 2>/dev/null; then
     bad "events no secrets" "a body/credential-shaped field appears in the audit stream (FR-10.3)"
@@ -512,7 +529,7 @@ fi
 # operator reads: an empty history and a history nobody is writing both look like
 # "nothing failed", so the store has to be shown as live.
 if [[ -e "$STATE/tasks.jsonl" ]]; then
-  if sudo -u llm-gateway test -w "$STATE/tasks.jsonl" 2>/dev/null \
+  if sudo -u llm-freepool test -w "$STATE/tasks.jsonl" 2>/dev/null \
      || [[ -w "$STATE/tasks.jsonl" ]]; then
     # grep -c exits 1 on zero matches ("no failures recorded" is the normal
     # healthy state); under set -o pipefail that would kill the script, so ignore
@@ -521,17 +538,17 @@ if [[ -e "$STATE/tasks.jsonl" ]]; then
       | awk -F: '{s+=$NF} END {print s+0}')
     pass "tasks writable" "$failed recorded failure(s) so far; the service can append"
   else
-    bad "tasks writable" "$STATE/tasks.jsonl is not writable by llm-gateway: job failures will not be recorded"
+    bad "tasks writable" "$STATE/tasks.jsonl is not writable by llm-freepool: job failures will not be recorded"
   fi
 fi
 # The request trace (FR-13.4). The same two properties as the audit stream, plus
 # the one that matters most for a trace: no request or response content on disk.
 if [[ -e "$STATE/requests.jsonl" ]]; then
-  if sudo -u llm-gateway test -w "$STATE/requests.jsonl" 2>/dev/null \
+  if sudo -u llm-freepool test -w "$STATE/requests.jsonl" 2>/dev/null \
      || [[ -w "$STATE/requests.jsonl" ]]; then
     pass "trace writable" "the service can append to the request trace"
   else
-    bad "trace writable" "$STATE/requests.jsonl is not writable by llm-gateway: requests will be served but never traced"
+    bad "trace writable" "$STATE/requests.jsonl is not writable by llm-freepool: requests will be served but never traced"
   fi
   if grep -qE '"(body|messages|prompt|content|request|response|headers|authorization)"' \
        "$STATE"/requests*.jsonl 2>/dev/null; then
@@ -549,7 +566,7 @@ fi
 
 echo
 echo "== listening sockets =="
-ss -ltnp 2>/dev/null | grep -E "gateway|:$PORT" | sed 's/^/     /' || note "ss" "unavailable"
+ss -ltnp 2>/dev/null | grep -E "freepool|:$PORT" | sed 's/^/     /' || note "ss" "unavailable"
 
 echo
 if [[ $fail -eq 0 ]]; then

@@ -9,7 +9,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"llm-api-gateway/internal/account"
+	"llm-freepool/internal/account"
 )
 
 // cmdAccounts prints the account directory's state (FR-14.8, T15).

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/upstream"
 )
 
 // gatedUpstream is a mock relay that emits its first SSE chunk immediately and
@@ -79,6 +79,10 @@ type testServerOptions struct {
 	entries     []pool.Entry
 	// strict keeps unverified entries out of routing (the production default).
 	strict bool
+	// policies are the named routing policies. Empty means the synthesised
+	// default policy only, which is what a config without a `policies` array
+	// produces.
+	policies []router.Policy
 }
 
 func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
@@ -95,6 +99,7 @@ func newTestServer(t *testing.T, opts testServerOptions) (*Server, *pool.Pool) {
 		Pool:              p,
 		Weights:           router.DefaultWeights(),
 		IncludeUnverified: !opts.strict,
+		Policies:          opts.policies,
 	})
 	srv := &Server{
 		Router:       rt,
@@ -286,12 +291,37 @@ func TestNoModelInPool(t *testing.T) {
 	}
 }
 
+// TestModelListHidesRealModels is the point of the change: a client must not be
+// able to pin a specific upstream model through /v1/models. Only the routing
+// policies are advertised, whatever the pool holds and whatever scope asks for.
+func TestModelListHidesRealModels(t *testing.T) {
+	srv, _ := newTestServer(t, testServerOptions{
+		upstreamURL: "http://127.0.0.1:1",
+		strict:      true,
+		entries: []pool.Entry{
+			entry("mock/ready:free", 2000, true, pool.StateAvailable),
+			entry("mock/pending:free", 3000, true, pool.StateCandidate),
+		},
+	})
+	public := httptest.NewServer(srv.Routes())
+	defer public.Close()
+
+	for _, query := range []string{"", "?scope=all", "?scope=available"} {
+		list := fetchModels(t, public, query)
+		if real := realModelIDs(list); len(real) != 0 {
+			t.Fatalf("query %q leaked catalog models = %v, want none", query, real)
+		}
+		if got := policyEntries(t, list); len(got) == 0 {
+			t.Fatalf("query %q: no policy listed", query)
+		}
+	}
+}
+
 // TestModelListOnlyExposesRoutableModels covers FR-4.6.
 //
-// The list also carries the built-in virtual models (auto, free, free:newest),
-// which are routing policies rather than pool entries. This test is about the
-// catalog half of the list, so it compares only the real entries — see
-// virtual_models_test.go for the policy half.
+// The list carries the routing policies (auto and any named policy), which are
+// not pool entries. Real catalog entries are not advertised at all (D22), so
+// this test pins the policy half and the absence of the catalog half.
 func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	srv, _ := newTestServer(t, testServerOptions{
 		upstreamURL: "http://127.0.0.1:1",
@@ -304,40 +334,25 @@ func TestModelListOnlyExposesRoutableModels(t *testing.T) {
 	public := httptest.NewServer(srv.Routes())
 	defer public.Close()
 
-	resp, err := http.Get(public.URL + "/v1/models")
-	if err != nil {
-		t.Fatalf("get: %v", err)
+	list := fetchModels(t, public, "")
+	if real := realModelIDs(list); len(real) != 0 {
+		t.Fatalf("catalog models = %v, want none: /v1/models advertises policies only", real)
 	}
-	defer resp.Body.Close()
-
-	var list modelList
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if real := realModelIDs(list); len(real) != 1 || real[0] != "mock/ready:free" {
-		t.Fatalf("catalog models = %v, want only mock/ready:free", real)
-	}
-
-	// ?scope=all exposes the raw pool for operators.
-	resp2, err := http.Get(public.URL + "/v1/models?scope=all")
-	if err != nil {
-		t.Fatalf("get scope=all: %v", err)
-	}
-	defer resp2.Body.Close()
-	var all modelList
-	if err := json.NewDecoder(resp2.Body).Decode(&all); err != nil {
-		t.Fatalf("decode scope=all: %v", err)
-	}
-	if real := realModelIDs(all); len(real) != 2 {
-		t.Fatalf("scope=all catalog models = %v, want 2", real)
+	// The caller can still name a real model directly; hiding it from the list
+	// is an advertisement choice, not a routing restriction.
+	if cands, err := srv.Router.Candidates(router.Requirements{}, "mock/ready:free"); err != nil || len(cands) == 0 {
+		t.Fatalf("a hidden model must stay routable when named (err=%v)", err)
 	}
 }
 
-// realModelIDs returns the ids of catalog entries, skipping the virtual models.
+// realModelIDs returns the ids of catalog entries, skipping the routing policies,
+// which the list carries first. `owned_by` is the marker: the gateway sets it on
+// policies only, so this stays correct when a policy is named after a source's
+// model.
 func realModelIDs(l modelList) []string {
 	out := make([]string, 0, len(l.Data))
 	for _, e := range l.Data {
-		if router.IsVirtual(e.ID) {
+		if e.OwnedBy == virtualModelOwner {
 			continue
 		}
 		out = append(out, e.ID)

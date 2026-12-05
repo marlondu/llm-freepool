@@ -27,8 +27,8 @@ func fileOwner(t *testing.T, path string) (uid, gid int) {
 // TestSaveAdoptsStateDirectoryOwner reproduces the failure seen on a real
 // deployment and pins the fix.
 //
-// Setup: the state directory belongs to the service account (llm-gateway), and
-// an operator runs the CLI as root — `sudo gateway keys -action create`. Before
+// Setup: the state directory belongs to the service account (llm-freepool), and
+// an operator runs the CLI as root — `sudo freepool keys -action create`. Before
 // the fix, the CLI's atomic write produced a root-owned keys.json, so the
 // running service could no longer read its own key file, silently fell back to
 // a stale backup, and every client got 401. The state directory's owner must
@@ -50,7 +50,7 @@ func TestSaveAdoptsStateDirectoryOwner(t *testing.T) {
 		t.Fatalf("chown state dir: %v", err)
 	}
 
-	// A root-run CLI writing the state, exactly as `sudo gateway keys create`.
+	// A root-run CLI writing the state, exactly as `sudo freepool keys create`.
 	path := filepath.Join(state, "keys.json")
 	if err := Save(path, payload{N: 1}, DefaultBackups); err != nil {
 		t.Fatalf("Save: %v", err)

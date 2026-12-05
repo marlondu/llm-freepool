@@ -3,7 +3,7 @@ package router
 import (
 	"time"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 // UnavailableKind says why a request for a specific model cannot be served.

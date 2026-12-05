@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -10,12 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/upstream"
 )
 
 // --- sources (FR-8.1) ---
@@ -32,6 +34,17 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0, len(sources))
 	for _, src := range sources {
+		// Never send the credential itself: the console shows a masked form
+		// derived here, so the plaintext stays server-side (FR-10.2).
+		name := src.KeyName()
+		masked := ""
+		present := 0
+		if name != "" && s.Secrets != nil {
+			if value := s.Secrets.Get(name); value != "" {
+				present = 1
+				masked = upstream.Mask(value)
+			}
+		}
 		view := map[string]any{
 			"id":             src.ID,
 			"name":           src.Name,
@@ -43,10 +56,9 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 			"rpm_limit":      src.RPM,
 			"weight":         src.Weight,
 			"extra_headers":  src.ExtraHeaders,
-			"api_key_env":    src.APIKeyEnv,
-			"extra_key_envs": src.ExtraAPIKeyEnvs,
-			"credentials":    len(src.Secrets()),
-			"key_envs":       src.KeyEnvs(),
+			"api_key":        name,
+			"api_key_masked": masked,
+			"credentials":    present,
 			"free_rules":     src.FreeRules,
 			"budget_today":   s.Budget.Used(src.ID, s.clock()),
 			"models":         countModels(s.Pool, src.ID),
@@ -60,19 +72,22 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 }
 
 type sourceRequest struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	Type            string            `json:"type"`
-	BaseURL         string            `json:"base_url"`
-	APIKeyEnv       string            `json:"api_key_env"`
-	ExtraAPIKeyEnvs []string          `json:"extra_api_key_envs"`
-	ExtraHeaders    map[string]string `json:"extra_headers"`
-	Enabled         *bool             `json:"enabled"`
-	RPM             int               `json:"rpm_limit"`
-	Weight          float64           `json:"weight"`
-	Protocols       []string          `json:"protocols"`
-	CountTokens     *bool             `json:"count_tokens"`
-	FreeRules       *config.FreeRules `json:"free_rules"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	BaseURL string `json:"base_url"`
+	// APIKey is the credential name in the encrypted store, and APIKeyValue is
+	// the plaintext on write. Empty value means "leave the stored one alone",
+	// which is what the console sends when the operator edits another field.
+	APIKey       string            `json:"api_key"`
+	APIKeyValue  string            `json:"api_key_value"`
+	ExtraHeaders map[string]string `json:"extra_headers"`
+	Enabled      *bool             `json:"enabled"`
+	RPM          int               `json:"rpm_limit"`
+	Weight       float64           `json:"weight"`
+	Protocols    []string          `json:"protocols"`
+	CountTokens  *bool             `json:"count_tokens"`
+	FreeRules    *config.FreeRules `json:"free_rules"`
 }
 
 func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
@@ -81,58 +96,21 @@ func (s *Server) handleSourceUpsert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
+	// id is mandatory (D24): it names the source in config, the pool, the
+	// request trace and the CLI. Deriving it from the display name made a
+	// rename silently fork the source.
+	if req.ID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_source", "field 'id' is required")
+		return
+	}
 	if req.BaseURL == "" {
 		writeError(w, http.StatusBadRequest, "invalid_source", "base_url is required")
 		return
 	}
-	if req.Type == "" {
-		req.Type = config.TypeOpenAICompat
-	}
-	if req.ID == "" {
-		req.ID = slugify(req.Name)
-	}
-	if req.ID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_source", "either id or name is required")
-		return
-	}
-	if req.Name == "" {
-		req.Name = req.ID
-	}
-
-	err := s.withConfig(func(cfg *config.Config) error {
-		src := config.Source{
-			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeyEnv: req.APIKeyEnv, ExtraAPIKeyEnvs: req.ExtraAPIKeyEnvs,
-			ExtraHeaders: req.ExtraHeaders, RPM: req.RPM, Weight: req.Weight,
-			Protocols: req.Protocols, Enabled: req.Enabled,
-			CountTokens: req.CountTokens != nil && *req.CountTokens,
-		}
-		if req.FreeRules != nil {
-			src.FreeRules = *req.FreeRules
-		}
-		for i := range cfg.Sources {
-			if cfg.Sources[i].ID == req.ID {
-				src.Enabled = req.Enabled
-				if src.Enabled == nil {
-					src.Enabled = cfg.Sources[i].Enabled
-				}
-				if req.CountTokens == nil {
-					src.CountTokens = cfg.Sources[i].CountTokens
-				}
-				cfg.Sources[i] = src
-				return nil
-			}
-		}
-		cfg.Sources = append(cfg.Sources, src)
-		return nil
-	})
-	if err != nil {
+	if err := s.upsertSource(req); err != nil {
 		writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
 		return
 	}
-
-	s.Pool.SetSourceEnabled(req.ID, req.Enabled == nil || *req.Enabled)
-	s.logger().Info("source upserted via admin api", "source", req.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "source": req.ID})
 }
 
@@ -144,25 +122,15 @@ func (s *Server) handleSourceDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
-	removed := 0
-	err := s.withConfig(func(cfg *config.Config) error {
-		for i, src := range cfg.Sources {
-			if src.ID == req.ID {
-				cfg.Sources = append(cfg.Sources[:i], cfg.Sources[i+1:]...)
-				removed = 1
-				return nil
-			}
-		}
-		return fmt.Errorf("unknown source %q", req.ID)
-	})
+	removed, err := s.deleteSource(req.ID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "unknown_source", err.Error())
+		if errors.Is(err, errUnknownSource) {
+			writeError(w, http.StatusNotFound, "unknown_source", err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "config_rejected", err.Error())
 		return
 	}
-	if removed == 1 {
-		removed = s.Pool.RemoveSource(req.ID)
-	}
-	s.logger().Info("source deleted via admin api", "source", req.ID, "models_removed", removed)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models_removed": removed})
 }
 
@@ -309,7 +277,8 @@ type modelCreateRequest struct {
 	JSON          bool   `json:"json"`
 	// A manual source can be created on the fly by providing base_url.
 	BaseURL     string   `json:"base_url"`
-	APIKeyEnv   string   `json:"api_key_env"`
+	APIKey      string   `json:"api_key"`
+	APIKeyValue string   `json:"api_key_value"`
 	Protocols   []string `json:"protocols"`
 	SourceName  string   `json:"source_name"`
 	AssumedFree bool     `json:"assumed_free"`
@@ -330,17 +299,17 @@ func (s *Server) handleModelCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.BaseURL != "" {
-		// Create (or update) a manual source for this endpoint.
+		// Create (or update) a manual source for this endpoint. The source id
+		// is mandatory (D24): the caller names it rather than having it derived
+		// from the display name or the model id.
 		if req.SourceID == "" {
-			req.SourceID = slugify(req.SourceName)
-		}
-		if req.SourceID == "" {
-			req.SourceID = slugify(req.ModelID)
+			writeError(w, http.StatusBadRequest, "invalid_model", "source_id is required when base_url is given")
+			return
 		}
 		src := sourceRequest{
 			ID: req.SourceID, Name: firstNonEmpty(req.SourceName, req.SourceID),
 			Type: config.TypeManual, BaseURL: req.BaseURL,
-			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols,
+			APIKey: req.APIKey, APIKeyValue: req.APIKeyValue, Protocols: req.Protocols,
 		}
 		if err := s.upsertSource(src); err != nil {
 			writeError(w, http.StatusBadRequest, "config_rejected", err.Error())
@@ -723,61 +692,23 @@ func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		OnlyFree         *bool                   `json:"only_free"`
-		RequireProbePass *bool                   `json:"require_probe_pass"`
-		MaxAttempts      *int                    `json:"max_attempts"`
-		Weights          *config.WeightsConfig   `json:"weights"`
-		Penalties        *config.PenaltiesConfig `json:"penalties"`
-		Breaker          *config.BreakerConfig   `json:"breaker"`
-		Probe            *struct {
-			Enabled      *bool `json:"enabled"`
-			DailyL2Limit *int  `json:"daily_l2_limit_per_source"`
-			TrustL1      *bool `json:"trust_l1"`
-			Concurrency  *int  `json:"concurrency"`
-		} `json:"probe"`
-	}
+	// The legacy route edits the default policy in the old response shape. The
+	// field-by-field work is shared with PUT /policies/{name} so the two cannot
+	// disagree about what a given field means.
+	var req policyUpdate
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
 		return
 	}
 
 	err := s.withConfig(func(cfg *config.Config) error {
-		if req.OnlyFree != nil {
-			cfg.Policy.OnlyFree = req.OnlyFree
+		if req.Description != nil {
+			return fmt.Errorf("the default policy's description is built in")
 		}
-		if req.RequireProbePass != nil {
-			cfg.Policy.RequireProbePass = req.RequireProbePass
+		if err := applyPolicyUpdate(&cfg.Policy, req); err != nil {
+			return err
 		}
-		if req.MaxAttempts != nil {
-			if *req.MaxAttempts < 1 {
-				return fmt.Errorf("max_attempts must be at least 1")
-			}
-			cfg.Policy.MaxAttempts = *req.MaxAttempts
-		}
-		if req.Weights != nil {
-			cfg.Policy.Weights = req.Weights
-		}
-		if req.Penalties != nil {
-			cfg.Policy.Penalties = req.Penalties
-		}
-		if req.Breaker != nil {
-			cfg.Policy.Breaker = req.Breaker
-		}
-		if req.Probe != nil {
-			if req.Probe.Enabled != nil {
-				cfg.Probe.Enabled = req.Probe.Enabled
-			}
-			if req.Probe.DailyL2Limit != nil {
-				cfg.Probe.DailyL2Limit = req.Probe.DailyL2Limit
-			}
-			if req.Probe.TrustL1 != nil {
-				cfg.Probe.TrustL1 = req.Probe.TrustL1
-			}
-			if req.Probe.Concurrency != nil {
-				cfg.Probe.Concurrency = *req.Probe.Concurrency
-			}
-		}
+		applyProbeUpdate(&cfg.Probe, req.Probe)
 		return nil
 	})
 	if err != nil {
@@ -1150,31 +1081,6 @@ func effectiveBreaker(b *config.BreakerConfig) config.BreakerConfig {
 }
 
 // --- helpers ---
-
-func (s *Server) upsertSource(req sourceRequest) error {
-	if req.BaseURL == "" {
-		return fmt.Errorf("base_url is required")
-	}
-	return s.withConfig(func(cfg *config.Config) error {
-		src := config.Source{
-			ID: req.ID, Name: req.Name, Type: req.Type, BaseURL: strings.TrimRight(req.BaseURL, "/"),
-			APIKeyEnv: req.APIKeyEnv, Protocols: req.Protocols, RPM: req.RPM,
-			CountTokens: req.CountTokens != nil && *req.CountTokens,
-		}
-		for i := range cfg.Sources {
-			if cfg.Sources[i].ID == req.ID {
-				src.Enabled = cfg.Sources[i].Enabled
-				if req.CountTokens == nil {
-					src.CountTokens = cfg.Sources[i].CountTokens
-				}
-				cfg.Sources[i] = src
-				return nil
-			}
-		}
-		cfg.Sources = append(cfg.Sources, src)
-		return nil
-	})
-}
 
 func countModels(p *pool.Pool, sourceID string) int {
 	return p.List(pool.ListOptions{SourceID: sourceID}).Total

@@ -5,7 +5,7 @@
 // Why an interface at all, when the state is currently three JSON files that work:
 //
 //   - Every caller used to reach into internal/store itself, which meant the
-//     choice of backend was scattered across cmd/gateway, internal/auth and
+//     choice of backend was scattered across cmd/freepool, internal/auth and
 //     internal/config. Replacing the backend would have meant touching all of
 //     them at once, which is exactly the shape of change that is never made.
 //   - The measured shape of the data argues for it: a single pool entry is
@@ -29,15 +29,15 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/eventlog"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/eventlog"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/store"
 )
 
 // PoolStore persists the model pool.
@@ -129,7 +129,7 @@ var _ JobHistoryStore = (*sched.HistoryStore)(nil)
 // It is declared here for the same reason as the histories: the admin surface and
 // the login path depend on the *operations*, not on the file layout, and the hash
 // format is internal/account's business. A future backend would satisfy this
-// interface without a caller above cmd/gateway changing.
+// interface without a caller above cmd/freepool changing.
 type UserStore interface {
 	Load() error
 	Save() error
@@ -142,7 +142,7 @@ var _ UserStore = (*account.Store)(nil)
 // Files is the default, file-backed implementation of every interface here. It
 // is the only implementation today and the reference for any future backend: a
 // SQLite implementation would satisfy the same four interfaces without any
-// caller above cmd/gateway changing.
+// caller above cmd/freepool changing.
 //
 // One type implements all four deliberately: it is the wiring object the
 // application composes, while callers depend on the narrow interface they need

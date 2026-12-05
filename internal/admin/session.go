@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"llm-api-gateway/internal/auth"
+	"llm-freepool/internal/auth"
 )
 
 // loginRequest is the body of POST /admin/api/login. Two channels share one

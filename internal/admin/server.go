@@ -13,16 +13,17 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/metrics"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/state"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/state"
+	"llm-freepool/internal/upstream"
 )
 
 // Operations are the runtime actions the admin API delegates to the server
@@ -89,6 +90,11 @@ type Server struct {
 
 	// Registry exposes redacted upstream key state (FR-8.2).
 	Registry *upstream.Registry
+
+	// Secrets is the encrypted credential store (D23). Nil means no
+	// credentials are configured, which the source views report as
+	// "missing" rather than pretending a key exists.
+	Secrets *secretstore.Store
 
 	// Throttle limits repeated login attempts (FR-14.5). Nil disables it, which is
 	// only appropriate for tests and for a single-user deployment behind something
@@ -221,6 +227,30 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 		return guard(need, true, h)
 	}
 
+	// The console probes the session route on every page load to learn whether
+	// anyone is signed in. With no session cookie at all, "nobody" is the answer,
+	// and answering 401 made the browser log a console error on the login screen —
+	// the single line T28 had to whitelist (docs/requirements-20260929.md, T19).
+	// So the no-cookie case answers 200 with authenticated:false. A cookie that
+	// exists but does not verify still goes through the guard and gets 401: that
+	// is a real "your session ended", and the console must act on it.
+	//
+	// The route stays in the permission matrix and still declares CapSelfService,
+	// because the authenticated path is unchanged; only the case where there is
+	// nobody to authorize is answered here.
+	sessionProbe := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if _, err := r.Cookie(auth.SessionCookie); err != nil {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"authenticated": false,
+					"capabilities":  []string{},
+				})
+				return
+			}
+			h(w, r)
+		}
+	}
+
 	// The one endpoint a forced-change account may reach (FR-14.3). It is a real
 	// route rather than part of the guard, because the guard's job is to decide
 	// whether a given request is allowed through, not to invent endpoints.
@@ -251,8 +281,10 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// Who am I, and what may I do. Declared with CapSelfService, which both roles
 	// hold: every signed-in caller needs to render its own interface, and the console
 	// gets its answers from here rather than from a role table in JavaScript
-	// (FR-14.12). It is a read, so it is not audited — the console polls it.
-	mux.HandleFunc("GET /admin/api/session", read(CapSelfService, s.handleSession))
+	// (FR-14.12). It is a read, so it is not audited — the console polls it. An
+	// anonymous caller with no cookie at all is answered by sessionProbe with 200
+	// instead of 401; see the comment on that closure.
+	mux.HandleFunc("GET /admin/api/session", sessionProbe(read(CapSelfService, s.handleSession)))
 
 	// Reading the directory is a separate capability from changing it: a deployment
 	// may well want an operator who can see the accounts and their key counts but
@@ -280,6 +312,15 @@ func (s *Server) Routes(adminAuth *auth.AdminAuth) http.Handler {
 	// Reading the effective policy is a pool read, so `user` may see it: the matrix
 	// gives ordinary accounts the pool, and hiding the weights they are being routed
 	// by would only make support harder. Changing them is a separate capability.
+	//
+	// /policy is the pre-named-policy shape: one policy, plus the deployment-wide
+	// breaker and probe sections. /policies is the real list (FR-4.7). The alias is
+	// kept because scripts and the old console call it, and because an edit to
+	// "auto" is exactly what it does.
+	mux.HandleFunc("GET /admin/api/policies", read(CapViewPool, s.handlePoliciesList))
+	mux.HandleFunc("POST /admin/api/policies", write(CapEditPolicy, s.handlePolicyCreate))
+	mux.HandleFunc("PUT /admin/api/policies/{name}", write(CapEditPolicy, s.handlePolicyUpdate))
+	mux.HandleFunc("DELETE /admin/api/policies/{name}", write(CapEditPolicy, s.handlePolicyDelete))
 	mux.HandleFunc("GET /admin/api/policy", read(CapViewPool, s.handlePolicyGet))
 	mux.HandleFunc("PUT /admin/api/policy", write(CapEditPolicy, s.handlePolicyPut))
 
@@ -304,10 +345,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
 	sources := make([]map[string]any, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
-		var missing bool
-		if len(src.KeyEnvs()) > 0 && len(src.Secrets()) == 0 {
-			missing = true
+		name := src.KeyName()
+		present := 0
+		if name != "" && s.Secrets != nil && s.Secrets.Get(name) != "" {
+			present = 1
 		}
+		missing := name != "" && present == 0
 		sources = append(sources, map[string]any{
 			"id":             src.ID,
 			"name":           src.Name,
@@ -317,7 +360,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"protocols":      src.EffectiveProtocols(),
 			"count_tokens":   src.CountTokens,
 			"rpm_limit":      src.RPM,
-			"credentials":    len(src.Secrets()),
+			"credentials":    present,
+			"api_key":        name,
 			"missing_secret": missing,
 		})
 	}

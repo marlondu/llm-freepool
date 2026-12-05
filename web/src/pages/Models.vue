@@ -42,6 +42,7 @@ import BaseSelect from '../components/BaseSelect.vue'
 import BaseInput from '../components/BaseInput.vue'
 import BaseButton from '../components/BaseButton.vue'
 import BaseCheck from '../components/BaseCheck.vue'
+import BaseBadge from '../components/BaseBadge.vue'
 import { POOL_FILTER_OPTIONS, poolBadgeHTML } from '../pool-states.js'
 
 const canEditActions = allows('model-actions')
@@ -375,6 +376,16 @@ const sourceOptions = computed(() => [
     value: s.id, label: s.name || s.id,
   })),
 ])
+
+// 路由策略（FR-4.7）：策略名同时是 /v1/models 里的虚拟模型名，所以模型池页正是
+// 需要说明"客户端可以填哪些名字"的地方。卡片只读——改了任何设置会导致下一轮
+// 轮询把表单冲掉，而编辑有自己的页面与保存语义。
+//
+// 不轮询：策略只在管理写操作里变，本页不触发写；每次刷新页面读一次足够。
+const { data: policiesData } = useResource(() => api('/policies'), { poll: false })
+const canEditPolicy = allows('policy-form')
+const policyList = computed(() => (policiesData.value && policiesData.value.policies) || [])
+const defaultPolicy = computed(() => (policiesData.value && policiesData.value.default) || 'auto')
 </script>
 
 <template>
@@ -395,6 +406,39 @@ const sourceOptions = computed(() => [
         隔离 {{ byState.quarantined || 0 }} ·
         禁用 {{ byState.disabled || 0 }} ·
         候选 {{ byState.candidate || 0 }}
+      </p>
+    </BaseCard>
+
+    <!-- 策略名就是客户端可以填的 model；放在表格上方，因为"这个池被谁按什么规则挑"
+         是读表之前的问题，而不是读完之后才想知道的。 -->
+    <BaseCard
+      v-if="policyList.length"
+      title="路由策略（虚拟模型）"
+      desc="把策略名填进 model 字段即可按该策略路由；auto 是默认策略，省略 model 时也用它。"
+    >
+      <template #actions>
+        <RouterLink v-if="canEditPolicy" class="link" to="/policy">管理策略</RouterLink>
+      </template>
+      <ul class="policies">
+        <li v-for="p in policyList" :key="p.name" class="policy">
+          <div class="policy__main">
+            <div class="policy__head">
+              <code class="policy__name">{{ p.name }}</code>
+              <BaseBadge v-if="p.name === defaultPolicy" tone="accent" label="默认" />
+              <BaseBadge v-if="p.only_free" tone="success" label="仅免费" />
+              <BaseBadge v-if="p.require_vision" tone="info" label="视觉" />
+              <BaseBadge v-if="p.require_tools" tone="info" label="工具" />
+            </div>
+            <p v-if="p.description" class="policy__desc">{{ p.description }}</p>
+          </div>
+          <RouterLink class="link" :to="{ path: '/policy', query: { name: p.name } }">
+            {{ canEditPolicy ? '编辑' : '查看' }}
+          </RouterLink>
+        </li>
+      </ul>
+      <p class="muted note">
+        徽标只表示这项要求被打开了，不表示池里一定有满足它的模型；策略的完整设置
+        （权重、源白名单、尝试次数）在「路由策略」页。
       </p>
     </BaseCard>
 
@@ -488,6 +532,26 @@ const sourceOptions = computed(() => [
   align-items: end;
 }
 .counts { margin: var(--sp-3) 0 0; font-variant-numeric: tabular-nums; }
+.policies { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.policy {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+  border-top: 1px solid var(--border);
+}
+.policy:first-child { border-top: 0; padding-top: 0; }
+.policy__main { min-width: 0; }
+.policy__head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.policy__name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.policy__desc { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--text-muted); }
+.link { font-size: var(--fs-sm); color: var(--accent-text); text-decoration: none; white-space: nowrap; }
+.link:hover { text-decoration: underline; }
 .pager {
   display: flex;
   align-items: center;

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/sse"
 )
 
 // O2AStream converts an OpenAI SSE stream into Anthropic Messages events
@@ -406,6 +406,19 @@ func eventJSON(name string, payload any) sse.Event {
 		data = []byte(`{}`)
 	}
 	return sse.Event{Name: name, Data: string(data)}
+}
+
+// AnthropicEventsToChunks folds a whole Anthropic event stream into chat
+// chunks. It is the non-streaming counterpart of A2OStream and is used when a
+// relay streamed a Messages reply that the gateway has to re-emit in another
+// protocol.
+func AnthropicEventsToChunks(events []sse.Event, model string) []OpenAIStreamChunk {
+	conv := NewA2OStream("", model)
+	var chunks []OpenAIStreamChunk
+	for _, ev := range events {
+		chunks = append(chunks, conv.Handle(ev)...)
+	}
+	return append(chunks, conv.Finish()...)
 }
 
 // IsDone reports whether an OpenAI SSE data payload is the terminator.

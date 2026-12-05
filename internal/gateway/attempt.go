@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"time"
 
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/upstream"
 )
 
 // attemptSpec describes how one client request maps onto a candidate.
@@ -64,7 +64,22 @@ type attemptSpec struct {
 // mid-stream failure terminates the connection rather than retrying.
 func (s *Server) serveCandidates(w http.ResponseWriter, r *http.Request, cands []router.Candidate, spec attemptSpec) {
 	started := s.clock()
-	limit := min(s.MaxAttempts, len(cands))
+
+	// The attempt budget is a policy setting: a "cheap" policy may allow one try,
+	// the default two. Reading it from the router per request (instead of from a
+	// server field written by the admin path) is what makes a saved policy take
+	// effect immediately, and it keeps the request path free of a mutable field
+	// that would race with the writer.
+	maxAttempts := s.MaxAttempts
+	if s.Router != nil {
+		if pol, ok := s.Router.Policy(spec.requested); ok && pol.MaxAttempts > 0 {
+			maxAttempts = pol.MaxAttempts
+		}
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 2
+	}
+	limit := min(maxAttempts, len(cands))
 
 	decision := routes.Decision{
 		ID:             requestIDFrom(r.Context()),

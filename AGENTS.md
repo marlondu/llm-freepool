@@ -1,6 +1,6 @@
-# AGENTS.md — llm-api-gateway (Go)
+# AGENTS.md — llm-freepool (Go)
 
-本工作区（`/home/adu/install/llm-api-gateway`）是 **llm-api-gateway** 项目：从各 LLM 中转站
+本工作区（`/home/adu/install/llm-freepool`）是 **llm-freepool** 项目：从各 LLM 中转站
 自动发现免费模型、实测可用性、放入模型池，并对外提供 OpenAI/Anthropic 兼容入口，
 默认路由到最新的可用免费模型。
 
@@ -10,7 +10,7 @@
 |---|---|
 | 语言 | **Go 1.27.1**（`go.mod` 声明 `go 1.27.1`） |
 | 依赖 | **Go 侧零第三方依赖**（仅标准库）——引入依赖需有明确理由。**例外（D18）**：管理控制台是独立的 `web/` 工程，**构建它需要 Node**；`go.mod` 仍然一行不加 |
-| 部署形态 | 单进程、单二进制（`bin/gateway`），控制台经 `go:embed` 编入其中，目标机无需 Go 也无需 Node |
+| 部署形态 | 单进程、单二进制（`bin/freepool`），控制台经 `go:embed` 编入其中，目标机无需 Go 也无需 Node |
 | 工具链路径 | `/usr/local/go/bin`（已安装，见下方"环境"） |
 | 状态 | **M0–M9 全部完成**（M5 见 `docs/M5.md`、M9 见 `docs/M9.md`）；剩余为可选增强：P2 协议特性，以及 `docs/M9.md` §5 列出的控制台侧建议 |
 
@@ -24,12 +24,12 @@ go version                              # go version go1.27.1 linux/amd64
 Go 1.27.1 已安装于 `/usr/local/go`（官方 tarball）。注意：`.bashrc` 只对**交互式**
 shell 生效；脚本或 `bash -lc` 需自行加 PATH。
 
-上游密钥通过环境变量提供：`OPENROUTER_API_KEY`（其余源见配置文件 `sources[].api_key_env`）。
+上游密钥通过控制台「抓取源」填写，或用 `freepool setkey` 写入加密存储（D23：密钥不再来自环境变量）。
 
 ## 目录结构
 
 ```
-cmd/gateway/          服务与 CLI：serve / discover / probe / pool / check-key / init
+cmd/freepool/          服务与 CLI：serve / discover / probe / pool / check-key / init
 cmd/mockupstream/     OpenAI 兼容 mock 中转站（零上游消耗演练流式与故障转移）
 internal/anthropic/   Anthropic Messages 协议：wire 类型、解析、校验、错误信封
 internal/translate/   OpenAI ↔ Anthropic 双向翻译：请求/响应/SSE/工具调用/用量
@@ -53,14 +53,17 @@ docs/requirements-20260928.md
                        存储后端选型与账户模块调研（FR-13/FR-14 草案，待确认）
 docs/requirements-20260929.md
                        M9 需求与决策记录：FR-15 全部条目、D14~D20、T19~T28 逐条实现说明
+docs/DESIGN.md      设计说明：免费判定、探测预算、状态机、协议翻译、路由打分、熔断
+docs/DEVELOPMENT.md 开发环境、构建、测试与验收、控制台开发、发布
 docs/tech-spike.md    M0 技术验证报告与关键发现
+docs/POLICIES.md     路由策略（虚拟模型）设计与实现记录
 docs/SOURCES.md       接入新中转站指南（含 ModelScope 实测记录与适配器改动清单）
 docs/DEPLOY.md        远程部署方案（交叉编译 + systemd、验证、运维、故障排查、加固）
 docs/M5.md            打包、预检、压测与验收报告
 docs/M9.md            M9 收尾报告：控制台重构（FR-15）
 docs/REAL_ENV.md      接入真实客户端（Claude Code / Cline / SDK）指南
 deploy/               systemd 单元、install.sh / verify.sh / setkey.sh
-config.example.json   参考配置（`gateway init` 会生成同样内容）
+config.example.json   参考配置（`freepool init` 会生成同样内容）
 scripts/demo.sh       M1 端到端演示（本地 mock，零上游消耗）
 ```
 
@@ -74,7 +77,7 @@ make race       # go test -race ./...
 make vet        # go vet ./...
 make fmt        # gofmt -l -w .
 make demo       # 端到端演示（本地 mock，零上游消耗）
-make acceptance # AT-1~AT-14 验收套件（本地 mock，退出码=失败数）
+make acceptance # AT-1~AT-16、AT-19 验收套件（本地 mock，退出码=失败数）
 make loadtest   # NFR-1 压测（网关附加开销 + 并发流），本地 mock
 make check-config # 启动前配置/环境预检（错误则非零退出）
 make docker     # 构建镜像并起 compose 编排
@@ -154,15 +157,19 @@ make serve      # 起服务
     矩阵抄一份到前端，而没人会在矩阵变化时去改它。注意区分两个函数：**能力**判断用
     `can('pool:read')`，**动作声明**判断用 `allows('model-actions')`。传错一个是静默的
     ——`allows()` 收到能力名会走"找不到这个动作"的分支返回 `false`，于是控件对所有人消失。
-19. **`internal/web/frontend_invariants_test.go` 守四条会静默坏掉的前端结构**：组件用了没
+19. **`internal/web/frontend_invariants_test.go` 守五条会静默坏掉的前端结构**：组件用了没
     import（渲染成未知标签，控件点不到）、`v-html` 里的 class 不在 `tokens.js` 的全局
     样式里（scoped 到不了，样式静默失效）、`toast(msg, true)` 旧签名（错误提示显示成普通
-    提示且 4 秒消失）、`getElementById` 指向的 id 不存在。**加组件或改模板前先看这个文件**
-    ——这四条每一条都真的发生过，症状都是"页面看起来正常"。
+    提示且 4 秒消失）、`getElementById` 指向的 id 不存在、模板里的原生表单控件没有 `:id`
+    （Chrome Issues 面板会把它们报成匿名字段，密码管理器与自动填充也会跳过）。**加组件或
+    改模板前先看这个文件**——这五条每一条都真的发生过，症状都是"页面看起来正常"。
 20. 改动后至少跑 `make fmt vet test`（重要改动加 `make race`）；兼容性改动加 `make sdk-smoke`；
-    改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-14），改动请求路径后加 `make loadtest` 复核 NFR-1。
+    改动路由/协议/鉴权后加 `make acceptance`（AT-1~AT-16、AT-19），改动请求路径后加 `make loadtest` 复核 NFR-1。
 21. **CLI 与服务共享状态目录**：服务在跑时，CLI 的 `discover`/`probe` 只改磁盘文件、不影响
     在服务的路由（CLI 会打印警告）。要改变运行中实例的行为，走管理 API / 控制台。
+22. **README 只放面向用户的入口**：开发性内容（环境准备、构建、测试、版本发布、设计细节）
+    一律移到 `docs/`（`docs/DEVELOPMENT.md`、`docs/DESIGN.md` 等），并在 README 的"文档"表
+    列出；新增/改文档时同步更新 README 与本文件目录结构。
 
 ## 上游事实（写代码时的前提）
 
@@ -175,14 +182,3 @@ make serve      # 起服务
   ≥$10 后 1000 请求/日），因此**探测必须受预算约束**（FR-3.2），不得为验证乱打请求。
 - 协议：OpenAI `/v1/chat/completions`；Anthropic `/v1/messages`（OpenRouter 两种都提供，
   故 FR-6.4 优先"原生直通"而非翻译）。
-
-## 历史（决策留痕）
-
-本工作区原本是 **Mojo 开发工作区**（目录名 `mojo`）；2026-09-20 定案改用 Go，
-Mojo 项目（uv + `max[all]` 骨架）及全部 Mojo 工具残留物（`.pi/skills/`、`skills/`、
-mojo-docs 的 `.mcp.json`）已彻底删除，目录也在 2026-09-22 更名为
-`llm-api-gateway`。本仓现为纯 Go 项目。
-
-Mojo 调研结论仍保留在文档中作为决策留痕：`docs/requirements.md` §8.1 与 §13 附录 A、
-`docs/tech-spike.md` §4。若后续需要本地推理或自定义 GPU kernel，Mojo + MAX 仍是正确
-选择，可作为独立项目重新引入。

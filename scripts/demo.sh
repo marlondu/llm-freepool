@@ -76,16 +76,16 @@ for _ in $(seq 1 50); do
 done
 
 step "1. discover: fetch the catalog and keep only free models (FR-2)"
-"$BIN/gateway" discover -config "$CFG"
+"$BIN/freepool" discover -config "$CFG"
 
 step "2. pool: everything is a candidate — nothing serves before probing (FR-5.1 rule 5)"
-"$BIN/gateway" pool -config "$CFG"
+"$BIN/freepool" pool -config "$CFG"
 
 step "3. probe: L0 -> L1 (no quota) -> L2, stopping at the daily budget (FR-3)"
-"$BIN/gateway" probe -config "$CFG" -force
+"$BIN/freepool" probe -config "$CFG" -force
 
 step "4. pool: the 429'd model is degraded, one candidate hit the budget"
-"$BIN/gateway" pool -config "$CFG"
+"$BIN/freepool" pool -config "$CFG"
 
 step "5. persistence: state on disk, with a timestamped backup (FR-12.2/12.3)"
 ls -l "$WORK/state" | tail -n +2
@@ -94,8 +94,8 @@ ls -1 "$WORK/state/backups" | tr '\n' ' '
 printf '\n'
 
 step "8. streaming: timestamps show ~400ms gaps (NFR-1)"
-"$BIN/gateway" serve -config "$CFG" -discover-on-start -probe-on-start \
-  >"$WORK/gateway.log" 2>&1 &
+"$BIN/freepool" serve -config "$CFG" -discover-on-start -probe-on-start \
+  >"$WORK/freepool.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 60); do
   curl -sf "http://$GW_ADDR/healthz" >/dev/null 2>&1 && break
@@ -145,16 +145,16 @@ curl -sS -D /dev/stderr -o /dev/null -H "Authorization: Bearer $CLIENT_KEY" -H '
   "http://$GW_ADDR/v1/chat/completions" 2>&1 | grep -i '^x-gateway-model' | tr -d '\r'
 
 step "11. routing decisions are logged with their score (FR-5.7)"
-grep -E 'route selected' "$WORK/gateway.log" | tail -3
+grep -E 'route selected' "$WORK/freepool.log" | tail -3
 
 step "12. request outcomes are written back into the pool (FR-4.2)"
-"$BIN/gateway" pool -config "$CFG"
+"$BIN/freepool" pool -config "$CFG"
 
 step "13. readiness reflects the pool state machine (FR-11.5)"
 curl -sS "http://$GW_ADDR/readyz" | python3 -m json.tool | head -24
 
 step "14. scheduler ran discovery and probing in the background (FR-7)"
-grep -E 'job finished|discovery complete|probe run finished' "$WORK/gateway.log" | head -8
+grep -E 'job finished|discovery complete|probe run finished' "$WORK/freepool.log" | head -8
 
 step "15. Anthropic entry, translated path (source declares only openai)"
 KEY2=$(curl -sS -X POST \
@@ -189,8 +189,8 @@ cat > "$WORK/config-native.json" <<EOF2
   "policy": { "only_free": true, "require_probe_pass": true, "max_attempts": 2 }
 }
 EOF2
-"$BIN/gateway" serve -config "$WORK/config-native.json" -discover-on-start -probe-on-start \
-  >"$WORK/gateway-native.log" 2>&1 &
+"$BIN/freepool" serve -config "$WORK/config-native.json" -discover-on-start -probe-on-start \
+  >"$WORK/freepool-native.log" 2>&1 &
 GW2_PID=$!
 for _ in $(seq 1 60); do
   curl -sf "http://127.0.0.1:8791/healthz" >/dev/null 2>&1 && break
@@ -237,6 +237,6 @@ PYEOF
 
 step "18. shutdown, then the pool is still there on the next run (F5)"
 kill "$GW_PID" 2>/dev/null; wait "$GW_PID" 2>/dev/null; GW_PID=
-"$BIN/gateway" pool -config "$CFG"
+"$BIN/freepool" pool -config "$CFG"
 
 printf '\nlogs and state: %s\n' "$WORK"

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, useAttrs } from 'vue'
+import { computed, useAttrs, useId } from 'vue'
 
 // 原生 input 的薄封装：只做尺寸与错误态的样式，语义（label、type、autocomplete）
 // 一律透传。封装原生控件时最容易犯的错是为了"统一"而重写它的行为，结果丢掉
@@ -12,12 +12,21 @@ const props = defineProps({
   hint:     { type: String, default: '' },
   disabled: { type: Boolean, default: false },
   monospace:{ type: Boolean, default: false },
+  // Declared rather than left to fall through so the control always gets one, and
+  // only the control: a fallthrough id would also land on the wrapping <label> and
+  // duplicate it. Without an id Chrome's Issues panel reports every field as
+  // anonymous, which is one of the silent-but-noisy findings T28 flags.
+  id:       { type: String, default: '' },
 })
 const emit = defineEmits(['update:modelValue'])
 defineOptions({ inheritAttrs: false })
 const attrs = useAttrs()
 
-const id = computed(() => attrs.id || undefined)
+// Callers may supply an id when they need to point at the field from elsewhere;
+// otherwise a stable generated one keeps the control named and the error span
+// referenceable. useId() is per app instance, so two dialogs do not collide.
+const autoId = useId()
+const id = computed(() => props.id || autoId)
 </script>
 
 <template>
@@ -30,12 +39,12 @@ const id = computed(() => attrs.id || undefined)
       :value="modelValue"
       :disabled="disabled"
       :aria-invalid="error ? 'true' : undefined"
-      :aria-describedby="error ? `${attrs.id}-err` : undefined"
+      :aria-describedby="error ? `${id}-err` : undefined"
       class="field__input"
       :class="{ 'is-error': error, 'is-mono': monospace }"
       @input="emit('update:modelValue', $event.target.value)"
     />
-    <span v-if="error" :id="`${attrs.id}-err`" class="field__error">{{ error }}</span>
+    <span v-if="error" :id="`${id}-err`" class="field__error">{{ error }}</span>
     <span v-else-if="hint" class="field__hint">{{ hint }}</span>
   </label>
 </template>

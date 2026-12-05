@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/pool"
 )
 
 func scrape(t *testing.T, r *Registry) string {

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
 )
 
 const testPassword = "a-long-enough-passphrase"

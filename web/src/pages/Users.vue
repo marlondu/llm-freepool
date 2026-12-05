@@ -23,6 +23,7 @@ import { api } from '../api.js'
 import { useResource } from '../useResource.js'
 import { toast, toastError } from '../toast.js'
 import { confirmDialog } from '../confirm.js'
+import { copyText } from '../clipboard.js'
 import BaseCard from '../components/BaseCard.vue'
 import BaseTable from '../components/BaseTable.vue'
 import BaseInput from '../components/BaseInput.vue'
@@ -35,39 +36,16 @@ const { data, error, loadedAt, load } = useResource(() => api('/users'))
 // --- 一次性凭据（建号生成的口令 / 重置后的口令）---------------------------
 //
 // 它进的是**对话框而不是 toast**：一个 4 秒后消失、还没来得及复制的口令，等于没显示。
-// 复制走 confirm.js 那套三段降级（明文 HTTP 下 clipboard API 不存在）。
+// 复制走 clipboard.js 的三段降级（明文 HTTP 下 clipboard API 不存在）。
 const secret = ref(null)
 
 async function copySecret() {
   const text = secret.value && secret.value.password
   if (!text) return
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      toast('已复制到剪贴板')
-      return
-    }
-  } catch { /* 落到下一段 */ }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-1000px'
-    document.body.appendChild(ta)
-    ta.select()
-    ta.setSelectionRange(0, text.length)
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    if (ok) { toast('已复制到剪贴板'); return }
-  } catch { /* 落到最后一段 */ }
-  const el = document.getElementById('user-secret-value')
-  if (el) {
-    const range = document.createRange()
-    range.selectNodeContents(el)
-    const sel = window.getSelection()
-    sel.removeAllRanges()
-    sel.addRange(range)
+  const ok = await copyText(text, { selectId: 'user-secret-value' })
+  if (ok) {
+    toast('已复制到剪贴板')
+    return
   }
   toastError('自动复制失败：口令已选中，请按 Ctrl+C 复制')
 }

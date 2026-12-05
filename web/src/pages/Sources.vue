@@ -21,10 +21,10 @@ import BaseCheck from '../components/BaseCheck.vue'
 // source-actions）。**门开在按钮上**：读这一页只需要 sources:read，所以没有写权限的人
 // 看到的是一张没有「操作」列的表，而不是一页"你不能操作"。
 //
-// **表单字段逐项对应旧控制台**（`findSource` + `#source-form` 的提交体）：
-// id / name / type / base_url / api_key_env / extra_api_key_envs / protocols /
-// rpm_limit / enabled。free_rules 与 weight 旧表单没有，这里也不加——加了就会在保存时
-// 用表单的空值覆盖掉现有的 free_rules。
+// **表单字段**：id（必填，D24）/ name / type / base_url / api_key_value / protocols /
+// rpm_limit / enabled。一个源只有一把凭证，所以没有"密钥名"这一项（D24）。
+// free_rules 与 weight 旧表单没有，这里也不加——加了就会在保存时用表单的空值覆盖掉
+// 现有的 free_rules。
 
 const canEdit = allows('source-form')
 
@@ -60,12 +60,15 @@ const rows = computed(() => {
     protocols: esc((s.protocols || []).join(' + ') || '—'),
     // 三种状态而不是旧控制台的两种（✅/⛔）：旧版把"缺密钥"显示成"启用"，
     // 而这两种故障要做的处理完全不同——一个是"我故意关的"，一个是"它该工作但配错了"。
+    // 凭证列显示掩码（masked_keys），永不显示明文（D23）。
     enabled: s.missing_secret
       ? '<span class="badge badge--danger">缺密钥</span>'
       : s.enabled
         ? '<span class="badge badge--success">启用</span>'
         : '<span class="badge badge--neutral">停用</span>',
-    credentials: s.credentials,
+    credentials: s.api_key_masked
+      ? esc(s.api_key_masked)
+      : `<span class="faint">${esc(s.api_key || '—')}:未设置</span>`,
     models: s.models,
     budget: s.budget_today,
     ops: canEdit
@@ -159,7 +162,10 @@ async function onOps(e) {
   load()
 }
 
-/** 把 API 返回的行还原成 POST /sources 需要的可写形状（与旧控制台的 findSource 同构）。 */
+/** 把 API 返回的行还原成 POST /sources 需要的可写形状。
+ *
+ * 凭证不回填明文：接口只给 api_key_masked，表单里显示的也是掩码。
+ * 留空表示"保持原样"（D23/D24）。*/
 function toWritable(s) {
   if (!s) return {}
   return {
@@ -167,8 +173,7 @@ function toWritable(s) {
     name: s.name,
     type: s.type,
     base_url: s.base_url,
-    api_key_env: s.api_key_env,
-    extra_api_key_envs: s.key_envs || s.extra_key_envs || [],
+    api_key: s.api_key || '',
     extra_headers: s.extra_headers || {},
     enabled: s.enabled,
     rpm_limit: s.rpm_limit || 0,
@@ -194,8 +199,8 @@ const PROTOCOLS = [
 ]
 
 const blank = () => ({
-  id: '', name: '', type: 'openai', base_url: '', api_key_env: '',
-  extraKeyEnvs: '', protocols: ['openai'], rpmLimit: '', enabled: true,
+  id: '', name: '', type: 'openai', base_url: '',
+  apiKey: '', apiKeyValue: '', protocols: ['openai'], rpmLimit: '', enabled: true,
 })
 const form = ref(blank())
 const busy = ref(false)
@@ -204,8 +209,13 @@ const formError = ref('')
 async function onSave() {
   formError.value = ''
   const f = form.value
-  if (!f.id.trim() || !f.base_url.trim()) {
-    formError.value = 'id 与 base_url 都不能为空'
+  // id 必填（D24）：它是源在配置、池、请求轨迹与 CLI 里的名字。
+  if (!f.id.trim()) {
+    formError.value = 'id 必填'
+    return
+  }
+  if (!f.base_url.trim()) {
+    formError.value = 'base_url 不能为空'
     return
   }
   busy.value = true
@@ -217,8 +227,9 @@ async function onSave() {
         name: f.name.trim(),
         type: f.type,
         base_url: f.base_url.trim(),
-        api_key_env: f.api_key_env.trim(),
-        extra_api_key_envs: f.extraKeyEnvs.split(',').map((v) => v.trim()).filter(Boolean),
+        // 一个源一把凭证（D24）：留空表示不改动已存的那一条。
+        api_key: f.apiKey.trim() || f.id.trim(),
+        api_key_value: f.apiKeyValue.trim(),
         protocols: f.protocols,
         rpm_limit: Number(f.rpmLimit || 0),
         // 省略 free_rules 与 weight：这是**新增**路径，没有"保留原值"的问题；
@@ -257,22 +268,18 @@ async function onSave() {
       desc="同 id 再次保存即更新。免费判定规则（free_rules）只能手工编辑 config.json，不在表单里——加了它会在每次保存时用空值覆盖。"
     >
       <form class="form-grid" @submit.prevent="onSave">
-        <BaseInput id="s-id" v-model="form.id" label="id" placeholder="小写字母、数字、-" />
+        <BaseInput id="s-id" v-model="form.id" label="id（必填）" placeholder="小写字母、数字、-" />
         <BaseInput id="s-name" v-model="form.name" label="显示名" placeholder="留空 = 与 id 相同" />
         <BaseSelect v-model="form.type" label="类型" :options="TYPES" />
         <BaseInput id="s-base" v-model="form.base_url" label="base_url" placeholder="https://…/v1" />
         <BaseInput
           id="s-key"
-          v-model="form.api_key_env"
-          label="密钥环境变量名"
-          placeholder="OPENROUTER_API_KEY"
-          hint="只填变量名，不填值——密钥不进配置文件（FR-10.3）"
-        />
-        <BaseInput
-          id="s-extra"
-          v-model="form.extraKeyEnvs"
-          label="额外密钥变量"
-          placeholder="逗号分隔；多 key 轮换时用"
+          v-model="form.apiKeyValue"
+          label="API Key"
+          type="password"
+          autocomplete="new-password"
+          placeholder="sk-..."
+          hint="一个源一把密钥；加密存储，页面只显示掩码。留空 = 不改动已存的（D23/D24）"
         />
         <BaseSelect v-model="form.protocols" label="协议" :options="PROTOCOLS" multiple />
         <BaseInput id="s-rpm" v-model="form.rpmLimit" label="RPM 上限" type="number" placeholder="0 = 不限" />

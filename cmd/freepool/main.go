@@ -1,23 +1,23 @@
-// Command gateway is the llm-api-gateway server and CLI.
+// Command freepool is the llm-freepool server and CLI.
 //
 // Subcommands:
 //
-//	gateway                 serve the compatible API (default)
-//	gateway discover        fetch catalogs, refresh the free-model pool
-//	gateway probe           verify pooled models and update their state
-//	gateway pool            list the model pool
-//	gateway events          read the management audit stream
-//	gateway requests        search the persisted request trace
-//	gateway tasks          task run history (what failed while you were away)
-//	gateway check-key       report upstream quota for each source
-//	gateway init            write a sample config.json
+//	freepool                 serve the compatible API (default)
+//	freepool discover        fetch catalogs, refresh the free-model pool
+//	freepool probe           verify pooled models and update their state
+//	freepool pool            list the model pool
+//	freepool events          read the management audit stream
+//	freepool requests        search the persisted request trace
+//	freepool tasks          task run history (what failed while you were away)
+//	freepool check-key       report upstream quota for each source
+//	freepool init            write a sample config.json
 //
 // Examples:
 //
-//	gateway init -config config.json
-//	gateway discover -config config.json
-//	gateway probe -config config.json -max 5
-//	gateway pool -config config.json -state available
+//	freepool init -config config.json
+//	freepool discover -config config.json
+//	freepool probe -config config.json -max 5
+//	freepool pool -config config.json -state available
 package main
 
 import (
@@ -36,29 +36,30 @@ import (
 	"syscall"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/admin"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/buildinfo"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/config"
-	"llm-api-gateway/internal/eventlog"
-	"llm-api-gateway/internal/gateway"
-	"llm-api-gateway/internal/journal"
-	"llm-api-gateway/internal/metrics"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/sched"
-	"llm-api-gateway/internal/state"
-	"llm-api-gateway/internal/upstream"
-	"llm-api-gateway/internal/web"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/admin"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/buildinfo"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/eventlog"
+	"llm-freepool/internal/gateway"
+	"llm-freepool/internal/journal"
+	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/sched"
+	"llm-freepool/internal/secretstore"
+	"llm-freepool/internal/state"
+	"llm-freepool/internal/upstream"
+	"llm-freepool/internal/web"
 )
 
-const usage = `llm-api-gateway — free-model pool with an OpenAI-compatible front door
+const usage = `llm-freepool — free-model pool with an OpenAI-compatible front door
 
-usage: gateway [command] [flags]
+usage: freepool [command] [flags]
 
 commands:
   serve        run the HTTP gateway (default)
@@ -71,11 +72,12 @@ commands:
   check-config validate the configuration and environment, then exit
   check-key    report upstream quota per source
   keys         manage client API keys (list|create|update|revoke|delete)
+  setkey       manage upstream credentials in the encrypted store (set|list|delete)
   accounts     show the account directory (read-only; -tsv for scripts)
   init         write a sample config.json
   version      print the build identity (release, commit, go version)
 
-run "gateway <command> -h" for the flags of a command.`
+run "freepool <command> -h" for the flags of a command.`
 
 // accountsLoadError explains a fatal account-directory load failure.
 //
@@ -147,7 +149,7 @@ func keysLoadError(err error, stateDir string) error {
 
 // serviceUnitName is the systemd unit the install script manages. It appears in
 // operator-facing error text; the process does not talk to systemd itself.
-const serviceUnitName = "llm-api-gateway"
+const serviceUnitName = "llm-freepool"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -184,6 +186,8 @@ func run(args []string) error {
 		return cmdCheckConfig(args)
 	case "keys":
 		return cmdKeys(args)
+	case "setkey":
+		return cmdSetkey(args)
 	case "accounts":
 		return cmdAccounts(args)
 	case "init":
@@ -276,19 +280,23 @@ func loadConfig(cf commonFlags, log logger) (config.Config, error) {
 }
 
 // buildRegistry turns configured sources into an upstream registry, resolving
-// credentials from the environment only (FR-10.2).
-func buildRegistry(cfg config.Config, log logger) (*upstream.Registry, []string) {
+// credentials from the encrypted secret store (FR-10.2, D23).
+func buildRegistry(cfg config.Config, secrets *secretstore.Store, log logger) (*upstream.Registry, []string) {
 	reg := upstream.NewRegistry()
 	var missing []string
 
 	for _, s := range cfg.Sources {
-		secrets := s.Secrets()
-		keys := make([]*upstream.Key, 0, len(secrets))
-		for i, secret := range secrets {
-			keys = append(keys, upstream.NewKey(fmt.Sprintf("%s-key%d", s.ID, i+1), secret.Value))
-		}
-		if len(keys) == 0 && len(s.KeyEnvs()) > 0 {
-			missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, strings.Join(s.KeyEnvs(), ", ")))
+		keys := make([]*upstream.Key, 0, 1)
+		if name := s.KeyName(); name != "" {
+			value := ""
+			if secrets != nil {
+				value = secrets.Get(name)
+			}
+			if value != "" {
+				keys = append(keys, upstream.NewKey(s.ID+"-key1", value))
+			} else {
+				missing = append(missing, fmt.Sprintf("%s (%s)", s.ID, name))
+			}
 		}
 
 		src := upstream.NewSource(s.ID, s.Name, s.BaseURL, keys, s.RPM)
@@ -498,13 +506,13 @@ func looksLikeCredential(s string) bool {
 // --- discovery ---
 
 // catalogOptions builds adapter options for a source.
-func catalogOptions(s config.Source, httpClient *http.Client) catalog.Options {
+func catalogOptions(s config.Source, secrets *secretstore.Store, httpClient *http.Client) catalog.Options {
 	if httpClient == nil {
 		httpClient = upstream.NewHTTPClient()
 	}
 	return catalog.Options{
 		BaseURL:           s.BaseURL,
-		APIKey:            sourceKey(s),
+		APIKey:            sourceKey(s, secrets),
 		HTTP:              httpClient,
 		ExcludeIDPatterns: s.FreeRules.ExcludeIDPatterns,
 	}
@@ -548,7 +556,7 @@ func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceChec
 
 // discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
 func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
-	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
+	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, openSecrets(cfg, log), nil))
 	policy := catalog.FreePolicy{
 		Allowlist:          s.FreeRules.Allowlist,
 		Denylist:           s.FreeRules.Denylist,
@@ -587,13 +595,56 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 	return inserted, updated, len(freeModels), nil
 }
 
-// sourceKey returns the first configured credential for a source.
-func sourceKey(s config.Source) string {
-	secrets := s.Secrets()
-	if len(secrets) == 0 {
+// openSecrets opens the encrypted credential store, seeding it from the
+// pre-D23 environment variables on first run (D23).
+//
+// A store that cannot be opened is logged and nil is returned: the gateway
+// then starts with no upstream credentials, which is visible (every request
+// fails) rather than silently using stale keys.
+func openSecrets(cfg config.Config, log logger) *secretstore.Store {
+	store, err := secretstore.Open(cfg.StateDir)
+	if err != nil {
+		log.Error("could not open the credential store; upstream calls will be unauthenticated",
+			"err", err, "hint", "check "+cfg.StateDir+" is owned by the service user")
+		return nil
+	}
+	seedLegacyEnv(cfg, store, log)
+	return store
+}
+
+// seedLegacyEnv copies credentials from the environment into the store once,
+// for configs written before D23. The variable name becomes the store name, so
+// an existing config keeps working without an edit.
+func seedLegacyEnv(cfg config.Config, store *secretstore.Store, log logger) {
+	for _, src := range cfg.Sources {
+		name := src.KeyName()
+		if name == "" || store.Get(name) != "" {
+			continue
+		}
+		v := os.Getenv(name)
+		if v == "" {
+			continue
+		}
+		if err := store.Set(name, v); err != nil {
+			log.Error("could not seed the credential store from the environment", "source", src.ID, "err", err)
+			continue
+		}
+		log.Info("seeded the credential store from environment variables",
+			"source", src.ID, "credential", name,
+			"hint", "the environment is no longer read; manage keys in the console")
+	}
+}
+
+// sourceKey returns the configured credential for a source.
+func sourceKey(s config.Source, secrets *secretstore.Store) string {
+	if secrets == nil {
 		return ""
 	}
-	return secrets[0].Value
+	name := s.KeyName()
+	if name == "" {
+		return ""
+	}
+	return secrets.Get(name)
 }
 
 func cmdDiscover(args []string) error {
@@ -680,20 +731,7 @@ func discoveredState(cfg config.Config) pool.State {
 // A missing sub-object means "use the defaults"; a present one is taken
 // literally so individual terms can be switched off with 0.
 func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
-	weights := router.DefaultWeights()
-	if w := cfg.Policy.Weights; w != nil {
-		weights.Newest = w.Newest
-		weights.Success = w.Success
-		weights.Latency = w.Latency
-		weights.ContextFit = w.ContextFit
-		weights.Manual = w.Manual
-		weights.TargetLatencyMS = w.TargetLatencyMS
-		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
-	}
-	if p := cfg.Policy.Penalties; p != nil {
-		weights.PenaltyRateLimit = p.RateLimit
-		weights.PenaltyRecentFail = p.RecentFail
-	}
+	weights := policyWeights(cfg.Policy)
 
 	breaker := pool.DefaultBreakerPolicy()
 	if b := cfg.Policy.Breaker; b != nil {
@@ -714,6 +752,60 @@ func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
 		}
 	}
 	return weights, breaker
+}
+
+// policyWeights projects one policy's weights and penalties onto the router's
+// Weights. The breaker is deliberately absent: it is deployment-wide state that
+// lives on pool entries, not on a policy.
+func policyWeights(p config.Policy) router.Weights {
+	weights := router.DefaultWeights()
+	if w := p.Weights; w != nil {
+		weights.Newest = w.Newest
+		weights.Success = w.Success
+		weights.Latency = w.Latency
+		weights.ContextFit = w.ContextFit
+		weights.Manual = w.Manual
+		weights.TargetLatencyMS = w.TargetLatencyMS
+		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
+	}
+	if pen := p.Penalties; pen != nil {
+		weights.PenaltyRateLimit = pen.RateLimit
+		weights.PenaltyRecentFail = pen.RecentFail
+	}
+	return weights
+}
+
+// buildPolicies projects the configuration onto the router's named policy list.
+//
+// The default policy is first and always present, which is what makes "auto"
+// stable: it exists even in a config written before named policies did. Named
+// policies follow in file order, and that order is what /v1/models advertises.
+func buildPolicies(cfg config.Config) []router.Policy {
+	out := make([]router.Policy, 0, 1+len(cfg.Policies))
+	out = append(out, toRouterPolicy(cfg.Policy, router.DefaultPolicyName, router.DefaultPolicyDescription))
+	for _, np := range cfg.Policies {
+		out = append(out, toRouterPolicy(np.Policy, np.Name, np.Description))
+	}
+	return out
+}
+
+func toRouterPolicy(p config.Policy, name, description string) router.Policy {
+	sources := p.Sources
+	if len(sources) > 0 {
+		sources = append([]string(nil), sources...)
+	}
+	return router.Policy{
+		Name:              name,
+		Description:       description,
+		Weights:           policyWeights(p),
+		OnlyFree:          p.FreeOnly(),
+		IncludeUnverified: !p.ProbeRequired(),
+		MaxAttempts:       p.MaxAttempts,
+		RequireTools:      p.ToolsRequired(),
+		RequireVision:     p.VisionRequired(),
+		MinContext:        p.MinContext,
+		Sources:           sources,
+	}
 }
 
 // --- probing ---
@@ -742,7 +834,7 @@ func cmdProbe(args []string) error {
 		return err
 	}
 
-	reg, missing := buildRegistry(cfg, log)
+	reg, missing := buildRegistry(cfg, openSecrets(cfg, log), log)
 	for _, m := range missing {
 		log.Warn("no credentials for source; probes will be unauthenticated", "source", m)
 	}
@@ -1205,7 +1297,7 @@ func cmdCheckKey(args []string) error {
 			continue
 		}
 
-		provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, nil))
+		provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, openSecrets(cfg, log), nil))
 		res, err := sourceSelfCheck(ctx, provider)
 		if err != nil {
 			// Not every relay exposes a quota endpoint; that is not fatal, but a
@@ -1318,7 +1410,8 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	reg, missing := buildRegistry(cfg, log)
+	secrets := openSecrets(cfg, log)
+	reg, missing := buildRegistry(cfg, secrets, log)
 	for _, m := range missing {
 		log.Warn("no credentials for source", "source", m)
 	}
@@ -1678,6 +1771,7 @@ func cmdServe(args []string) error {
 		Weights:           weights,
 		OnlyFree:          cfg.Policy.FreeOnly(),
 		IncludeUnverified: !cfg.Policy.ProbeRequired(),
+		Policies:          buildPolicies(cfg),
 		MinSourceSamples:  breakerPolicy.MinSamples,
 		SourceErrorRate:   breakerPolicy.ErrorRate,
 	})
@@ -1692,7 +1786,7 @@ func cmdServe(args []string) error {
 		MaxAttempts:  currentCfg.Policy.MaxAttempts,
 		MaxBodyBytes: currentCfg.Security.MaxBodyBytes,
 		// The full build identity, not just the release name: verify.sh compares
-		// this against /opt/llm-api-gateway/VERSION, so an exact match proves the
+		// this against /opt/llm-freepool/VERSION, so an exact match proves the
 		// running process and the installed file are the same build. A forgotten
 		// field would report an empty version, which the same check catches.
 		Version: buildinfo.Describe(),
@@ -1707,16 +1801,27 @@ func cmdServe(args []string) error {
 		prober:      prober,
 		registry:    server.Sources,
 		router:      rt,
+		secrets:     secrets,
 		setRegistry: server.SetSources,
 	}
 	var adminSrv *admin.Server
 	updateConfig := func(mutate func(*config.Config) error) error {
 		cfgMu.Lock()
-		if err := mutate(cfgPtr); err != nil {
+		// Mutate a copy first and validate it before it becomes live. Without this,
+		// a rejected edit would still have changed the running configuration (the
+		// handler's mutation had already landed), so the API would report an error
+		// while the gateway behaved as if it had succeeded.
+		next := cfgPtr.Clone()
+		if err := mutate(&next); err != nil {
 			cfgMu.Unlock()
 			return err
 		}
-		snapshot := *cfgPtr
+		if err := next.Validate(); err != nil {
+			cfgMu.Unlock()
+			return err
+		}
+		*cfgPtr = next
+		snapshot := next
 		cfgMu.Unlock()
 
 		// Persist through the state abstraction rather than calling config.Save
@@ -1744,6 +1849,7 @@ func cmdServe(args []string) error {
 		RouteLog:     routeLog,
 		Metrics:      metricsReg,
 		Registry:     server.Sources(),
+		Secrets:      secrets,
 		Events:       eventLog,
 		Version:      buildinfo.Version,
 		Started:      time.Now(),

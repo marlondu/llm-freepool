@@ -22,6 +22,7 @@ import { useResource } from '../useResource.js'
 import { can } from '../session.js'
 import { toast, toastError } from '../toast.js'
 import { confirmDialog } from '../confirm.js'
+import { copyText } from '../clipboard.js'
 import BaseCard from '../components/BaseCard.vue'
 import BaseTable from '../components/BaseTable.vue'
 import BaseInput from '../components/BaseInput.vue'
@@ -203,52 +204,16 @@ async function onCreate() {
 /**
  * 复制密钥。
  *
- * **不能只依赖 navigator.clipboard。** 它只在**安全上下文**（HTTPS 或 localhost）里
- * 存在，而这台机器的对外入口是 nginx 的明文 HTTP（docs/DEPLOY.md §5.1 记着"TLS 未
- * 启用"）。在那里 `navigator.clipboard` 是 undefined，直接调用会在**最需要复制的那
- * 一步**抛 TypeError——而那是整个流程里唯一没有第二次机会的动作：secret 只显示这一次。
- *
- * 所以三段降级：clipboard API → 隐藏 textarea + execCommand（老 API，明文下可用）
- * → 全选并告诉人手动按 Ctrl+C。最后一段不是失败，是唯一在所有环境下都成立的办法。
+ * 三段降级收在 clipboard.js 里（明文 HTTP 下 clipboard API 不存在），这里只负责
+ * 把"没复制成"翻译成一句有用的提示，而不是静默失败。
  */
 async function copySecret() {
   const text = created.value && created.value.secret
   if (!text) return
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      toast('已复制到剪贴板')
-      return
-    }
-  } catch { /* 落到下一段 */ }
-
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    // 必须在文档里且可见才能选中；用 fixed 定位移出视口，而不是 display:none
-    // （display:none 的元素不可选中，execCommand 会静默失败）。
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-1000px'
-    document.body.appendChild(ta)
-    ta.select()
-    ta.setSelectionRange(0, text.length)
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    if (ok) {
-      toast('已复制到剪贴板')
-      return
-    }
-  } catch { /* 落到最后一段 */ }
-
-  // 最后一段：把 secret 全选好，让人按 Ctrl+C。
-  const el = document.getElementById('one-time-secret')
-  if (el) {
-    const range = document.createRange()
-    range.selectNodeContents(el)
-    const sel = window.getSelection()
-    sel.removeAllRanges()
-    sel.addRange(range)
+  const ok = await copyText(text, { selectId: 'one-time-secret' })
+  if (ok) {
+    toast('已复制到剪贴板')
+    return
   }
   toastError('自动复制失败：密钥已选中，请按 Ctrl+C 复制')
 }

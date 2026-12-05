@@ -489,3 +489,48 @@ func TestScriptReferencedIDsExist(t *testing.T) {
 		}
 	}
 }
+
+// TestFormControlsAreNamed: every native <input>, <select> and <textarea> in the
+// console must carry an id binding.
+//
+// The occurrence: a browser pass over the running console reported
+//
+//	A form field element should have an id or name attribute (count: 23)
+//
+// in Chrome's Issues panel. Nothing was broken — the labels wrap their controls, so
+// the accessible name still worked — but the count sat in the panel looking like a
+// defect, and it grew with every new form. Fields that are anonymous to the browser
+// are also the ones a password manager and an autofill heuristic skip, which is the
+// half that costs a user something.
+//
+// The three base components now generate an id when the caller does not pass one;
+// this check is what keeps a future hand-written control from quietly going back to
+// being nameless. It is a template-level check on purpose: a runtime test would be
+// the browser pass above, and that one needs a browser.
+func TestFormControlsAreNamed(t *testing.T) {
+	tagRe := regexp.MustCompile(`(?s)<(input|select|textarea)\b[^<>]*>`)
+	namedRe := regexp.MustCompile(`(?s)(:|v-bind:)?\bid\s*=`)
+	// Template comments are prose: they mention tags ("the <select> gets it") without
+	// being one. Same reason codeLines drops comments elsewhere in this file.
+	commentRe := regexp.MustCompile(`(?s)<!--.*?-->`)
+
+	for _, rel := range vueFiles(t) {
+		src := readSrc(t, rel)
+		start := strings.Index(src, "<template>")
+		end := strings.LastIndex(src, "</template>")
+		if start < 0 || end < start {
+			t.Errorf("%s: no <template> block; the scan would be vacuous", rel)
+			continue
+		}
+		tpl := commentRe.ReplaceAllString(src[start:end], "")
+		for _, tag := range tagRe.FindAllString(tpl, -1) {
+			if namedRe.MatchString(tag) {
+				continue
+			}
+			t.Errorf("%s: a form control has no id:\n  %s\n"+
+				"  Give it an `:id` (the base components already default to a generated "+
+				"one). Without it Chrome reports the field as unnamed, and the count "+
+				"only ever grows.", rel, strings.Join(strings.Fields(tag), " "))
+		}
+	}
+}

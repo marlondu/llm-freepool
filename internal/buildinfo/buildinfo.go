@@ -7,7 +7,7 @@
 // once: /readyz answered "0.4.0-m4" on a build stamped 4a1a20f, because a
 // hardcoded constant had been left behind when the stamp was introduced.
 //
-// The wiring layer (cmd/gateway) injects Version into the servers so tests can
+// The wiring layer (cmd/freepool) injects Version into the servers so tests can
 // substitute it; everything else reads Describe().
 package buildinfo
 
@@ -19,7 +19,7 @@ import (
 
 // Version is the release name. Link-time override:
 //
-//	go build -ldflags "-X llm-api-gateway/internal/buildinfo.Version=$(git describe --tags --always --dirty)"
+//	go build -ldflags "-X llm-freepool/internal/buildinfo.Version=$(git describe --tags --always --dirty)"
 //
 // The default is a placeholder so an unstamped build is visibly unstamped rather
 // than silently claiming a release.

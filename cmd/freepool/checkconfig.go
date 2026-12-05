@@ -9,9 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/config"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/config"
+	"llm-freepool/internal/secretstore"
 )
 
 // finding is one pre-flight result.
@@ -70,8 +71,17 @@ func cmdCheckConfig(args []string) error {
 	report.Listen = cfg.Server.Addr()
 	report.ok("config", fmt.Sprintf("loaded %d source(s) from %s", len(cfg.Sources), report.ConfigPath))
 
+	// Credentials live in the encrypted store, so the check needs it open. A
+	// store that cannot be opened is itself a finding rather than a fatal
+	// error: check-config's job is to report, and refusing to report because
+	// one artifact is unreadable would hide the rest.
+	secrets, secretErr := secretstore.Open(cfg.StateDir)
+	if secretErr != nil {
+		report.fail("secrets", secretErr.Error())
+	}
+
 	checkStateDir(&report, cfg)
-	checkSources(&report, cfg)
+	checkSources(&report, cfg, secrets)
 	checkPolicy(&report, cfg)
 	checkAdmin(&report, cfg)
 	checkProbe(&report, cfg)
@@ -192,7 +202,7 @@ func checkStateDir(r *checkReport, cfg config.Config) {
 
 // checkSources reports credential availability and protocol coverage without
 // ever printing a secret (FR-10.2): only environment variable names appear.
-func checkSources(r *checkReport, cfg config.Config) {
+func checkSources(r *checkReport, cfg config.Config, secrets *secretstore.Store) {
 	enabled := 0
 	for _, src := range cfg.Sources {
 		if !src.IsEnabled() {
@@ -200,16 +210,18 @@ func checkSources(r *checkReport, cfg config.Config) {
 		}
 		enabled++
 
-		envs := src.KeyEnvs()
+		names := src.KeyName()
+		present := 0
+		if names != "" && secrets != nil && secrets.Get(names) != "" {
+			present = 1
+		}
 		switch {
-		case len(envs) == 0:
+		case names == "":
 			r.ok("source "+src.ID, "no credentials required")
-		case len(src.Secrets()) > 0:
-			r.ok("source "+src.ID, fmt.Sprintf("%d/%d credential(s) present (%s)",
-				len(src.Secrets()), len(envs), strings.Join(envs, ", ")))
+		case present > 0:
+			r.ok("source "+src.ID, "1/1 credential(s) present ("+names+")")
 		default:
-			r.warn("source "+src.ID, fmt.Sprintf("no credential is set; export one of: %s",
-				strings.Join(envs, ", ")))
+			r.warn("source "+src.ID, "no credential is set; add one in the console or with 'freepool setkey' ("+names+")")
 		}
 
 		if len(src.EffectiveProtocols()) == 0 {
@@ -226,23 +238,33 @@ func checkSources(r *checkReport, cfg config.Config) {
 
 // checkPolicy validates the routing configuration the router will actually use.
 func checkPolicy(r *checkReport, cfg config.Config) {
-	weights, breaker := routingConfig(cfg)
-	sum := weights.Newest + weights.Success + weights.Latency + weights.ContextFit + weights.Manual
-	switch {
-	case sum <= 0:
-		r.fail("policy", "all score weights are zero; routing would have no preference")
-	case cfg.Policy.MaxAttempts < 1:
-		r.fail("policy", "policy.max_attempts must be at least 1")
-	default:
-		r.ok("policy", fmt.Sprintf("max_attempts=%d, weight sum=%.2f, only_free=%v, require_probe_pass=%v",
-			cfg.Policy.MaxAttempts, sum, cfg.Policy.FreeOnly(), cfg.Policy.ProbeRequired()))
+	_, breaker := routingConfig(cfg)
+	policies := buildPolicies(cfg)
+
+	for _, p := range policies {
+		label := "policy " + p.Name
+		sum := p.Weights.Newest + p.Weights.Success + p.Weights.Latency + p.Weights.ContextFit + p.Weights.Manual
+		switch {
+		case sum <= 0:
+			r.fail(label, "all score weights are zero; routing would have no preference")
+		case p.MaxAttempts < 1:
+			r.fail(label, "max_attempts must be at least 1")
+		}
+		if !p.OnlyFree {
+			r.warn(label, "only_free is off: paid models may serve traffic")
+		}
+		if p.IncludeUnverified {
+			r.warn(label, "require_probe_pass is off: unverified models may serve traffic")
+		}
 	}
+
+	first := policies[0]
+	r.ok("policy", fmt.Sprintf("%d policies (default=%s, max_attempts=%d, weight sum=%.2f, only_free=%v, require_probe_pass=%v)",
+		len(policies), first.Name, first.MaxAttempts,
+		first.Weights.Newest+first.Weights.Success+first.Weights.Latency+first.Weights.ContextFit+first.Weights.Manual,
+		first.OnlyFree, !first.IncludeUnverified))
 	r.ok("breaker", fmt.Sprintf("min_samples=%d error_rate=%.2f cooldown=%s max=%s",
 		breaker.MinSamples, breaker.ErrorRate, breaker.BaseCooldown, breaker.MaxCooldown))
-
-	if !cfg.Policy.ProbeRequired() {
-		r.warn("policy", "require_probe_pass is off: unverified models may serve traffic")
-	}
 }
 
 // checkProbe reports the quota budget the probing may spend (FR-3.2).

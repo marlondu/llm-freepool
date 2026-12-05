@@ -13,15 +13,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/metrics"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/routes"
-	"llm-api-gateway/internal/translate"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/routes"
+	"llm-freepool/internal/translate"
+	"llm-freepool/internal/upstream"
 )
 
 // Server is the client-facing HTTP surface.
@@ -59,7 +59,8 @@ type Server struct {
 	Now func() time.Time
 }
 
-// Routes builds the HTTP handler for the compatible APIs (FR-6.1, FR-6.2).
+// Routes builds the HTTP handler for the compatible APIs (FR-6.1, FR-6.2,
+// FR-6.11).
 func (s *Server) Routes() http.Handler {
 	if s.Log == nil {
 		s.Log = slog.Default()
@@ -73,6 +74,7 @@ func (s *Server) Routes() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("POST /v1/responses", s.handleResponses)
 	mux.HandleFunc("POST /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleCountTokens)
 	mux.HandleFunc("GET /v1/models", s.ModelsHandler)
@@ -463,10 +465,10 @@ func (s *Server) noModelMessage() string {
 	switch {
 	case s.Pool.Len() == 0:
 		return "no available model in pool: discovery has not produced any model yet " +
-			"(run 'gateway discover', or the console's Discover action)"
+			"(run 'freepool discover', or the console's Discover action)"
 	case waiting > 0:
 		return fmt.Sprintf("no available model: %d model(s) are waiting to be probed and %d are usable. "+
-			"Run 'gateway probe' (or the console's probe action); a fresh deployment can also start with -probe-on-start",
+			"Run 'freepool probe' (or the console's probe action); a fresh deployment can also start with -probe-on-start",
 			waiting, counts[pool.StateAvailable]+counts[pool.StateDegraded])
 	default:
 		return "no available model in pool matching this request " +

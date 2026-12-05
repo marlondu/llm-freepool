@@ -1,6 +1,6 @@
 [Unit]
-Description=llm-api-gateway: free-model pool with OpenAI/Anthropic compatible entry
-Documentation=file:///opt/llm-api-gateway/README.md
+Description=llm-freepool: free-model pool with OpenAI/Anthropic compatible entry
+Documentation=file:///opt/llm-freepool/README.md
 After=network-online.target
 Wants=network-online.target
 
@@ -12,14 +12,15 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=llm-gateway
-Group=llm-gateway
-WorkingDirectory=/opt/llm-api-gateway
+User=llm-freepool
+Group=llm-freepool
+WorkingDirectory=/opt/llm-freepool
 
-# Secrets live in this file (mode 0600, owned by the service user):
-#   OPENROUTER_API_KEY=sk-or-v1-...
+# Only the admin token lives here (mode 0640, root:llm-freepool):
 #   GW_ADMIN_TOKEN=<long random value>
-EnvironmentFile=-/etc/llm-api-gateway/env
+# Upstream credentials are encrypted in the state directory instead
+# (secrets.json + secrets.key, both 0600) — see D23.
+EnvironmentFile=-/etc/llm-freepool/env
 
 # -probe-on-start spends a few upstream requests once so a fresh deployment has
 # a routable pool immediately (FR-5.1 rule 5). Remove it to rely on the
@@ -27,11 +28,11 @@ EnvironmentFile=-/etc/llm-api-gateway/env
 # The config lives in the state directory, not /etc: ProtectSystem=strict below
 # makes every path outside StateDirectory= read-only, while the admin API has to
 # persist configuration edits (FR-12.6) with an atomic write into the config's
-# own directory. /etc/llm-api-gateway keeps only the env file, which this process
+# own directory. /etc/llm-freepool keeps only the env file, which this process
 # can read but must never be able to rewrite.
-ExecStart=/opt/llm-api-gateway/bin/gateway serve \
-  -config /var/lib/llm-api-gateway/config.json \
-  -state-dir /var/lib/llm-api-gateway \
+ExecStart=/opt/llm-freepool/bin/freepool serve \
+  -config /var/lib/llm-freepool/config.json \
+  -state-dir /var/lib/llm-freepool \
   -bind 127.0.0.1 -port 8787 \
   -discover-on-start -probe-on-start
 
@@ -42,7 +43,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=30
 
 # State directory: pool, probe budget, client keys, backups.
-StateDirectory=llm-api-gateway
+StateDirectory=llm-freepool
 StateDirectoryMode=0700
 
 # Hardening: the process needs no privileges beyond outbound TCP.

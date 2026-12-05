@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/sse"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/sse"
 )
 
 // AssembleAnthropicResponse folds Anthropic SSE events back into one message.

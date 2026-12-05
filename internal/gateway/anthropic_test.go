@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/anthropic"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/router"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/anthropic"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/router"
+	"llm-freepool/internal/upstream"
 )
 
 // discardLog keeps test output clean.

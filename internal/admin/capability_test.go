@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/auth"
-	"llm-api-gateway/internal/pool"
-	"llm-api-gateway/internal/probe"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/auth"
+	"llm-freepool/internal/pool"
+	"llm-freepool/internal/probe"
 )
 
 // matrix is the §3.2 permission matrix, one row per admin route.
@@ -35,6 +35,7 @@ var matrix = []struct {
 	{"GET", "/admin/api/models", true, "查看池"},
 	{"GET", "/admin/api/models/export", true, "the same data the pool list serves"},
 	{"GET", "/admin/api/policy", true, "the weights decide this account's own routing; hiding them only makes support harder"},
+	{"GET", "/admin/api/policies", true, "the policy list is the same information as /policy, one row per policy (FR-4.7)"},
 	{"GET", "/admin/api/sources", true, "查看各源状态"},
 	{"GET", "/admin/api/sources/keys", true, "read-only view of upstream key state (FR-8.2), redacted"},
 	{"GET", "/admin/api/tasks", true, "read-only job list and history"},
@@ -85,6 +86,9 @@ var matrix = []struct {
 	{"POST", "/admin/api/models/probe", false, "池管理/手动探测：spends probing budget"},
 	{"POST", "/admin/api/models/import", false, "池管理（批量导入）"},
 	{"PUT", "/admin/api/policy", false, "策略修改：changes how everything is routed"},
+	{"POST", "/admin/api/policies", false, "新建策略：adds a model name to the public list"},
+	{"PUT", "/admin/api/policies/{name}", false, "修改策略：changes how every request naming it is routed"},
+	{"DELETE", "/admin/api/policies/{name}", false, "删除策略：clients still sending the name start getting unknown_model"},
 	{"POST", "/admin/api/tasks/run", false, "手动触发任务：spends upstream quota"},
 }
 

@@ -46,8 +46,8 @@ cat > "$WORK/config.json" <<EOF2
 }
 EOF2
 
-GW_ADMIN_TOKEN=loadtest-admin "$BIN/gateway" serve -config "$WORK/config.json" \
-  -discover-on-start -probe-on-start >"$WORK/gateway.log" 2>&1 &
+GW_ADMIN_TOKEN=loadtest-admin "$BIN/freepool" serve -config "$WORK/config.json" \
+  -discover-on-start -probe-on-start >"$WORK/freepool.log" 2>&1 &
 GW_PID=$!
 for _ in $(seq 1 80); do curl -sf "http://$GW_ADDR/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
 

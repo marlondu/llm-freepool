@@ -1,16 +1,16 @@
 GO      ?= go
 BIN     := bin
 PKG     := ./...
-ENTRY   := ./cmd/gateway
+ENTRY   := ./cmd/freepool
 MOCK    := ./cmd/mockupstream
 CONFIG  ?= config.json
 
 # Stamp the release name into the binary so a deployed copy can be identified
-# from the binary alone ("gateway version"), with no git checkout next to it.
+# from the binary alone ("freepool version"), with no git checkout next to it.
 # Git also embeds the revision itself, so this only supplies the name.
 # Cross-compiles cleanly: VERSION/GOOS/GOARCH are all overridable.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.0.0-dev)
-LDFLAGS := -X llm-api-gateway/internal/buildinfo.Version=$(VERSION)
+LDFLAGS := -X llm-freepool/internal/buildinfo.Version=$(VERSION)
 
 
 NPM     ?= npm
@@ -40,10 +40,11 @@ CONSOLE_SOURCES := $(shell find web/src web/index.html web/package.json -newer i
 
 build: $(BIN)/.console-stamp
 	@mkdir -p $(BIN)
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/gateway $(ENTRY)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/freepool $(ENTRY)
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/mockupstream $(MOCK)
 
 $(BIN)/.console-stamp: $(CONSOLE_SOURCES)
+	@mkdir -p $(BIN)
 	@if [ -z "$(CONSOLE_SOURCES)" ] && [ -f internal/web/dist/index.html ]; then \
 		touch $@; \
 	else \
@@ -92,14 +93,14 @@ tidy: ## Tidy go.mod
 demo: ## End-to-end demo against the local mock relay (spends no upstream quota)
 	./scripts/demo.sh
 
-acceptance: ## Run the AT-1..AT-14 acceptance suite against the local mock relay
+acceptance: ## Run the AT-1..AT-19 acceptance suite against the local mock relay
 	./scripts/acceptance.sh
 
 loadtest: ## Measure gateway overhead and concurrency (NFR-1), mock-only
 	./scripts/loadtest.sh
 
 docker: ## Build the container image and start the compose stack
-	docker build -t llm-api-gateway:dev .
+	docker build -t llm-freepool:dev .
 	docker compose up -d
 
 init: ## Write a sample config.json
@@ -129,14 +130,14 @@ check-key: ## Report upstream quota per source (no inference quota)
 serve: ## Run the HTTP gateway
 	$(GO) run $(ENTRY) serve -config $(CONFIG)
 
-sdk-smoke: ## Run the official OpenAI + Anthropic SDKs against a running gateway (AT-4/AT-5)
+sdk-smoke: ## Run the official OpenAI + Anthropic SDKs against a running gateway (AT-4/AT-5, FR-6.11)
 	./scripts/sdk-smoke.sh
 
 mock: ## Run the mock relay alone
 	$(GO) run $(MOCK) -addr 127.0.0.1:9099
 
 run: build ## Build, then serve
-	$(BIN)/gateway serve -config $(CONFIG)
+	$(BIN)/freepool serve -config $(CONFIG)
 
 clean: ## Remove build artifacts and local state
 	rm -rf $(BIN) tmp

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/config"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/config"
 )
 
 // The login-backoff check is the one piece of T15 that lives in Go rather than in

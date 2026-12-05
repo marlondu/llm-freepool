@@ -24,7 +24,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${GATEWAY_PORT:-8787}"
 STATE_DIR="${WEB_DEV_STATE:-$ROOT/tmp/web-dev}"
-LOG="$ROOT/tmp/web-dev/gateway.log"
+LOG="$ROOT/tmp/web-dev/freepool.log"
 
 cd "$ROOT"
 mkdir -p "$STATE_DIR" tmp
@@ -38,7 +38,9 @@ DEV_TOKEN="${WEB_DEV_TOKEN:-web-dev-local-token}"
 if curl -sf -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
   echo "==> 已有网关在 127.0.0.1:$PORT 上运行，复用它（不会另起一个）"
 else
-  echo "==> 启动网关（state 目录 $STATE_DIR，日志 $LOG）"
+  # 这里的花括号不是装饰：bash 3.2（macOS）会把紧跟其后的多字节字符算进变量名，
+  # 于是 "$STATE_DIR，日志" 在 `set -u` 下报 `STATE_DIR<garbage>: unbound variable`。
+  echo "==> 启动网关（state 目录 ${STATE_DIR}，日志 ${LOG}）"
   echo "    配置用 $STATE_DIR/config.json 的副本——仓库里的 config.example.json 不会被改"
   # 配置用**副本**，不直接指向 config.example.json。
   #
@@ -50,8 +52,12 @@ else
   # 副本放在 state 目录里，所以整个开发会话的可写产物集中在一个可删的目录内。
   DEV_CONFIG="$STATE_DIR/config.json"
   cp "$ROOT/config.example.json" "$DEV_CONFIG"
-  GW_ADMIN_TOKEN="$DEV_TOKEN" OPENROUTER_API_KEY="${OPENROUTER_API_KEY:-dev-placeholder}" \
-    "$ROOT/bin/gateway" serve -config "$DEV_CONFIG" \
+  # 开发用的占位凭证直接写进加密库：环境变量已不再被读取（D23），
+  # 不给的话源会显示"缺密钥"，控制台的抓取/测试按钮点了就报错。
+  printf '%s' "dev-placeholder" | "$ROOT/bin/freepool" setkey -config "$DEV_CONFIG" \
+    -source openrouter -name openrouter -value - >/dev/null 2>&1 || true
+  GW_ADMIN_TOKEN="$DEV_TOKEN" \
+    "$ROOT/bin/freepool" serve -config "$DEV_CONFIG" \
     -state-dir "$STATE_DIR" >"$LOG" 2>&1 &
   GW_PID=$!
   # Wait for readiness rather than for the process to exist: with Type=simple the
@@ -77,8 +83,8 @@ else
   trap 'kill '"$GW_PID"' 2>/dev/null || true' EXIT INT TERM
 fi
 
-if [[ ! -x "$ROOT/bin/gateway" ]]; then
-  echo "==> bin/gateway 不存在，先 make build" >&2
+if [[ ! -x "$ROOT/bin/freepool" ]]; then
+  echo "==> bin/freepool 不存在，先 make build" >&2
   exit 1
 fi
 if [[ ! -d "$ROOT/web/node_modules" ]]; then

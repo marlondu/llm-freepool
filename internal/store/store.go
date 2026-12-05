@@ -124,8 +124,8 @@ func save[T any](path string, v T, backups int, indent bool) error {
 	// Hand the file to the state directory's owner.
 	//
 	// Why: the gateway's state directory belongs to the service account
-	// (llm-gateway), but operators also run the CLI as root — for example
-	// `sudo gateway keys -action create`. Without this, the CLI's atomic write
+	// (llm-freepool), but operators also run the CLI as root — for example
+	// `sudo freepool keys -action create`. Without this, the CLI's atomic write
 	// produces a root-owned keys.json, the running service can no longer read
 	// it, and every client key silently stops working while the service falls
 	// back to a stale backup. That was observed on a real deployment: revoked

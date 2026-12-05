@@ -1,5 +1,5 @@
 {
-  "name": "llm-api-gateway-console",
+  "name": "llm-freepool-console",
   "private": true,
   "type": "module",
   "description": "管理控制台。编译产物 dist/ 由 internal/web 通过 go:embed 编进二进制。",

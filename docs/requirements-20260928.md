@@ -24,7 +24,7 @@
 
 ### 1.1 持久化现状
 
-代码入口：`cmd/gateway/main.go:263` `stateFiles` / `:309` `persistState` / `:326` `persistKeys`；
+代码入口：`cmd/freepool/main.go:263` `stateFiles` / `:309` `persistState` / `:326` `persistKeys`；
 原子写在 `internal/store/store.go:71` `Save`（临时文件 → fsync → 备份轮转 → rename → 目录 fsync）。
 
 | 文件 | 大小（实测） | 写入时机 | 写入者 | 备份轮转 |
@@ -135,7 +135,7 @@ if limit > 0 { kept = kept[:limit] }  // 截断，不是分页
 | **`CGO_ENABLED=0` 静态构建** | `Makefile` build 目标；远端无 Go 工具链，交叉编译部署 | 排除 cgo 驱动 `mattn/go-sqlite3` |
 | 单二进制、单进程 | 同上 | 排除外部数据库服务（需额外部署与运维） |
 | 目标机 894 MB 内存 / 2 vCPU | 实测 | 数据库服务会与网关争内存；MySQL 典型 RSS 数百 MB |
-| 状态目录 0700、单写者假设 | 现有设计（`gateway.lock` + 警告） | 多实例共享写不是当前形态 |
+| 状态目录 0700、单写者假设 | 现有设计（`freepool.lock` + 警告） | 多实例共享写不是当前形态 |
 
 ### 2.3 候选方案对比
 
@@ -346,8 +346,8 @@ FR-13.7（跨文件一致性）在阶段 A 无法彻底解决——四个文件�
 | 管理 API 26 个路由 | `internal/admin/server.go` `mux.HandleFunc` 计数 |
 | 池查询为 Go 侧全量扫描 | `internal/admin/resources.go:219-242` |
 | 任务历史仅内存 100 条 | `internal/sched/sched.go:46,59` |
-| `state/` 缺 5 个 FR-12.2 要求的文件 | `docs/requirements.md` FR-12.2 与 `/var/lib/llm-api-gateway` 实际内容对比 |
-| `pool.json` 68,861 B / 单条 1,728 B / health 800 B | 远端实测（`/var/lib/llm-api-gateway/pool.json`） |
+| `state/` 缺 5 个 FR-12.2 要求的文件 | `docs/requirements.md` FR-12.2 与 `/var/lib/llm-freepool` 实际内容对比 |
+| `pool.json` 68,861 B / 单条 1,728 B / health 800 B | 远端实测（`/var/lib/llm-freepool/pool.json`） |
 | 24h 68 次推理、RSS 14 MB | 远端 nginx 访问日志 + `ps` |
 | 标准库有 `crypto/pbkdf2`、无 SQL 驱动 | 本地 Go 1.27 实测编译运行 + `/usr/local/go/src/crypto` 列表 |
 | 纯 Go SQLite 驱动现状 | `modernc.org/sqlite` v1.58.0、`ncruces/go-sqlite3` v0.35.4（pkg.go.dev，2026-09） |
@@ -375,9 +375,9 @@ FR-13.7（跨文件一致性）在阶段 A 无法彻底解决——四个文件�
 | 任务 | 内容 | 触及 | 验收证据 | 依赖 | 大小 |
 |---|---|---|---|---|---|
 | **T1** | 定义存储接口（池 / 密钥 / 预算 / 历史），以现有 JSON 实现为默认实现，逐个调用方迁移 | `internal/state`、调用方 | **已达成**：新增 `internal/state`（`PoolStore` / `BudgetStore` / `ConfigStore` / `KeyStore` 四个小接口 + `Files` 实现），`restoreState` / `persistState` / 管理面 `updateConfig` 全部改走接口。验收证据：**编码对齐为缩进时，接口层与直接 `store.Save` 逐字节一致**（同为 62,198 B），证明只是换了一层；AT-1~AT-14 14/14；旧缩进文件照常读入（JSON 解析与空白无关，**无需迁移**） | — | **L** |
-| **T2** | 状态文件改紧凑 JSON（去缩进），`config.json` 保持缩进，CLI 输出保持人类可读（D12） | `internal/store`、`internal/config` | **已达成**：`pool.json` 68,861 → 49,917 B（**-27.5%**，本地 62,198 → 44,472 B / -28.5%）；`config.json` 仍带缩进；`gateway pool` 输出未变；旧缩进文件可照常读入（JSON 解析与空白无关，无需迁移） | T1 | **S** |
+| **T2** | 状态文件改紧凑 JSON（去缩进），`config.json` 保持缩进，CLI 输出保持人类可读（D12） | `internal/store`、`internal/config` | **已达成**：`pool.json` 68,861 → 49,917 B（**-27.5%**，本地 62,198 → 44,472 B / -28.5%）；`config.json` 仍带缩进；`freepool pool` 输出未变；旧缩进文件可照常读入（JSON 解析与空白无关，无需迁移） | T1 | **S** |
 | **T3** | 条目分面落盘：冷面（身份/能力/健康/状态）与热面（请求统计 + 熔断）分文件，请求只写热面 | `internal/pool`、`internal/state`、持久化路径 | **已达成**：请求路径写入 **45,529 B → 7,337 B（-86%）**，且 `pool.json` 的 mtime 在真实请求后**未变**、`stats.json` 已改写；崩溃后仍能从完整文件恢复。**验收口径按实测修正**（见下方说明） | T1 | **M** |
-| **T4** | 列表查询下推：真分页（`limit`+`offset`）+ 排序（状态/创建时间/成功率/延迟/调用数/模型名） | `internal/admin/resources.go`、`internal/pool`、`cmd/gateway` | **已达成（口径按实测修正，见下方说明）**：`pool.List()` 成为唯一查询实现（`All()`、管理 API、`gateway pool` CLI 三处共用），50 行分页在 2000 条池上比旧路径快 **2.9 倍**、分配从每请求数千次降到 **4 次**；同参数两次结果一致（ID 兜底构成全序）；未测量条目在**两个方向上**都排最后 | T1 | **M** |
+| **T4** | 列表查询下推：真分页（`limit`+`offset`）+ 排序（状态/创建时间/成功率/延迟/调用数/模型名） | `internal/admin/resources.go`、`internal/pool`、`cmd/freepool` | **已达成（口径按实测修正，见下方说明）**：`pool.List()` 成为唯一查询实现（`All()`、管理 API、`freepool pool` CLI 三处共用），50 行分页在 2000 条池上比旧路径快 **2.9 倍**、分配从每请求数千次降到 **4 次**；同参数两次结果一致（ID 兜底构成全序）；未测量条目在**两个方向上**都排最后 | T1 | **M** |
 
 #### T3 实现说明：分面，而不是日志
 
@@ -405,7 +405,7 @@ FR-13.7（跨文件一致性）在阶段 A 无法彻底解决——四个文件�
 #### T4 实现说明：查询下推，但不是索引
 
 **做法**：过滤、排序、分页都放进 `pool.List(ListOptions)`，由它决定返回哪一页。
-`All()` 变成 `List(零值)` 的包装，管理 API 与 `gateway pool` CLI 都改成调它——原先
+`All()` 变成 `List(零值)` 的包装，管理 API 与 `freepool pool` CLI 都改成调它——原先
 handler 和 CLI 各有一份过滤循环，现在只有一份实现。
 
 **为什么这样就够**：旧的 handler 路径是"复制全池 → 全量排序 → 再复制一遍匹配项 →
@@ -453,7 +453,7 @@ handler 和 CLI 各有一份过滤循环，现在只有一份实现。
 | **T12** | 用户管理 API：建号 / 改角色 / 停用启用 / 重置口令；禁止删除或降级最后一个 admin | 新增 `internal/admin/users.go` | **已达成**：`POST /admin/api/users`、`PATCH /admin/api/users/{id}`、`POST /admin/api/users/{id}/password`、`DELETE /admin/api/users/{id}`，全部 `CapManageUser`（仅 admin）；最后一个 admin 的降级/停用/删除三条路径**各自**返回 409 `last_admin` 且账户**确实未变**；第二个 admin 存在时降级放行；**停用后下一次请求即 401**（同一 cookie）；**重置口令使全部旧会话立即失效**；名下还有密钥时删号返回 409 `owns_keys`；每次变更**先落盘再答复** | T10 | **M** |
 | **T13** | 管理员查看用户：列表与详情（角色/状态/最近登录/名下密钥数/用量） | 新增 `internal/admin/users_view.go` | **已达成**：`GET /admin/api/users`（列表）与 `GET /admin/api/users/{id}`（详情含名下密钥），均为 `CapViewUsers`（仅 admin，user 角色 403）；字段含 id/用户名/角色/状态/创建时间/最近登录/待改密标记/**名下密钥数**（分启用与停用）/ **`usage_today`**；信封带 `count`/`admins`/`enabled`；**系统级密钥不挂在任何人名下**；create/update 的答复与列表**同一个类型**，控制台两处渲染不可能不一致 | T11、T12 | **S** |
 | **T14** | 控制台：登录框支持账号密码、用户管理页、密钥页按归属过滤、无权限入口不渲染 | `internal/web/assets`、新增 `internal/admin/session_info.go` | **已达成**：登录框双通道（账号 / token，可切换）；新增 `GET /admin/api/session` 返回身份 + **能力清单**，控制台**按清单渲染**、不在 JS 里硬编码角色表；8 个 tab 与 4 个写表单按 `data-cap` 设闸；用户管理页（列表/建号/改角色/停用/重置口令/删除，生成口令只显示一次）；密钥页对 admin 显归属列、对 user 说明只见自己的；**未改密时整个界面只剩改密卡** | T8、T10、T11、T13 | **L** |
-| **T15** | `verify.sh` 增加：默认口令检查、用户数与登录退避配置检查 | `deploy/verify.sh`、`cmd/gateway/accounts.go`、`checkconfig.go` | **已达成**（部署 `793198c` 之后的 `2f0…`，见提交）：新增 `== accounts ==` 段，**发放口令仍在用**（`must_change_password`）**FAIL**、**无启用管理员** FAIL、无账户 FAIL、`users.json` 缺失 FAIL，计数与花名册以 `note` 列出；登录退避检查放在 **`check-config`**（`login_backoff` finding）并按**生效值**判定，输出生效数字；正常部署全绿（线上 33 项 OK） | T7 | **S** |
+| **T15** | `verify.sh` 增加：默认口令检查、用户数与登录退避配置检查 | `deploy/verify.sh`、`cmd/freepool/accounts.go`、`checkconfig.go` | **已达成**（部署 `793198c` 之后的 `2f0…`，见提交）：新增 `== accounts ==` 段，**发放口令仍在用**（`must_change_password`）**FAIL**、**无启用管理员** FAIL、无账户 FAIL、`users.json` 缺失 FAIL，计数与花名册以 `note` 列出；登录退避检查放在 **`check-config`**（`login_backoff` finding）并按**生效值**判定，输出生效数字；正常部署全绿（线上 33 项 OK） | T7 | **S** |
 
 #### T5 实现说明：挂在 choke point 上，而不是每个 handler
 
@@ -930,7 +930,7 @@ T15 要加三样东西，它们**不都该写在 shell 里**：
    （`root/root` 在建号时就被 `account.CheckDefaultPassword` 拒绝，手改 `users.json`
    也凑不出匹配的哈希）。理由写在脚本注释里，因为下一个"helpful"的人很可能想加回
    那次登录尝试。
-2. **用户数检查**（`verify.sh`）——计数由**新的 `gateway accounts` 子命令**给出。
+2. **用户数检查**（`verify.sh`）——计数由**新的 `freepool accounts` 子命令**给出。
    一开始我用一段 Python heredoc 解析 `users.json`，那是个退步：`verify.sh` 原本
    只用 coreutils，python3 在最小化镜像上未必有；而且**用 shell 解析一个程序可以随意
    改变结构的 JSON 文件，报出来的会是零而不是失败**——一个把"没有账户"和"解析失败"
@@ -956,7 +956,7 @@ stdout，于是同一份输出两次运行**永远不同**（时间戳）——�
 无启用管理员 FAIL、**被停用的管理员不算管理员**、空目录 FAIL、`users.json` 缺失 FAIL、
 以及**输出里不出现任何凭证形状的字符串**。
 
-该测试脚本**总是重新构建**到临时目录。复用 `bin/gateway` 的第一版踩了这个坑：
+该测试脚本**总是重新构建**到临时目录。复用 `bin/freepool` 的第一版踩了这个坑：
 `bin/` 里是**加 `accounts` 子命令之前**的旧产物，于是 7 个与检查本身无关的失败
 看起来像"测试坏了"，而真相是**陈旧产物**。
 
@@ -1006,7 +1006,7 @@ stdout，于是同一份输出两次运行**永远不同**（时间戳）——�
 
 **做法**：`internal/sched` 的运行历史落盘到 `tasks.jsonl`（`internal/journal` 的第三个
 使用者），保留 7 天。管理面 `GET /admin/api/tasks` 支持 `?failed=true&job=&since=`，
-CLI 加 `gateway tasks`。
+CLI 加 `freepool tasks`。
 
 **但真正的障碍不是"怎么落盘"，是 `keys` 任务每秒跑一次。** 落盘全部运行 = 每天 86,400
 条，而旧的 `histCap=100` 内存上限意味着**历史只有约 100 秒的 keys 记录**——probe 自己

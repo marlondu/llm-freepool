@@ -10,14 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"llm-api-gateway/internal/account"
-	"llm-api-gateway/internal/catalog"
-	"llm-api-gateway/internal/store"
-	"llm-api-gateway/internal/upstream"
+	"llm-freepool/internal/account"
+	"llm-freepool/internal/catalog"
+	"llm-freepool/internal/store"
+	"llm-freepool/internal/upstream"
 )
 
 // SchemaVersion is the current config schema.
@@ -31,8 +32,17 @@ type Config struct {
 	Sources       []Source `json:"sources"`
 	Probe         Probe    `json:"probe"`
 	Policy        Policy   `json:"policy"`
-	Schedule      Schedule `json:"schedule"`
-	Security      Security `json:"security"`
+	// Policies are additional named routing policies. Their names are the model
+	// names a client may request (FR-4.7): `{"model":"vision"}` routes with the
+	// `vision` policy. The unnamed `policy` above is the default policy, whose
+	// name is router.DefaultPolicyName ("auto").
+	//
+	// Keeping the default outside this slice is what makes the change
+	// migration-free: every existing config.json already describes auto, and no
+	// file ever needs to say the same thing twice.
+	Policies []NamedPolicy `json:"policies,omitempty"`
+	Schedule Schedule      `json:"schedule"`
+	Security Security      `json:"security"`
 }
 
 // Server configures the HTTP listener.
@@ -72,11 +82,25 @@ type Source struct {
 	Type    string `json:"type"`
 	BaseURL string `json:"base_url"`
 
-	// APIKeyEnv names the environment variable holding the credential, so
-	// secrets stay out of the config file (FR-10.2).
-	APIKeyEnv string `json:"api_key_env"`
-	// ExtraAPIKeyEnvs adds more accounts for the same relay (FR-1.3).
-	ExtraAPIKeyEnvs []string `json:"extra_api_key_envs"`
+	// APIKey names this relay's single credential in the encrypted secret
+	// store (FR-10.2 as amended by D23). The name is not a secret; the value
+	// lives in <state_dir>/secrets.json and never in this file.
+	//
+	// One source has exactly one credential (D24): multiple accounts behind
+	// one relay is a different feature, and the old list-of-names shape made
+	// the console ask for names the operator had no use for.
+	APIKey string `json:"api_key"`
+
+	// APIKeyEnv is the pre-D23 spelling, kept so an existing config keeps
+	// loading. It is read only to seed the secret store on first start;
+	// nothing reads the environment afterwards.
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+
+	// ExtraAPIKeyEnvs is the pre-D24 spelling of "more than one credential per
+	// source". It is accepted and ignored (D24): a config written by an older
+	// build must keep loading, and the field is only ever a list of variable
+	// names, never a credential.
+	ExtraAPIKeyEnvs []string `json:"extra_api_key_envs,omitempty"`
 
 	ExtraHeaders map[string]string `json:"extra_headers"`
 
@@ -186,7 +210,79 @@ type Policy struct {
 	// is taken literally, so a term can be switched off with 0.
 	Weights   *WeightsConfig   `json:"weights"`
 	Penalties *PenaltiesConfig `json:"penalties"`
-	Breaker   *BreakerConfig   `json:"breaker"`
+
+	// Breaker is deployment-wide: the circuit state is attached to pool entries,
+	// not to a policy, so only the default policy may set it. Validate rejects it
+	// on a named policy rather than ignoring it, because "configured but never
+	// read" is the kind of silent divergence this codebase keeps paying for.
+	Breaker *BreakerConfig `json:"breaker"`
+
+	// Hard requirements added to every request that uses this policy. They are
+	// what makes a named policy more than a different set of weights: "vision"
+	// means the candidate must be able to read images whatever the request looks
+	// like.
+	RequireTools  *bool `json:"require_tools"`
+	RequireVision *bool `json:"require_vision"`
+	// MinContext is a floor on the model's context window, in tokens. Zero means
+	// no floor beyond what the request itself needs.
+	MinContext int `json:"min_context"`
+	// Sources restricts the policy to these source ids. Empty means every source.
+	Sources []string `json:"sources"`
+}
+
+// NamedPolicy is one additional routing policy. Its Name is the virtual model
+// name a client sends, so the field is the API contract and cannot be renamed
+// without breaking callers.
+type NamedPolicy struct {
+	Name string `json:"name"`
+	// Description is shown by clients that display model descriptions and by the
+	// console, so an operator can tell two policies apart without opening them.
+	Description string `json:"description,omitempty"`
+	Policy
+}
+
+// ToolsRequired reports whether the policy demands tool support.
+func (p Policy) ToolsRequired() bool { return p.RequireTools != nil && *p.RequireTools }
+
+// VisionRequired reports whether the policy demands image support.
+func (p Policy) VisionRequired() bool { return p.RequireVision != nil && *p.RequireVision }
+
+// Policy name rules. A name is a model id on the wire, so it is deliberately
+// narrower than a free-form label:
+//
+//   - no "/" or ":" — those are how catalog model ids are built, so a policy can
+//     never shadow a real model by accident;
+//   - lowercase only — model ids are compared byte-for-byte and clients differ in
+//     whether they lowercase a name;
+//   - 32 bytes is plenty for the names an operator reads out loud ("vision",
+//     "long-context", "cheap").
+const (
+	policyNamePattern = `^[a-z][a-z0-9_-]{0,31}$`
+	// MaxPolicies bounds the model list; it is a client dropdown, not a database.
+	MaxPolicies = 32
+)
+
+var policyNameRe = regexp.MustCompile(policyNamePattern)
+
+// reservedPolicyNames explains why a name cannot be created. "free" is reserved
+// because RemovedVirtual() must keep answering "use auto" for clients configured
+// with it; a live policy named "free" would silently change what that request
+// does. "free:newest" needs no entry: the name grammar has no colon, so it can
+// never be a policy.
+var reservedPolicyNames = map[string]string{
+	"auto": "the default policy already uses this name",
+	"free": "this name was retired; clients still get a rename hint for it",
+}
+
+// ValidatePolicyName reports whether name may be used for a policy.
+func ValidatePolicyName(name string) error {
+	if !policyNameRe.MatchString(name) {
+		return fmt.Errorf("policy name %q must match %s (lowercase letters, digits, '-' and '_'; max 32)", name, policyNamePattern)
+	}
+	if why, reserved := reservedPolicyNames[name]; reserved {
+		return fmt.Errorf("policy name %q is reserved: %s", name, why)
+	}
+	return nil
 }
 
 // WeightsConfig is the routing score configuration (FR-5.1).
@@ -411,12 +507,12 @@ func Default() Config {
 			LoginBackoffDecaySeconds: 1800,
 		},
 		Sources: []Source{{
-			ID:        "openrouter",
-			Name:      "OpenRouter",
-			Type:      TypeOpenRouter,
-			BaseURL:   "https://openrouter.ai/api/v1",
-			APIKeyEnv: "OPENROUTER_API_KEY",
-			Enabled:   &enabled,
+			ID:      "openrouter",
+			Name:    "OpenRouter",
+			Type:    TypeOpenRouter,
+			BaseURL: "https://openrouter.ai/api/v1",
+			APIKey:  "OPENROUTER_API_KEY",
+			Enabled: &enabled,
 		}},
 	}
 }
@@ -492,6 +588,23 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Policy.MaxAttempts == 0 {
 		c.Policy.MaxAttempts = def.Policy.MaxAttempts
+	}
+	for i := range c.Policies {
+		p := &c.Policies[i]
+		// Each named policy defaults independently rather than inheriting from
+		// auto at load time: a policy that silently changed behaviour because
+		// somebody edited auto would be the kind of coupling that is impossible
+		// to debug. The console's "copy from auto" is how a policy gets auto's
+		// values, and from then on it owns them.
+		if p.OnlyFree == nil {
+			p.OnlyFree = def.Policy.OnlyFree
+		}
+		if p.RequireProbePass == nil {
+			p.RequireProbePass = def.Policy.RequireProbePass
+		}
+		if p.MaxAttempts == 0 {
+			p.MaxAttempts = def.Policy.MaxAttempts
+		}
 	}
 
 	if c.Schedule.DiscoverSeconds == 0 {
@@ -598,25 +711,7 @@ func (c *Config) Validate() error {
 			problems = append(problems, "probe.levels: unknown level "+l)
 		}
 	}
-	if c.Policy.Weights != nil {
-		w := c.Policy.Weights
-		for name, v := range map[string]float64{
-			"newest": w.Newest, "success": w.Success, "latency": w.Latency,
-			"context_fit": w.ContextFit, "manual": w.Manual,
-		} {
-			if v < 0 {
-				problems = append(problems, "policy.weights."+name+" cannot be negative")
-			}
-		}
-		if w.TargetLatencyMS < 0 {
-			problems = append(problems, "policy.weights.target_latency_ms cannot be negative")
-		}
-	}
-	if c.Policy.Penalties != nil {
-		if c.Policy.Penalties.RateLimit < 0 || c.Policy.Penalties.RecentFail < 0 {
-			problems = append(problems, "policy.penalties cannot be negative")
-		}
-	}
+	problems = append(problems, c.Policy.validatePolicy("policy", seen)...)
 	if c.Policy.Breaker != nil {
 		b := c.Policy.Breaker
 		if b.ErrorRate < 0 || b.ErrorRate > 1 {
@@ -629,14 +724,12 @@ func (c *Config) Validate() error {
 			problems = append(problems, "policy.breaker.cooldown_seconds cannot exceed max_cooldown_seconds")
 		}
 	}
+	problems = append(problems, c.validateNamedPolicies(seen)...)
 	if c.Probe.DailyL2Limit != nil && c.Probe.Limit() < 0 {
 		// A negative limit means unlimited, which is allowed.
 	}
 	if c.Probe.Concurrency < 0 {
 		problems = append(problems, "probe.concurrency cannot be negative")
-	}
-	if c.Policy.MaxAttempts < 0 {
-		problems = append(problems, "policy.max_attempts cannot be negative")
 	}
 	if c.Security.EventMaxBytes < 0 {
 		// Rotation is what keeps one append-only file from growing without
@@ -669,6 +762,93 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// validatePolicy checks one policy definition. where prefixes each message so a
+// config with several policies says which one is wrong; sourceIDs is the set of
+// configured source ids, used by the per-policy source allowlist.
+func (p Policy) validatePolicy(where string, sourceIDs map[string]bool) []string {
+	var problems []string
+	add := func(msg string) { problems = append(problems, where+": "+msg) }
+
+	// Zero is "omitted" and is repaired by applyDefaults; only a negative value is
+	// an error. The admin API additionally refuses < 1, because there a zero would
+	// mean a live policy that never attempts anything.
+	if p.MaxAttempts < 0 {
+		add("max_attempts cannot be negative")
+	}
+	if p.MinContext < 0 {
+		add("min_context cannot be negative")
+	}
+	if w := p.Weights; w != nil {
+		for name, v := range map[string]float64{
+			"newest": w.Newest, "success": w.Success, "latency": w.Latency,
+			"context_fit": w.ContextFit, "manual": w.Manual,
+		} {
+			if v < 0 {
+				add("weights." + name + " cannot be negative")
+			}
+		}
+		if w.TargetLatencyMS < 0 {
+			add("weights.target_latency_ms cannot be negative")
+		}
+	}
+	if p.Penalties != nil && (p.Penalties.RateLimit < 0 || p.Penalties.RecentFail < 0) {
+		add("penalties cannot be negative")
+	}
+	for _, id := range p.Sources {
+		if !sourceIDs[id] {
+			add("sources references unknown source " + id)
+		}
+	}
+	return problems
+}
+
+// validateNamedPolicies checks the named policy list: names, duplicates, size and
+// the fields that only make sense on the default policy.
+func (c *Config) validateNamedPolicies(sourceIDs map[string]bool) []string {
+	var problems []string
+	if len(c.Policies) > MaxPolicies-1 {
+		problems = append(problems, fmt.Sprintf(
+			"policies: at most %d named policies are supported (found %d)",
+			MaxPolicies-1, len(c.Policies)))
+	}
+
+	// names is local: sourceIDs belongs to the caller and must stay read-only, or
+	// a policy named like a source would be reported as a duplicate.
+	names := make(map[string]bool, len(c.Policies))
+	for i := range c.Policies {
+		np := &c.Policies[i]
+		where := fmt.Sprintf("policies[%d]", i)
+		if np.Name == "" {
+			problems = append(problems, where+": name is required")
+			continue
+		}
+		where = fmt.Sprintf("policies[%d] (%s)", i, np.Name)
+
+		if err := ValidatePolicyName(np.Name); err != nil {
+			problems = append(problems, where+": "+err.Error())
+		}
+		if names[np.Name] {
+			problems = append(problems, where+": duplicate name")
+		}
+		names[np.Name] = true
+
+		if len(np.Description) > 200 {
+			problems = append(problems, where+": description is longer than 200 characters")
+		}
+		if strings.ContainsAny(np.Description, "\r\n") {
+			problems = append(problems, where+": description must be a single line")
+		}
+		// Silently accepting a breaker here would be worse than rejecting it: the
+		// console would show it, the router would never read it, and the operator
+		// would have no way to notice.
+		if np.Breaker != nil {
+			problems = append(problems, where+": breaker is a deployment setting; set policy.breaker on the default policy instead")
+		}
+		problems = append(problems, np.Policy.validatePolicy(where, sourceIDs)...)
+	}
+	return problems
+}
+
 func validSourceType(t string) bool {
 	switch t {
 	case TypeOpenRouter, TypeOpenAICompat, TypeAnthropicOnly, TypeModelScope, TypeManual:
@@ -695,34 +875,26 @@ func (c *Config) ApplyEnvOverrides() {
 
 func intPtr(v int) *int { return &v }
 
-// KeyEnvs returns every environment variable name holding a credential, for
-// the "which secrets are missing" startup report.
-func (s Source) KeyEnvs() []string {
-	out := make([]string, 0, 1+len(s.ExtraAPIKeyEnvs))
-	if s.APIKeyEnv != "" {
-		out = append(out, s.APIKeyEnv)
+// KeyName returns the credential name for this source in the secret store.
+//
+// The pre-D23 env-var spelling is folded in so an existing config keeps
+// working: the variable name becomes the store name. Nothing here reads the
+// environment; that is the point of D23.
+//
+// An empty string means the source has no credential (a public relay).
+func (s Source) KeyName() string {
+	if s.APIKey != "" {
+		return s.APIKey
 	}
-	out = append(out, s.ExtraAPIKeyEnvs...)
-	return out
+	return s.APIKeyEnv
 }
 
-// Secrets resolves the configured credentials, skipping unset variables.
-func (s Source) Secrets() []Secret {
-	envs := s.KeyEnvs()
-	out := make([]Secret, 0, len(envs))
-	for _, env := range envs {
-		if v := os.Getenv(env); v != "" {
-			out = append(out, Secret{Env: env, Value: v})
-		}
-	}
-	return out
-}
-
-// Secret is one resolved credential.
-type Secret struct {
-	Env   string
-	Value string
-}
+// UsesLegacyEnv reports whether this source still relies on the pre-D23
+// env-var spelling, so the wiring can seed the secret store once.
+//
+// ExtraAPIKeyEnvs is deliberately excluded: D24 made it a no-op, and treating
+// it as legacy would re-seed credentials the operator has since replaced.
+func (s Source) UsesLegacyEnv() bool { return s.APIKeyEnv != "" }
 
 // DiscoveryInterval returns the catalog refresh period.
 func (c Config) DiscoveryInterval() time.Duration {
@@ -757,7 +929,7 @@ func durationOrDefault(seconds int, def time.Duration) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// Sample returns the example configuration written by `gateway init`.
+// Sample returns the example configuration written by `freepool init`.
 func Sample() Config {
 	cfg := Default()
 	cfg.SchemaVersion = SchemaVersion

@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-api-gateway/internal/store"
+	"llm-freepool/internal/store"
 )
 
 // FileName is the user directory inside the state directory.
