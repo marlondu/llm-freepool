@@ -14,8 +14,8 @@ import (
 	"llm-freepool/internal/auth"
 	"llm-freepool/internal/config"
 	"llm-freepool/internal/credential"
+	"llm-freepool/internal/policy"
 	"llm-freepool/internal/pool"
-	"llm-freepool/internal/router"
 	"llm-freepool/internal/routes"
 	"llm-freepool/internal/sched"
 )
@@ -670,16 +670,17 @@ func (s *Server) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
-	policy := cfg.Policy
+	pol := cfg.Policy
 	probeCfg := cfg.Probe
+	proj := policy.Project(pol)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"only_free":          boolOr(policy.OnlyFree, true),
-		"require_probe_pass": boolOr(policy.RequireProbePass, true),
-		"max_attempts":       policy.MaxAttempts,
-		"weights":            effectiveWeights(policy.Weights),
-		"penalties":          effectivePenalties(policy.Penalties),
-		"breaker":            effectiveBreaker(policy.Breaker),
+		"only_free":          boolOr(pol.OnlyFree, true),
+		"require_probe_pass": boolOr(pol.RequireProbePass, true),
+		"max_attempts":       pol.MaxAttempts,
+		"weights":            proj.WeightsConfig,
+		"penalties":          proj.PenaltiesConfig,
+		"breaker":            proj.BreakerConfig,
 		"probe": map[string]any{
 			"enabled":                   probeCfg.IsEnabled(),
 			"daily_l2_limit_per_source": probeCfg.Limit(),
@@ -1029,55 +1030,6 @@ func (s *Server) maySeeDecision(p auth.Principal, keyID string) bool {
 // Latency, ...) are left exactly as stored, because for them zero *is*
 // meaningful: a weight of zero switches that term off, which is a decision the
 // operator is entitled to make.
-
-func effectiveWeights(w *config.WeightsConfig) config.WeightsConfig {
-	if w != nil {
-		out := *w
-		d := router.DefaultWeights()
-		if out.TargetLatencyMS <= 0 {
-			out.TargetLatencyMS = d.TargetLatencyMS
-		}
-		if out.RecentFailWindowSeconds <= 0 {
-			out.RecentFailWindowSeconds = int(d.RecentFailWindow / time.Second)
-		}
-		return out
-	}
-	d := router.DefaultWeights()
-	return config.WeightsConfig{
-		Newest: d.Newest, Success: d.Success, Latency: d.Latency,
-		ContextFit: d.ContextFit, Manual: d.Manual,
-		TargetLatencyMS:         d.TargetLatencyMS,
-		RecentFailWindowSeconds: int(d.RecentFailWindow / time.Second),
-	}
-}
-
-func effectivePenalties(p *config.PenaltiesConfig) config.PenaltiesConfig {
-	if p != nil {
-		return *p
-	}
-	d := router.DefaultWeights()
-	return config.PenaltiesConfig{RateLimit: d.PenaltyRateLimit, RecentFail: d.PenaltyRecentFail}
-}
-
-func effectiveBreaker(b *config.BreakerConfig) config.BreakerConfig {
-	if b != nil {
-		out := *b
-		// Repaired for the same reason as in effectiveWeights: the breaker already
-		// substitutes this default at construction, so a stored zero is not in force.
-		if out.ProbeWindowSeconds <= 0 {
-			out.ProbeWindowSeconds = int(pool.DefaultBreakerPolicy().ProbeWindow / time.Second)
-		}
-		return out
-	}
-	d := pool.DefaultBreakerPolicy()
-	return config.BreakerConfig{
-		MinSamples:         d.MinSamples,
-		ErrorRate:          d.ErrorRate,
-		CooldownSeconds:    int(d.BaseCooldown / time.Second),
-		MaxCooldownSeconds: int(d.MaxCooldown / time.Second),
-		ProbeWindowSeconds: int(d.ProbeWindow / time.Second),
-	}
-}
 
 // --- helpers ---
 

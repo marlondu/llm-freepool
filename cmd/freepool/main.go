@@ -47,6 +47,7 @@ import (
 	"llm-freepool/internal/gateway"
 	"llm-freepool/internal/journal"
 	"llm-freepool/internal/metrics"
+	"llm-freepool/internal/policy"
 	"llm-freepool/internal/pool"
 	"llm-freepool/internal/probe"
 	"llm-freepool/internal/router"
@@ -725,52 +726,12 @@ func discoveredState(cfg config.Config) pool.State {
 	return pool.StateAvailable
 }
 
-// routingConfig maps the policy section onto the router and breaker defaults.
-// A missing sub-object means "use the defaults"; a present one is taken
-// literally so individual terms can be switched off with 0.
+// routingConfig maps the policy section onto the router and breaker values.
+// The projection lives in internal/policy so the console shows the same
+// effective values routing uses (AGENTS.md rule 6).
 func routingConfig(cfg config.Config) (router.Weights, pool.BreakerPolicy) {
-	weights := policyWeights(cfg.Policy)
-
-	breaker := pool.DefaultBreakerPolicy()
-	if b := cfg.Policy.Breaker; b != nil {
-		if b.MinSamples > 0 {
-			breaker.MinSamples = b.MinSamples
-		}
-		if b.ErrorRate > 0 {
-			breaker.ErrorRate = b.ErrorRate
-		}
-		if b.CooldownSeconds > 0 {
-			breaker.BaseCooldown = time.Duration(b.CooldownSeconds) * time.Second
-		}
-		if b.MaxCooldownSeconds > 0 {
-			breaker.MaxCooldown = time.Duration(b.MaxCooldownSeconds) * time.Second
-		}
-		if b.ProbeWindowSeconds > 0 {
-			breaker.ProbeWindow = time.Duration(b.ProbeWindowSeconds) * time.Second
-		}
-	}
-	return weights, breaker
-}
-
-// policyWeights projects one policy's weights and penalties onto the router's
-// Weights. The breaker is deliberately absent: it is deployment-wide state that
-// lives on pool entries, not on a policy.
-func policyWeights(p config.Policy) router.Weights {
-	weights := router.DefaultWeights()
-	if w := p.Weights; w != nil {
-		weights.Newest = w.Newest
-		weights.Success = w.Success
-		weights.Latency = w.Latency
-		weights.ContextFit = w.ContextFit
-		weights.Manual = w.Manual
-		weights.TargetLatencyMS = w.TargetLatencyMS
-		weights.RecentFailWindow = time.Duration(w.RecentFailWindowSeconds) * time.Second
-	}
-	if pen := p.Penalties; pen != nil {
-		weights.PenaltyRateLimit = pen.RateLimit
-		weights.PenaltyRecentFail = pen.RecentFail
-	}
-	return weights
+	proj := policy.Project(cfg.Policy)
+	return proj.Weights, proj.Breaker
 }
 
 // buildPolicies projects the configuration onto the router's named policy list.
@@ -780,30 +741,11 @@ func policyWeights(p config.Policy) router.Weights {
 // policies follow in file order, and that order is what /v1/models advertises.
 func buildPolicies(cfg config.Config) []router.Policy {
 	out := make([]router.Policy, 0, 1+len(cfg.Policies))
-	out = append(out, toRouterPolicy(cfg.Policy, router.DefaultPolicyName, router.DefaultPolicyDescription))
+	out = append(out, policy.ProjectPolicy(cfg.Policy, router.DefaultPolicyName, router.DefaultPolicyDescription))
 	for _, np := range cfg.Policies {
-		out = append(out, toRouterPolicy(np.Policy, np.Name, np.Description))
+		out = append(out, policy.ProjectPolicy(np.Policy, np.Name, np.Description))
 	}
 	return out
-}
-
-func toRouterPolicy(p config.Policy, name, description string) router.Policy {
-	sources := p.Sources
-	if len(sources) > 0 {
-		sources = append([]string(nil), sources...)
-	}
-	return router.Policy{
-		Name:              name,
-		Description:       description,
-		Weights:           policyWeights(p),
-		OnlyFree:          p.FreeOnly(),
-		IncludeUnverified: !p.ProbeRequired(),
-		MaxAttempts:       p.MaxAttempts,
-		RequireTools:      p.ToolsRequired(),
-		RequireVision:     p.VisionRequired(),
-		MinContext:        p.MinContext,
-		Sources:           sources,
-	}
 }
 
 // --- probing ---

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"llm-freepool/internal/config"
+	"llm-freepool/internal/policy"
 	"llm-freepool/internal/router"
 )
 
@@ -132,6 +133,7 @@ func policyView(name, description string, builtin bool, p config.Policy) map[str
 	if sources == nil {
 		sources = []string{}
 	}
+	proj := policy.Project(p)
 	return map[string]any{
 		"name":               name,
 		"description":        description,
@@ -143,8 +145,8 @@ func policyView(name, description string, builtin bool, p config.Policy) map[str
 		"require_vision":     p.VisionRequired(),
 		"min_context":        p.MinContext,
 		"sources":            sources,
-		"weights":            effectiveWeights(p.Weights),
-		"penalties":          effectivePenalties(p.Penalties),
+		"weights":            proj.WeightsConfig,
+		"penalties":          proj.PenaltiesConfig,
 	}
 }
 
@@ -164,7 +166,7 @@ func policiesView(cfg config.Config) map[string]any {
 		"default":  router.DefaultPolicyName,
 		"policies": list,
 		"global": map[string]any{
-			"breaker": effectiveBreaker(cfg.Policy.Breaker),
+			"breaker": policy.Project(cfg.Policy).BreakerConfig,
 			"probe": map[string]any{
 				"enabled":                   probeCfg.IsEnabled(),
 				"daily_l2_limit_per_source": probeCfg.Limit(),
