@@ -1,18 +1,15 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
-	"llm-freepool/internal/anthropic"
 	"llm-freepool/internal/pool"
 	"llm-freepool/internal/responses"
 	"llm-freepool/internal/router"
-	"llm-freepool/internal/sse"
 	"llm-freepool/internal/translate"
 )
 
@@ -155,32 +152,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		// served through chat completions, so the reply must be read as chat
 		// too. Checking Anthropic first would parse a chat body as a Messages
 		// object, which decodes to an empty reply rather than an error.
-		upstreamOpenAI, upstreamAnthropic := s.sourceProtocols(cand)
-		if upstreamAnthropic && !upstreamOpenAI {
-			// The relay answered in Messages format; normalise it to chat
-			// first so there is one path into Responses.
-			switch {
-			case req.Stream && isEventStream(resp):
-				return s.anthropicStreamToResponses(out, resp.Body, cand, opts)
-			case req.Stream:
-				return s.anthropicJSONToResponsesStream(out, resp.Body, cand, opts)
-			case isEventStream(resp):
-				return s.anthropicStreamToResponsesJSON(out, resp.Body, cand, opts)
-			default:
-				return s.anthropicJSONToResponses(out, resp.Body, cand, opts)
-			}
+		openaiProto, anthropicProto := s.sourceProtocols(cand)
+		upstream := "openai"
+		if !openaiProto && anthropicProto {
+			upstream = "anthropic"
 		}
-		switch {
-		case req.Stream && isEventStream(resp):
-			return s.openAIStreamToResponses(out, resp.Body, cand, opts)
-		case req.Stream:
-			// The relay ignored stream=true; synthesise the event sequence.
-			return s.openAIJSONToResponsesStream(out, resp.Body, cand, opts)
-		case isEventStream(resp):
-			return s.openAIStreamToResponsesJSON(out, resp.Body, cand, opts)
-		default:
-			return s.openAIJSONToResponses(out, resp.Body, cand, opts)
-		}
+		return translate.Select("responses", upstream, req.Stream, isEventStream(resp), cand.ModelID, opts)(out, resp.Body)
 	}
 
 	s.serveCandidates(w, r, cands, attemptSpec{
@@ -238,270 +215,3 @@ func unknownResponseFields(body []byte, limit int) []string {
 
 // openAIJSONToResponses converts a buffered chat completion into a Responses
 // object.
-func (s *Server) openAIJSONToResponses(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	chat, err := readChatCompletion(body)
-	if err != nil {
-		return 0, err
-	}
-	return writeResponsesJSON(out, chat, cand, opts)
-}
-
-// openAIStreamToResponses converts an OpenAI SSE stream into Responses events.
-func (s *Server) openAIStreamToResponses(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	counter := &countWriter{w: out}
-	reader := sse.NewReader(body)
-	conv := translate.NewO2RStream("", cand.ModelID, opts)
-
-	emit := func(events []sse.Event) error {
-		for _, ev := range events {
-			if _, err := counter.Write(sse.Encode(ev)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for {
-		ev, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return counter.n, err
-		}
-		if translate.IsDone(ev.Data) || ev.Data == "" {
-			continue
-		}
-		var chunk translate.OpenAIStreamChunk
-		if err := json.Unmarshal([]byte(ev.Data), &chunk); err != nil {
-			// Skip payloads the converter cannot use rather than breaking a
-			// stream that is otherwise fine.
-			continue
-		}
-		if err := emit(conv.Handle(chunk)); err != nil {
-			return counter.n, err
-		}
-	}
-	if err := emit(conv.Finish()); err != nil {
-		return counter.n, err
-	}
-	return counter.n, nil
-}
-
-// openAIStreamToResponsesJSON handles a relay that streamed although the client
-// asked for a single body: the events are reassembled into one response.
-func (s *Server) openAIStreamToResponsesJSON(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	reader := sse.NewReader(body)
-	conv := translate.NewO2RStream("", cand.ModelID, opts)
-	var events []sse.Event
-
-	for {
-		ev, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return 0, err
-		}
-		if translate.IsDone(ev.Data) || ev.Data == "" {
-			continue
-		}
-		var chunk translate.OpenAIStreamChunk
-		if err := json.Unmarshal([]byte(ev.Data), &chunk); err != nil {
-			continue
-		}
-		events = append(events, conv.Handle(chunk)...)
-	}
-	events = append(events, conv.Finish()...)
-
-	converted := translate.AssembleResponsesResponse(events)
-	return writeResponsesObject(out, converted)
-}
-
-// openAIJSONToResponsesStream turns a single completion into the Responses event
-// sequence, for relays that ignore stream=true.
-func (s *Server) openAIJSONToResponsesStream(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	chat, err := readChatCompletion(body)
-	if err != nil {
-		return 0, err
-	}
-	counter := &countWriter{w: out}
-	for _, ev := range translate.StreamFromChatResponse(chat, withModel(opts, cand)) {
-		if _, err := counter.Write(sse.Encode(ev)); err != nil {
-			return counter.n, err
-		}
-	}
-	return counter.n, nil
-}
-
-// --- Anthropic upstream -> Responses client ---
-
-// anthropicJSONToResponses converts a buffered Messages response into a
-// Responses object.
-func (s *Server) anthropicJSONToResponses(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	chat, err := readAnthropicCompletion(body)
-	if err != nil {
-		return 0, err
-	}
-	return writeResponsesJSON(out, chat, cand, opts)
-}
-
-// anthropicStreamToResponses converts an Anthropic event stream into Responses
-// events by normalising it to OpenAI chunks first.
-func (s *Server) anthropicStreamToResponses(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	counter := &countWriter{w: out}
-	reader := sse.NewReader(body)
-	a2o := translate.NewA2OStream("", cand.ModelID)
-	o2r := translate.NewO2RStream("", cand.ModelID, opts)
-
-	emit := func(events []sse.Event) error {
-		for _, ev := range events {
-			if _, err := counter.Write(sse.Encode(ev)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for {
-		ev, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return counter.n, err
-		}
-		if ev.Data == "" && ev.Name == "" {
-			continue
-		}
-		for _, chunk := range a2o.Handle(ev) {
-			if err := emit(o2r.Handle(chunk)); err != nil {
-				return counter.n, err
-			}
-		}
-	}
-	for _, chunk := range a2o.Finish() {
-		if err := emit(o2r.Handle(chunk)); err != nil {
-			return counter.n, err
-		}
-	}
-	if err := emit(o2r.Finish()); err != nil {
-		return counter.n, err
-	}
-	return counter.n, nil
-}
-
-// anthropicStreamToResponsesJSON handles a streamed Messages reply for a client
-// that asked for one body.
-func (s *Server) anthropicStreamToResponsesJSON(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	reader := sse.NewReader(body)
-	var events []sse.Event
-	for {
-		ev, err := reader.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return 0, err
-		}
-		if ev.Data == "" && ev.Name == "" {
-			continue
-		}
-		events = append(events, ev)
-	}
-	chat := translate.AssembleOpenAIResponse(translate.AnthropicEventsToChunks(events, cand.ModelID))
-	return writeResponsesJSON(out, chat, cand, opts)
-}
-
-// anthropicJSONToResponsesStream turns a single Messages response into the
-// Responses event sequence, for relays that ignore stream=true.
-func (s *Server) anthropicJSONToResponsesStream(out io.Writer, body io.Reader, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	chat, err := readAnthropicCompletion(body)
-	if err != nil {
-		return 0, err
-	}
-	counter := &countWriter{w: out}
-	for _, ev := range translate.StreamFromChatResponse(chat, withModel(opts, cand)) {
-		if _, err := counter.Write(sse.Encode(ev)); err != nil {
-			return counter.n, err
-		}
-	}
-	return counter.n, nil
-}
-
-// --- helpers ---
-
-// anthropicToOpenAICompletion normalises one Messages response (or a streamed
-// one) into a chat completion, so the Anthropic and OpenAI upstreams converge on
-// a single Responses rendering path.
-func anthropicToOpenAICompletion(body []byte) (translate.OpenAIResponse, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
-		var msg anthropic.Response
-		if err := json.Unmarshal(trimmed, &msg); err == nil {
-			return translate.ResponseToOpenAI(msg), nil
-		}
-	}
-	// Not a single JSON object: treat the body as an SSE stream.
-	var events []sse.Event
-	reader := sse.NewReader(bytes.NewReader(body))
-	for {
-		ev, err := reader.Next()
-		if err != nil {
-			break
-		}
-		if ev.Data == "" && ev.Name == "" {
-			continue
-		}
-		events = append(events, ev)
-	}
-	if len(events) == 0 {
-		return translate.OpenAIResponse{}, errors.New("upstream sent neither a message object nor events")
-	}
-	return translate.AssembleOpenAIResponse(translate.AnthropicEventsToChunks(events, "")), nil
-}
-
-// readChatCompletion decodes a buffered chat completion.
-func readChatCompletion(body io.Reader) (translate.OpenAIResponse, error) {
-	raw, err := readAllBounded(body, maxTranslatedBody)
-	if err != nil {
-		return translate.OpenAIResponse{}, err
-	}
-	var chat translate.OpenAIResponse
-	if err := json.Unmarshal(raw, &chat); err != nil {
-		return translate.OpenAIResponse{}, err
-	}
-	return chat, nil
-}
-
-// readAnthropicCompletion decodes a Messages response (streamed or not) and
-// normalises it to a chat completion.
-func readAnthropicCompletion(body io.Reader) (translate.OpenAIResponse, error) {
-	raw, err := readAllBounded(body, maxTranslatedBody)
-	if err != nil {
-		return translate.OpenAIResponse{}, err
-	}
-	return anthropicToOpenAICompletion(raw)
-}
-
-// writeResponsesJSON renders one Responses object, stamping the model the
-// gateway actually used.
-func writeResponsesJSON(out io.Writer, chat translate.OpenAIResponse, cand pool.Entry, opts translate.ResponseOptions) (int64, error) {
-	return writeResponsesObject(out, translate.ResponseFromOpenAI(chat, withModel(opts, cand)))
-}
-
-func writeResponsesObject(out io.Writer, response responses.Response) (int64, error) {
-	data, err := json.Marshal(response)
-	if err != nil {
-		return 0, err
-	}
-	n, err := out.Write(data)
-	return int64(n), err
-}
-
-// withModel records the selected model so the Responses object and its stream
-// events agree with the X-Gateway-Model header.
-func withModel(opts translate.ResponseOptions, cand pool.Entry) translate.ResponseOptions {
-	opts.Model = cand.ModelID
-	return opts
-}

@@ -205,26 +205,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
-		upstreamOpenAI, _ := s.sourceProtocols(cand)
-		if upstreamOpenAI {
-			// Same protocol as the client asked for: pass it through.
-			if isEventStream(resp) {
-				return copyFlush(out, resp.Body)
-			}
-			return copyFlush(out, resp.Body)
+		openaiProto, anthropicProto := s.sourceProtocols(cand)
+		upstream := "openai"
+		if !openaiProto && anthropicProto {
+			upstream = "anthropic"
 		}
-		// The relay answered in Anthropic format and the client wants OpenAI.
-		switch {
-		case req.Stream && isEventStream(resp):
-			return s.anthropicStreamToOpenAI(out, resp.Body)
-		case req.Stream:
-			// The relay ignored stream=true; synthesise a stream from the body.
-			return s.anthropicJSONToOpenAIStream(out, resp.Body)
-		case isEventStream(resp):
-			return s.anthropicStreamToOpenAIJSON(out, resp.Body)
-		default:
-			return s.anthropicJSONToOpenAI(out, resp.Body)
-		}
+		return translate.Select("openai", upstream, req.Stream, isEventStream(resp), cand.ModelID, translate.ResponseOptions{})(out, resp.Body)
 	}
 
 	s.serveCandidates(w, r, cands, attemptSpec{
@@ -325,23 +311,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	write := func(out io.Writer, resp *http.Response, cand pool.Entry) (int64, error) {
-		_, upstreamAnthropic := sourceProtocolsFrom(sourceSnapshot, cand)
-		if upstreamAnthropic {
-			// Native Messages passthrough (FR-6.4).
-			return copyFlush(out, resp.Body)
+		_, anthropicProto := sourceProtocolsFrom(sourceSnapshot, cand)
+		upstream := "openai"
+		if anthropicProto {
+			upstream = "anthropic"
 		}
-		// The relay answered in OpenAI format and the client wants Anthropic.
-		switch {
-		case req.Stream && isEventStream(resp):
-			return s.openAIStreamToAnthropic(out, resp.Body)
-		case req.Stream:
-			// The relay ignored stream=true; synthesise an event stream.
-			return s.openAIJSONToAnthropicStream(out, resp.Body)
-		case isEventStream(resp):
-			return s.openAIStreamToAnthropicJSON(out, resp.Body)
-		default:
-			return s.openAIJSONToAnthropic(out, resp.Body)
-		}
+		return translate.Select("anthropic", upstream, req.Stream, isEventStream(resp), cand.ModelID, translate.ResponseOptions{})(out, resp.Body)
 	}
 
 	s.serveCandidates(w, r, cands, attemptSpec{

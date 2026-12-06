@@ -367,18 +367,6 @@ func (t *ttftWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// countWriter counts what a translated writer emitted.
-type countWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countWriter) Write(b []byte) (int, error) {
-	n, err := c.w.Write(b)
-	c.n += int64(n)
-	return n, err
-}
-
 // copyFlush copies src to w, flushing after every read.
 func copyFlush(w io.Writer, src io.Reader) (int64, error) {
 	buf := make([]byte, 16<<10)
