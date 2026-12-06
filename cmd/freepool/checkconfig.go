@@ -12,6 +12,7 @@ import (
 	"llm-freepool/internal/account"
 	"llm-freepool/internal/auth"
 	"llm-freepool/internal/config"
+	"llm-freepool/internal/credential"
 	"llm-freepool/internal/secretstore"
 )
 
@@ -210,9 +211,10 @@ func checkSources(r *checkReport, cfg config.Config, secrets *secretstore.Store)
 		}
 		enabled++
 
+		view := credential.New(secrets)
 		names := src.KeyName()
 		present := 0
-		if names != "" && secrets != nil && secrets.Get(names) != "" {
+		if view.Present(src) {
 			present = 1
 		}
 		switch {

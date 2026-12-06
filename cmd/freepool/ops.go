@@ -102,7 +102,7 @@ func (o *adminOps) Discover(ctx context.Context, sourceID string) (admin.Discove
 		if !src.IsEnabled() {
 			continue
 		}
-		inserted, updated, free, err := discoverSource(ctx, o.log, cfg, src, o.pool, state)
+		inserted, updated, free, err := discoverSource(ctx, o.log, cfg, src, o.secrets, o.pool, state)
 		if err != nil {
 			return result, err
 		}

@@ -42,6 +42,7 @@ import (
 	"llm-freepool/internal/buildinfo"
 	"llm-freepool/internal/catalog"
 	"llm-freepool/internal/config"
+	"llm-freepool/internal/credential"
 	"llm-freepool/internal/eventlog"
 	"llm-freepool/internal/gateway"
 	"llm-freepool/internal/journal"
@@ -555,8 +556,8 @@ func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceChec
 }
 
 // discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
-func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
-	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, openSecrets(cfg, log), nil))
+func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, secrets *secretstore.Store, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
+	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, secrets, nil))
 	policy := catalog.FreePolicy{
 		Allowlist:          s.FreeRules.Allowlist,
 		Denylist:           s.FreeRules.Denylist,
@@ -637,14 +638,7 @@ func seedLegacyEnv(cfg config.Config, store *secretstore.Store, log logger) {
 
 // sourceKey returns the configured credential for a source.
 func sourceKey(s config.Source, secrets *secretstore.Store) string {
-	if secrets == nil {
-		return ""
-	}
-	name := s.KeyName()
-	if name == "" {
-		return ""
-	}
-	return secrets.Get(name)
+	return credential.New(secrets).Value(s)
 }
 
 func cmdDiscover(args []string) error {
@@ -681,12 +675,16 @@ func cmdDiscover(args []string) error {
 	}
 	results := make([]result, 0, len(cfg.Sources))
 
+	// One store open per discovery run: decrypting secrets.json once, not
+	// once per source.
+	secrets := openSecrets(cfg, log)
+
 	for _, s := range cfg.Sources {
 		if !s.IsEnabled() {
 			log.Info("source disabled; skipping", "source", s.ID)
 			continue
 		}
-		inserted, updated, free, err := discoverSource(ctx, log, cfg, s, p, state)
+		inserted, updated, free, err := discoverSource(ctx, log, cfg, s, secrets, p, state)
 		r := result{Source: s.ID, Free: free, Inserted: inserted, Updated: updated}
 		if err != nil {
 			r.Error = err.Error()
@@ -1637,11 +1635,12 @@ func cmdServe(args []string) error {
 			return nil
 		}
 		var total int
+		secrets := openSecrets(cfg, log)
 		for _, s := range cfg.Sources {
 			if !s.IsEnabled() {
 				continue
 			}
-			inserted, updated, free, err := discoverSource(ctx, log, cfg, s, p, discoveredState(cfg))
+			inserted, updated, free, err := discoverSource(ctx, log, cfg, s, secrets, p, discoveredState(cfg))
 			if err != nil {
 				log.Warn("discovery failed", "source", s.ID, "err", err)
 				continue

@@ -16,6 +16,7 @@ import (
 	"llm-freepool/internal/account"
 	"llm-freepool/internal/auth"
 	"llm-freepool/internal/config"
+	"llm-freepool/internal/credential"
 	"llm-freepool/internal/metrics"
 	"llm-freepool/internal/pool"
 	"llm-freepool/internal/probe"
@@ -346,8 +347,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	sources := make([]map[string]any, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
 		name := src.KeyName()
+		view := credential.New(s.Secrets)
 		present := 0
-		if name != "" && s.Secrets != nil && s.Secrets.Get(name) != "" {
+		if view.Present(src) {
 			present = 1
 		}
 		missing := name != "" && present == 0

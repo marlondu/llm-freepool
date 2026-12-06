@@ -13,11 +13,11 @@ import (
 
 	"llm-freepool/internal/auth"
 	"llm-freepool/internal/config"
+	"llm-freepool/internal/credential"
 	"llm-freepool/internal/pool"
 	"llm-freepool/internal/router"
 	"llm-freepool/internal/routes"
 	"llm-freepool/internal/sched"
-	"llm-freepool/internal/upstream"
 )
 
 // --- sources (FR-8.1) ---
@@ -37,13 +37,12 @@ func (s *Server) handleSourcesList(w http.ResponseWriter, r *http.Request) {
 		// Never send the credential itself: the console shows a masked form
 		// derived here, so the plaintext stays server-side (FR-10.2).
 		name := src.KeyName()
-		masked := ""
+		credView := credential.New(s.Secrets)
 		present := 0
-		if name != "" && s.Secrets != nil {
-			if value := s.Secrets.Get(name); value != "" {
-				present = 1
-				masked = upstream.Mask(value)
-			}
+		masked := ""
+		if credView.Present(src) {
+			present = 1
+			masked = credView.Masked(src)
 		}
 		view := map[string]any{
 			"id":             src.ID,
