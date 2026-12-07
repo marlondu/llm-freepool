@@ -284,6 +284,10 @@ func TestProbeQueuePriority(t *testing.T) {
 	if queue := p.ProbeQueue(ProbeQueueOptions{Now: now, SourceID: "other"}); len(queue) != 0 {
 		t.Fatalf("source filter leaked %d entries", len(queue))
 	}
+	// Entry filter: a manual probe of one row must not drag the whole source in.
+	if queue := p.ProbeQueue(ProbeQueueOptions{Now: now, Force: true, EntryID: EntryID("src", "fresh")}); len(queue) != 1 || queue[0].ModelID != "fresh" {
+		t.Fatalf("entry filter = %+v, want just fresh", queue)
+	}
 }
 
 // TestSnapshotRestorePreservesHealth is the persistence contract behind F5.

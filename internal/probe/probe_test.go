@@ -279,6 +279,62 @@ func TestBudgetStopsQuotaSpending(t *testing.T) {
 	}
 }
 
+// TestExhaustedBudgetStillRunsFreeLevels is the regression guard for the
+// misleading "nothing to probe" toast: once the daily L2 budget is gone, a
+// manual probe used to skip every entry before even calling the free endpoint
+// statistics route. L1 must still run and decide.
+func TestExhaustedBudgetStillRunsFreeLevels(t *testing.T) {
+	r := newRelay(t, &relay{endpointsFor: map[string]bool{"mock/alpha:free": true}})
+	pr, p, budget := newProber(t, r, cand("mock/alpha:free"))
+	pr.DailyL2Limit = 1
+	if allowed, _ := budget.Consume("src", 1, pr.now()); !allowed {
+		t.Fatal("could not set up an exhausted budget")
+	}
+
+	report := pr.Run(context.Background(), Options{})
+	if report.Probed != 1 || report.ByVerdict[string(pool.VerdictPass)] != 1 {
+		t.Fatalf("report = %+v, want one free L1 pass", report)
+	}
+	if report.SkippedBudget != 0 {
+		t.Fatalf("skipped_budget = %d, want 0: L1 does not spend quota", report.SkippedBudget)
+	}
+	if r.chatHits.Load() != 0 {
+		t.Fatalf("chat hits = %d, want 0", r.chatHits.Load())
+	}
+	e, _ := p.Get(pool.EntryID("src", "mock/alpha:free"))
+	if e.State != pool.StateAvailable {
+		t.Fatalf("state = %q, want available", e.State)
+	}
+}
+
+// TestProbeOneEntrySpendsOnlyItsBudget covers the single-row probe: without the
+// EntryID filter the prober walks the whole source, so clicking one model could
+// consume the daily budget on its neighbours.
+func TestProbeOneEntrySpendsOnlyItsBudget(t *testing.T) {
+	r := newRelay(t, &relay{noEndpoints: true})
+	pr, p, budget := newProber(t, r, candAt("wanted", 2000), candAt("other", 1000))
+	pr.DailyL2Limit = 1
+
+	report := pr.Run(context.Background(), Options{
+		Force:   true,
+		EntryID: pool.EntryID("src", "wanted"),
+	})
+	if report.Considered != 1 || report.Probed != 1 {
+		t.Fatalf("report = %+v, want exactly one considered/probed", report)
+	}
+	if r.chatHits.Load() != 1 {
+		t.Fatalf("chat hits = %d, want 1", r.chatHits.Load())
+	}
+	if used := budget.Used("src", pr.now()); used != 1 {
+		t.Fatalf("budget used = %d, want 1", used)
+	}
+	wanted, _ := p.Get(pool.EntryID("src", "wanted"))
+	other, _ := p.Get(pool.EntryID("src", "other"))
+	if wanted.State != pool.StateAvailable || other.State != pool.StateCandidate {
+		t.Fatalf("states = %q / %q, want available / candidate", wanted.State, other.State)
+	}
+}
+
 func TestBudgetResetsAtUTCMidnight(t *testing.T) {
 	b := NewBudget()
 	day1 := time.Date(2026, 9, 20, 23, 59, 0, 0, time.UTC)

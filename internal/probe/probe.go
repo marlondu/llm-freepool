@@ -101,6 +101,10 @@ type Options struct {
 	Max      int
 	Force    bool
 	SourceID string
+	// EntryID narrows a run to one entry. A manual probe of a single row must
+	// pass this: filtering results after the run is too late, because the budget
+	// has already been spent on the rest of the source.
+	EntryID string
 }
 
 // Result is one entry's probe outcome.
@@ -187,6 +191,7 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 	queue := p.Pool.ProbeQueue(pool.ProbeQueueOptions{
 		Now:      started,
 		SourceID: opts.SourceID,
+		EntryID:  opts.EntryID,
 		Force:    opts.Force,
 		Limit:    opts.Max,
 	})
@@ -215,11 +220,27 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 		// Reserve the daily quota slot in queue order, before dispatching. Doing
 		// it inside the worker would let goroutine scheduling decide who gets
 		// the last slot, so the lowest-priority entry could win it.
-		if allowed, _ := p.Budget.Consume(entry.Source.ID, p.DailyL2Limit, started); !allowed {
-			mu.Lock()
-			report.SkippedBudget++
-			mu.Unlock()
-			continue
+		//
+		// Exhausted budget only blocks L2. L0/L1 are free, so an exhausted source
+		// still gets its free checks (otherwise a manual probe against a source
+		// whose paid budget is gone could never even read endpoint statistics).
+		// Such entries are dispatched with l2Allowed=false; probeOne reports a
+		// budget skip only if the ladder actually reaches L2.
+		l2Allowed, reserved := true, false
+		if p.hasLevel(LevelL2) {
+			allowed, _ := p.Budget.Consume(entry.Source.ID, p.DailyL2Limit, started)
+			if allowed {
+				reserved = true
+			} else {
+				l2Allowed = false
+				// With no free networking level there is nothing left to do.
+				if !p.hasLevel(LevelL1) {
+					mu.Lock()
+					report.SkippedBudget++
+					mu.Unlock()
+					continue
+				}
+			}
 		}
 
 		wg.Add(1)
@@ -234,7 +255,9 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 			stopReason, isStopped := stopped[entry.Source.ID]
 			mu.Unlock()
 			if isStopped {
-				p.Budget.Refund(entry.Source.ID, started)
+				if reserved {
+					p.Budget.Refund(entry.Source.ID, started)
+				}
 				mu.Lock()
 				report.SkippedSource++
 				report.StoppedSource[entry.Source.ID] = stopReason
@@ -242,7 +265,7 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 				return
 			}
 
-			res, effect, skipped := p.probeOne(ctx, entry, opts)
+			res, effect, skipped := p.probeOne(ctx, entry, opts, l2Allowed, reserved)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -282,11 +305,18 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 // probeOne runs the level ladder for a single entry and folds the outcome into
 // the pool. The returned string is "" or the reason the entry was skipped.
 //
-// The caller has already reserved one budget slot for this entry; unused slots
-// are refunded so a free L1 pass does not consume quota.
-func (p *Prober) probeOne(ctx context.Context, entry pool.Entry, opts Options) (Result, pool.Effect, string) {
+// reserved says whether the caller already took a budget slot for this entry;
+// unused slots are refunded so a free L1 pass does not consume quota.
+//
+// l2Allowed is false when the source's daily budget is exhausted. The free
+// levels still run in that case; only the reach for L2 turns into a budget skip.
+func (p *Prober) probeOne(ctx context.Context, entry pool.Entry, opts Options, l2Allowed, reserved bool) (Result, pool.Effect, string) {
 	res := Result{EntryID: entry.ID, SourceID: entry.Source.ID, ModelID: entry.ModelID}
-	refund := func() { p.Budget.Refund(entry.Source.ID, p.clock()) }
+	refund := func() {
+		if reserved {
+			p.Budget.Refund(entry.Source.ID, p.clock())
+		}
+	}
 
 	if p.hasLevel(LevelL0) {
 		if outcome, ok := checkMetadata(entry, p.clock()); !ok {
@@ -312,6 +342,11 @@ func (p *Prober) probeOne(ctx context.Context, entry pool.Entry, opts Options) (
 	if !p.hasLevel(LevelL2) {
 		refund()
 		return res, pool.Effect{}, "level"
+	}
+
+	if !l2Allowed {
+		refund()
+		return res, pool.Effect{}, "budget"
 	}
 
 	// The slot reserved by the caller is now spent for real.

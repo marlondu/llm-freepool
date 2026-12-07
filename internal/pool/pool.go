@@ -720,6 +720,11 @@ func containsString(list []string, want string) bool {
 type ProbeQueueOptions struct {
 	Now      time.Time
 	SourceID string
+	// EntryID narrows the queue to one entry, which is what a manual probe of a
+	// single row asks for. Without it the caller would have to filter the
+	// results afterwards — but by then the prober has already spent budget on
+	// every other entry of the same source.
+	EntryID string
 	// Force ignores NextProbeAt scheduling (manual "probe everything").
 	Force bool
 	// Limit caps the returned entries; 0 means no cap.
@@ -747,6 +752,9 @@ func (p *Pool) ProbeQueue(opts ProbeQueueOptions) []Entry {
 	items := make([]ranked, 0, len(p.entries))
 	for _, e := range p.entries {
 		if opts.SourceID != "" && e.Source.ID != opts.SourceID {
+			continue
+		}
+		if opts.EntryID != "" && e.ID != opts.EntryID {
 			continue
 		}
 		if e.Manual.Disabled || e.State == StateDisabled || e.Source.Disabled {

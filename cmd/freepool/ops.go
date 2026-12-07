@@ -125,25 +125,15 @@ func (o *adminOps) Probe(ctx context.Context, modelID string, force bool) (probe
 	if !ok {
 		return probe.Report{}, fmt.Errorf("unknown model entry %q", modelID)
 	}
-	// Probe exactly this entry: clear its schedule so the queue picks it up.
-	o.pool.SetState(entry.ID, entry.State, entry.StateReason)
-	report := o.prober.Run(ctx, probe.Options{Force: true, SourceID: entry.Source.ID})
-	filtered := report
-	filtered.Results = nil
-	for _, res := range report.Results {
-		if res.EntryID == modelID {
-			filtered.Results = append(filtered.Results, res)
-		}
-	}
-	if len(filtered.Results) == 0 {
-		return report, nil
-	}
-	filtered.Probed = len(filtered.Results)
-	filtered.ByVerdict = map[string]int{}
-	for _, res := range filtered.Results {
-		filtered.ByVerdict[string(res.Verdict)]++
-	}
-	return filtered, nil
+	// Probe exactly this entry. Passing EntryID (rather than filtering results
+	// afterwards) matters: the prober reserves budget while building the queue,
+	// so a source-wide run would spend the budget on every other model first.
+	// Force only skips the NextProbeAt wait; the daily budget still applies.
+	return o.prober.Run(ctx, probe.Options{
+		Force:    true,
+		SourceID: entry.Source.ID,
+		EntryID:  entry.ID,
+	}), nil
 }
 
 func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.SourceTest, error) {
