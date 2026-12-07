@@ -321,6 +321,10 @@ type Filter struct {
 	// Limit caps the returned records, newest first. Zero means
 	// DefaultQueryLimit.
 	Limit int
+	// Offset skips that many of the newest matches before returning records.
+	// It is how a paged console asks for "the next page" without re-reading
+	// everything the previous page already showed.
+	Offset int
 	// Match is an optional record-level predicate.
 	Match func(json.RawMessage) bool
 }
@@ -329,6 +333,10 @@ type Filter struct {
 type Result struct {
 	// Records are the matching lines, newest first.
 	Records []json.RawMessage
+	// Total is how many records matched before Offset and Limit were applied.
+	// A console needs it to render "page 2 of 7" and to know whether paging
+	// controls belong on screen at all.
+	Total int
 	// FilesRead is how many files were opened, including the active one.
 	FilesRead int
 	// Skipped counts lines that could not be decoded, which is how a torn final
@@ -339,14 +347,20 @@ type Result struct {
 
 // Query returns matching records, newest first.
 //
-// Files are read oldest to newest and only the newest Limit matches are kept, so
-// memory stays bounded by Limit rather than by the size of the retention window.
-// A rotated file whose stamp predates From is skipped without being read.
+// Files are read oldest to newest and only the newest Limit+Offset matches are
+// kept, so memory stays bounded by the page plus the skipped rows rather than by
+// the size of the retention window. A rotated file whose stamp predates From is
+// skipped without being read.
 func (j *Journal) Query(f Filter) (Result, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = DefaultQueryLimit
 	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	keep := limit + offset
 	// Held across the read so a concurrent rotation cannot rename a file out
 	// from between listing and opening it. Reads are not the hot path — writes
 	// are — and correctness beats a lock-free read here.
@@ -371,7 +385,7 @@ func (j *Journal) Query(f Filter) (Result, error) {
 	}
 	var out Result
 	pattern := j.rotatedPattern()
-	window := make([]json.RawMessage, 0, min(limit, 64))
+	window := make([]json.RawMessage, 0, min(keep, 64))
 
 	for _, path := range files {
 		if !f.From.IsZero() && olderThan(pattern, path, f.From) {
@@ -388,10 +402,11 @@ func (j *Journal) Query(f Filter) (Result, error) {
 		}
 		out.FilesRead++
 		out.Skipped += skipped
+		out.Total += len(records)
 		for _, rec := range records {
-			if len(window) == limit {
+			if len(window) == keep {
 				copy(window, window[1:])
-				window = window[:limit-1]
+				window = window[:keep-1]
 			}
 			window = append(window, rec)
 		}
@@ -399,7 +414,13 @@ func (j *Journal) Query(f Filter) (Result, error) {
 	for i, x := 0, len(window)-1; i < x; i, x = i+1, x-1 {
 		window[i], window[x] = window[x], window[i]
 	}
-	out.Records = window
+	// window is newest first, so skipping Offset rows drops the newest ones
+	// already shown on earlier pages.
+	if offset >= len(window) {
+		out.Records = []json.RawMessage{}
+	} else {
+		out.Records = window[offset:]
+	}
 	return out, nil
 }
 

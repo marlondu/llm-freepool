@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { api } from '../api.js'
 import { useResource, query } from '../useResource.js'
 import { can } from '../session.js'
@@ -19,7 +19,8 @@ import BaseSelect from '../components/BaseSelect.vue'
 //   状态码        status      q.Get("status")，精确匹配
 //   时间窗        since       q.Get("since")，"24h" 或 RFC3339
 //   调用密钥      key         q.Get("key")，精确匹配
-//   条数          limit       atoiDefault(q.Get("limit"), 50)
+//   每页条数      limit       atoiDefault(q.Get("limit"), 50)
+//   翻页          offset      atoiDefault(q.Get("offset"), 0)
 //
 // `id` 不做筛选控件：它由下面的"按 id 查"那条独立入口使用，两条路径混在一个表单里会
 // 让人以为它们能一起用。
@@ -37,7 +38,18 @@ const SINCE_OPTIONS = [
   { value: '7d',  label: '最近 7 天' },
 ]
 
-const filters = ref({ model: '', status: '', since: '24h', limit: '50', key: '' })
+// 追溯页默认 20 条一页：单条决策已经很宽，20 行正好一屏，而每多一页就是少读
+// 一次 8MB 的 trace 文件。后端用 limit+offset 出页，两条路径（ring / trace）
+// 都返回 total。
+const PAGE_SIZES = [
+  { value: '20',  label: '20 条' },
+  { value: '50',  label: '50 条' },
+  { value: '100', label: '100 条' },
+  { value: '200', label: '200 条' },
+]
+
+const filters = ref({ model: '', status: '', since: '24h', limit: '20', key: '' })
+const offset = ref(0)
 
 // 只有能看全部请求的人才拿到"按密钥筛选"。普通账户按什么密钥查都是同一个答案——
 // 服务端已经把它收窄到"这个账户拥有的全部密钥"（KeyIDs 交集），所以这个下拉框
@@ -50,11 +62,36 @@ const { data, error, loadedAt } = useResource(() =>
     status: filters.value.status.trim(),
     since: filters.value.since,
     limit: filters.value.limit,
+    offset: offset.value || '',
     // 没权限时连参数都不发：发一个服务端必然忽略的参数没有意义，而"前端发了但
     // 服务端不理"这种半吊子状态最难排查。
     key: canSeeEveryRequest ? filters.value.key : '',
   })}`),
 )
+
+// 任何筛选变化都回到第一页：留在第 7 页把结果筛成 3 条时，空白页会被误读成
+// "这个筛选条件下没有记录"。
+watch(filters, () => { offset.value = 0 }, { deep: true })
+
+const pageSize = computed(() => Number(filters.value.limit) || 0)
+const total = computed(() => {
+  const t = data.value && data.value.total
+  return typeof t === 'number' ? t : null
+})
+const rowCount = computed(() => ((data.value && data.value.requests) || []).length)
+const hasPrev = computed(() => offset.value > 0)
+const hasNext = computed(() => {
+  if (total.value === null) return rowCount.value >= pageSize.value
+  return offset.value + rowCount.value < total.value
+})
+const rangeText = computed(() => {
+  if (!rowCount.value) return '共 0 条'
+  const from = offset.value + 1
+  const to = offset.value + rowCount.value
+  return total.value === null ? `第 ${from}–${to} 条` : `第 ${from}–${to} 条，共 ${total.value} 条`
+})
+function prevPage() { offset.value = Math.max(0, offset.value - pageSize.value) }
+function nextPage() { offset.value = offset.value + pageSize.value }
 
 // 密钥下拉的选项。取不到就退化成没有这个筛选（而不是留一个空下拉框）。
 const { data: keysData } = useResource(
@@ -172,15 +209,7 @@ function onPickId(e) {
           label="调用密钥"
           :options="keyOptions"
         />
-        <BaseSelect
-          v-model="filters.limit"
-          label="条数"
-          :options="[
-            { value: '30',  label: '30 条' },
-            { value: '50',  label: '50 条' },
-            { value: '200', label: '200 条' },
-          ]"
-        />
+        <BaseSelect v-model="filters.limit" label="每页" :options="PAGE_SIZES" />
       </div>
     </BaseCard>
 
@@ -190,6 +219,11 @@ function onPickId(e) {
       </template>
       <div class="reqs" @click="onPickId">
         <BaseTable :columns="columns" :rows="rows" empty="（这个时间窗内没有记录）" />
+      </div>
+      <div v-if="pageSize" class="pager">
+        <BaseButton size="sm" variant="ghost" :disabled="!hasPrev" @click="prevPage">上一页</BaseButton>
+        <span class="muted">{{ rangeText }}</span>
+        <BaseButton size="sm" variant="ghost" :disabled="!hasNext" @click="nextPage">下一页</BaseButton>
       </div>
     </BaseCard>
 
@@ -231,6 +265,13 @@ function onPickId(e) {
   overflow-x: auto;
   font-size: var(--fs-xs);
   max-height: 460px;
+}
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
 }
 .muted { color: var(--text-muted); font-size: var(--fs-sm); }
 .error { color: var(--danger); font-size: var(--fs-sm); margin: var(--sp-3) 0 0; }

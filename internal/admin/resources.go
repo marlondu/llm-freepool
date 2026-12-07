@@ -840,6 +840,7 @@ func (s *Server) handleTaskRun(w http.ResponseWriter, r *http.Request) {
 // Query parameters:
 //
 //	limit      newest N decisions; default 50
+//	offset     skip the newest N matches, for paged listing; default 0
 //	since      duration ("24h") or RFC3339; default 24h
 //	until      RFC3339; default now
 //	id         exact request id
@@ -862,6 +863,10 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 50
 	}
+	offset := atoiDefault(q.Get("offset"), 0)
+	if offset < 0 {
+		offset = 0
+	}
 
 	trace := s.RouteLog.Trace()
 	source := q.Get("source")
@@ -869,6 +874,7 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 	filter := routes.TraceFilter{
 		From:      now.Add(-24 * time.Hour),
 		Limit:     limit,
+		Offset:    offset,
 		RequestID: q.Get("id"),
 		Model:     q.Get("model"),
 		KeyID:     q.Get("key"),
@@ -919,18 +925,25 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 	// longer "the newest N of everything", and answering it from the ring without
 	// applying that restriction would hand an ordinary account the whole live view
 	// of a deployment it is only supposed to see a slice of.
-	wantsRecent := filter.RequestID == "" && filter.Model == "" && filter.Status == 0 &&
+	wantsRecent := offset == 0 && filter.RequestID == "" && filter.Model == "" && filter.Status == 0 &&
 		filter.KeyID == "" && filter.KeyIDs == nil && q.Get("since") == "" && q.Get("until") == ""
 	if source != "trace" && trace == nil {
 		source = "live"
 	}
 	if source == "live" || (source != "trace" && wantsRecent) {
 		// The same predicate the disk query uses, so the live view and the
-		// historical view cannot disagree about one request.
-		recent := s.RouteLog.RecentWhere(limit, filter.Matches)
+		// historical view cannot disagree about one request. The ring is small
+		// (route_log_size), so reading every match to page it costs nothing and
+		// keeps offset/total honest for an explicit source=live query too.
+		matches := s.RouteLog.RecentWhere(0, filter.Matches)
+		total := len(matches)
+		start := min(offset, total)
+		end := min(start+limit, total)
+		recent := matches[start:end]
 		writeJSON(w, http.StatusOK, map[string]any{
 			"requests": recent,
 			"count":    len(recent),
+			"total":    total,
 			"retained": s.RouteLog.Len(),
 			"source":   "live",
 		})
@@ -948,6 +961,7 @@ func (s *Server) handleRequestsList(w http.ResponseWriter, r *http.Request) {
 		// count is how many rows this response carries, matching
 		// /admin/api/events. A console should not have to learn two shapes.
 		"count":    len(result.Decisions),
+		"total":    result.Total,
 		"retained": s.RouteLog.Len(),
 		"source":   "trace",
 		// skipped surfaces lines that could not be decoded, so an operator can

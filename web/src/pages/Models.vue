@@ -64,7 +64,7 @@ const PAGE_SIZES = [
 // （把 URL 里的参数读回筛选控件）。这样刷新页面、深链接、翻页都自动对得上，
 // 而不会出现"地址栏写着 free=true 但复选框没勾"。
 const filters = ref({
-  state: '', source: '', q: '', free: false, limit: '50',
+  state: '', source: '', q: '', free: false, limit: '10',
 })
 const offset = ref(0)
 
@@ -192,9 +192,21 @@ async function onOps(e) {
       // 不 force 的话它会被排到队尾，看起来就是"点了没反应"。
       const report = await api('/models/probe', { method: 'POST', body: { id, force: true } })
       const r = (report.results || [])[0]
-      if (!r) toast(`${label}：没有可探测的条目`)
-      else if (r.verdict !== 'pass') toastError(`${label}：${r.verdict}（${r.level}）`)
-      else toast(`${label}：${r.verdict}（${r.level}）`)
+      if (r) {
+        if (r.verdict !== 'pass') toastError(`${label}：${r.verdict}（${r.level}）`)
+        else toast(`${label}：${r.verdict}（${r.level}）`)
+      } else if (report.skipped_budget) {
+        // 免费级别（L0/L1）仍会跑；说"没有可探测的条目"等于把额度耗尽
+        // 伪装成条目不存在，而这两件事运维要做的事完全不同。
+        toast(`${label}：今日 L2 探测额度已用完（预算跳过 ${report.skipped_budget} 次）`)
+      } else if (report.skipped_source) {
+        const why = Object.values(report.stopped_sources || {})[0] || '源已暂停'
+        toast(`${label}：源已暂停探测（${why}）`)
+      } else if (report.skipped_levels) {
+        toast(`${label}：L1 无法判定，且探测级别不含 L2`)
+      } else {
+        toast(`${label}：没有可探测的条目（条目或源可能已停用）`)
+      }
     } catch (err) {
       toastError(err.message)
     } finally {
@@ -472,7 +484,8 @@ const defaultPolicy = computed(() => (policiesData.value && policiesData.value.d
       </div>
       <p class="muted note">
         导出的是整个部署的池快照，不受筛选条件影响。「立即探测全池」消耗 L2 额度，
-        额度按源计且很小；「探测」单个模型会跳过预算等待（force），其余按预算排队。
+        额度按源计且很小；「探测」单个模型只探这一个条目并立即执行（不等待排期），
+        但同样受每日预算约束。
       </p>
     </BaseCard>
 

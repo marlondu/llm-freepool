@@ -131,6 +131,41 @@ func TestBufferedModeDefersToFlush(t *testing.T) {
 	}
 }
 
+// TestQueryOffsetPagesThroughTheNewest covers the paging contract: records stay
+// newest first, Offset skips that many from the newest end, and Total reports the
+// match count before both Offset and Limit.
+func TestQueryOffsetPagesThroughTheNewest(t *testing.T) {
+	j, _ := openTest(t, Options{})
+	for i := 0; i < 6; i++ {
+		if err := j.Append(rec{N: i}); err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+	}
+	if err := j.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	res, err := j.Query(Filter{Limit: 2, Offset: 1})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if got := fmt.Sprint(numbers(t, res)); got != "[4 3]" {
+		t.Errorf("page = %s, want [4 3]", got)
+	}
+	if res.Total != 6 {
+		t.Errorf("total = %d, want 6", res.Total)
+	}
+
+	// Past the end is an empty page, not a panic or a wrapped-around one.
+	res, err = j.Query(Filter{Limit: 2, Offset: 10})
+	if err != nil {
+		t.Fatalf("query past end: %v", err)
+	}
+	if len(res.Records) != 0 || res.Total != 6 {
+		t.Errorf("past-end page = %d rows / total %d, want 0 / 6", len(res.Records), res.Total)
+	}
+}
+
 // TestRotationFlushesPendingRecords is the bug this mode invites: if rotation
 // renames the file while records are still buffered, those records move into the
 // rotated file while the accounting believes they are pending — and a reader

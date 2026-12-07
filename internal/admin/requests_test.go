@@ -112,6 +112,51 @@ func TestRequestsListLimit(t *testing.T) {
 	}
 }
 
+// TestRequestsListPagesThePersistedTrace pins offset/total: the console needs a
+// stable page and the unpaged match count to render its pager, and the offset is
+// applied during the scan rather than by trimming an already-limited page.
+// TestRequestsListLivePagesTheRing pins the same offset/total contract on the
+// explicit source=live path: the ring must not silently return page one again.
+func TestRequestsListLivePagesTheRing(t *testing.T) {
+	s, _ := tracedServer(t)
+	seed(t, s.RouteLog, 5)
+
+	body := listRequests(t, s, "?source=live&limit=2&offset=1")
+	if got := joined(requestIDs(t, body)); got != "req_03,req_02" {
+		t.Errorf("page = %q, want req_03,req_02", got)
+	}
+	if body["total"] != float64(5) || body["count"] != float64(2) {
+		t.Errorf("total/count = %v/%v, want 5/2", body["total"], body["count"])
+	}
+	if body["source"] != "live" {
+		t.Errorf("source = %v, want live", body["source"])
+	}
+}
+
+func TestRequestsListPagesThePersistedTrace(t *testing.T) {
+	s, _ := tracedServer(t)
+	seed(t, s.RouteLog, 5)
+
+	body := listRequests(t, s, "?source=trace&limit=2&offset=2")
+	if got := joined(requestIDs(t, body)); got != "req_02,req_01" {
+		t.Errorf("page = %q, want req_02,req_01", got)
+	}
+	if body["total"] != float64(5) {
+		t.Errorf("total = %v, want 5", body["total"])
+	}
+	if body["count"] != float64(2) {
+		t.Errorf("count = %v, want 2", body["count"])
+	}
+
+	body = listRequests(t, s, "?source=trace&limit=2&offset=10")
+	if got := joined(requestIDs(t, body)); got != "" {
+		t.Errorf("past-end page = %q, want empty", got)
+	}
+	if body["total"] != float64(5) {
+		t.Errorf("past-end total = %v, want 5", body["total"])
+	}
+}
+
 // TestRequestsListSearchesThePersistedTrace covers the retrieval T16 is for:
 // request id, model, status and time, answered from disk rather than from the ring.
 func TestRequestsListSearchesThePersistedTrace(t *testing.T) {

@@ -208,6 +208,8 @@ type TraceFilter struct {
 	KeyIDs []string
 	// Limit caps the result, newest first. Zero means DefaultTraceQueryLimit.
 	Limit int
+	// Offset skips that many of the newest matches, for paged listing.
+	Offset int
 }
 
 // Matches reports whether one decision satisfies the filter.
@@ -266,6 +268,8 @@ func containsString(set []string, want string) bool {
 type TraceResult struct {
 	// Decisions are newest first.
 	Decisions []Decision
+	// Total is how many decisions matched before Offset and Limit were applied.
+	Total int
 	// FilesRead is how many trace files were read.
 	FilesRead int
 	// Skipped counts undecodable lines, which is how a torn final line from a
@@ -276,15 +280,16 @@ type TraceResult struct {
 // Query returns matching decisions, newest first.
 func (t *TraceStore) Query(f TraceFilter) (TraceResult, error) {
 	raw, err := t.j.Query(journal.Filter{
-		From:  f.From,
-		To:    f.To,
-		Limit: f.Limit,
-		Match: traceMatch(f),
+		From:   f.From,
+		To:     f.To,
+		Limit:  f.Limit,
+		Offset: f.Offset,
+		Match:  traceMatch(f),
 	})
 	if err != nil {
 		return TraceResult{}, err
 	}
-	out := TraceResult{FilesRead: raw.FilesRead, Skipped: raw.Skipped}
+	out := TraceResult{Total: raw.Total, FilesRead: raw.FilesRead, Skipped: raw.Skipped}
 	out.Decisions = make([]Decision, 0, len(raw.Records))
 	for _, rec := range raw.Records {
 		var d Decision
