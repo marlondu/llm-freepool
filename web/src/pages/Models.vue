@@ -110,7 +110,7 @@ const columns = computed(() => {
   { key: 'state',     label: '状态', html: true },
   { key: 'evidence',  label: '免费依据' },
   { key: 'ctx',       label: 'ctx',     align: 'right' },
-  { key: 'params',    label: '参数',    align: 'right' },
+  { key: 'params',    label: '参数',    align: 'right', html: true },
   { key: 'calls',     label: '调用',   align: 'right' },
   { key: 'okRate',    label: '成功率', align: 'right' },
   { key: 'p50',       label: 'p50',    align: 'right' },
