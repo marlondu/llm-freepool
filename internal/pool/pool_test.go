@@ -121,6 +121,26 @@ func TestUpsertPreservesState(t *testing.T) {
 	}
 }
 
+// TestUpsertRefreshesSizeEvidence guards a real miss: the size fields were added
+// to Entry but not to the update path, so a refreshed pool kept showing "unknown"
+// for models whose catalog entry stated a size.
+func TestUpsertRefreshesSizeEvidence(t *testing.T) {
+	p := New()
+	e := mk("m", 1000, true, StateCandidate)
+	p.Upsert(e)
+
+	refresh := mk("m", 1000, true, StateCandidate)
+	refresh.EstimatedParamsB = 120
+	refresh.SizeEvidence = "hugging_face_id:120B"
+	p.Upsert(refresh)
+
+	got, _ := p.Get(e.ID)
+	if got.EstimatedParamsB != 120 || got.SizeEvidence != "hugging_face_id:120B" {
+		t.Fatalf("size fields after refresh = %v / %q, want 120 / hugging_face_id:120B",
+			got.EstimatedParamsB, got.SizeEvidence)
+	}
+}
+
 func TestCountByState(t *testing.T) {
 	p := New()
 	p.Upsert(mk("a", 1, true, StateAvailable))

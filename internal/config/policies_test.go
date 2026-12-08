@@ -206,5 +206,3 @@ func TestPolicyNameMayMatchASourceID(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 }
-
-func boolPtr(v bool) *bool { return &v }

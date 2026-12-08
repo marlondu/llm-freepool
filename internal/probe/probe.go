@@ -85,6 +85,14 @@ type Prober struct {
 	Timeout time.Duration
 	// DailyL2Limit caps quota-spending probes per source per UTC day.
 	DailyL2Limit int
+	// L2Limit resolves the per-source cap, overriding DailyL2Limit when set.
+	// Sources differ in what a probe costs: ModelScope spends its daily grant
+	// on every probe, while OpenRouter usually decides at L1 for free.
+	L2Limit func(sourceID string) int
+	// ReserveFree is how many of a relay's account-level free requests to leave
+	// for serving traffic. Probing stops spending once the reported remaining
+	// drops to this number (relays that report a counter, e.g. OpenRouter).
+	ReserveFree int
 	// TrustL1 lets a healthy endpoint report mark a model available without
 	// spending a chat request (default true; see docs/tech-spike.md).
 	TrustL1 bool
@@ -179,6 +187,40 @@ func (p *Prober) timeout() time.Duration {
 	return 20 * time.Second
 }
 
+// l2Limit returns the daily quota cap for one source.
+func (p *Prober) l2Limit(sourceID string) int {
+	if p.L2Limit != nil {
+		return p.L2Limit(sourceID)
+	}
+	return p.DailyL2Limit
+}
+
+// freeRemaining asks a relay for its account-level free-request counter
+// (OpenRouter GET /key). It costs no inference quota. ok is false when the relay
+// has no such counter, in which case only the local budget applies.
+func (p *Prober) freeRemaining(ctx context.Context, sourceID string) (remaining int, ok bool) {
+	src, found := p.Registry.Get(sourceID)
+	if !found {
+		return 0, false
+	}
+	provider := catalog.ProviderFor(catalog.KindForType(src.Type), catalog.Options{
+		BaseURL: src.BaseURL,
+		APIKey:  src.PrimaryKey(),
+		HTTP:    p.HTTPClient,
+	})
+	inspector, isInspector := provider.(catalog.KeyInspector)
+	if !isInspector {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.timeout())
+	defer cancel()
+	info, err := inspector.GetKey(ctx)
+	if err != nil || info.FreeDaily.Limit <= 0 {
+		return 0, false
+	}
+	return info.FreeDaily.Remaining, true
+}
+
 // Run probes every entry the pool says is due, subject to the budget.
 func (p *Prober) Run(ctx context.Context, opts Options) Report {
 	started := p.clock()
@@ -196,6 +238,27 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 		Limit:    opts.Max,
 	})
 	report.Considered = len(queue)
+
+	// Account-level free-request guard. The relay's counter includes serving
+	// traffic, which the local per-source budget cannot see; when it drops to the
+	// configured reserve, this run stops spending. It is read once per source and
+	// decremented locally per dispatched entry, which makes it a coarse but safe
+	// ceiling rather than exact accounting.
+	allowance := map[string]int{}
+	allowanceKnown := map[string]bool{}
+	if p.ReserveFree > 0 && p.hasLevel(LevelL2) {
+		for _, entry := range queue {
+			sid := entry.Source.ID
+			if _, seen := allowanceKnown[sid]; seen {
+				continue
+			}
+			remaining, ok := p.freeRemaining(ctx, sid)
+			allowanceKnown[sid] = ok
+			if ok {
+				allowance[sid] = remaining - p.ReserveFree
+			}
+		}
+	}
 
 	// Sources stop for the rest of the run once their key is dead or their
 	// daily quota is gone: continuing would burn requests for nothing.
@@ -228,7 +291,7 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 		// budget skip only if the ladder actually reaches L2.
 		l2Allowed, reserved := true, false
 		if p.hasLevel(LevelL2) {
-			allowed, _ := p.Budget.Consume(entry.Source.ID, p.DailyL2Limit, started)
+			allowed, _ := p.Budget.Consume(entry.Source.ID, p.l2Limit(entry.Source.ID), started)
 			if allowed {
 				reserved = true
 			} else {
@@ -240,6 +303,14 @@ func (p *Prober) Run(ctx context.Context, opts Options) Report {
 					mu.Unlock()
 					continue
 				}
+			}
+		}
+		// The account-level free counter is a second, independent ceiling.
+		if l2Allowed && allowanceKnown[entry.Source.ID] {
+			if allowance[entry.Source.ID] <= 0 {
+				l2Allowed = false
+			} else {
+				allowance[entry.Source.ID]--
 			}
 		}
 

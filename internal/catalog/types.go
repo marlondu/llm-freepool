@@ -12,11 +12,20 @@ type Model struct {
 	ID                  string       `json:"id"`
 	CanonicalSlug       string       `json:"canonical_slug"`
 	Name                string       `json:"name"`
+	Description         string       `json:"description"`
 	Created             int64        `json:"created"`
 	ContextLength       int          `json:"context_length"`
 	Pricing             Pricing      `json:"pricing"`
 	Architecture        Architecture `json:"architecture"`
 	SupportedParameters []string     `json:"supported_parameters"`
+
+	// HuggingFaceID is the upstream repository id for open-weight models
+	// (OpenRouter sends "hugging_face_id"). It is the most reliable place to
+	// find a parameter count: "...-120B-A12B-BF16" says 120B total / 12B active.
+	HuggingFaceID string `json:"hugging_face_id"`
+	// IsOpenWeight marks models whose weights are published. It is only a hint
+	// (a closed model can still have a size in its name), never a filter.
+	IsOpenWeight bool `json:"is_open_weight"`
 }
 
 // Pricing holds per-token prices as decimal strings, exactly as OpenRouter
@@ -64,6 +73,21 @@ func (m Model) SupportsJSON() bool {
 // SupportsVision reports whether the model accepts image input.
 func (m Model) SupportsVision() bool {
 	return has(m.Architecture.InputModalities, "image")
+}
+
+// SupportsTextOutput reports whether the model can produce text.
+//
+// Relays mix non-chat entries into the catalog (music/audio/image generators).
+// Those carry zero prices too, so they pass the free rules and then occupy probe
+// budget forever. A model that does not advertise text output is not a chat
+// model and must not enter the pool. An empty modality list is treated as
+// unknown rather than as "not text", because thin catalogs (ModelScope) omit it.
+func (m Model) SupportsTextOutput() bool {
+	outs := m.Architecture.OutputModalities
+	if len(outs) == 0 {
+		return true
+	}
+	return has(outs, "text")
 }
 
 func has(xs []string, want string) bool {

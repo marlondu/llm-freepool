@@ -87,6 +87,48 @@ func TestClassify(t *testing.T) {
 			wantFree: false,
 			wantRule: RuleDenylist,
 		},
+		{
+			name:     "size gate drops a known small model",
+			model:    Model{ID: "vendor/small:free", Name: "Small 7B"},
+			policy:   FreePolicy{MinParamsB: 120},
+			wantFree: false,
+			wantRule: RuleSizeBelow,
+		},
+		{
+			name:     "size gate drops an unknown model by default",
+			model:    Model{ID: "vendor/mystery:free", Name: "Mystery"},
+			policy:   FreePolicy{MinParamsB: 120},
+			wantFree: false,
+			wantRule: RuleSizeUnknown,
+		},
+		{
+			name:     "size gate keeps an unknown model when asked",
+			model:    Model{ID: "vendor/mystery:free", Name: "Mystery"},
+			policy:   FreePolicy{MinParamsB: 120, UnknownParamsKeep: true},
+			wantFree: true,
+			wantRule: RuleFreeSuffix,
+		},
+		{
+			name:     "size gate keeps a large model",
+			model:    Model{ID: "vendor/big:free", Name: "Big 550B"},
+			policy:   FreePolicy{MinParamsB: 120},
+			wantFree: true,
+			wantRule: RuleFreeSuffix,
+		},
+		{
+			name:     "anonymous models bypass the size gate",
+			model:    Model{ID: "stealth/mystery", Pricing: Pricing{Prompt: "0", Completion: "0"}},
+			policy:   FreePolicy{MinParamsB: 120, AnonymousPatterns: []string{"stealth/", "~", "openrouter/", "early-access/"}},
+			wantFree: true,
+			wantRule: RuleZeroPricing,
+		},
+		{
+			name:     "allowlist bypasses the size gate",
+			model:    Model{ID: "vendor/kept", Name: "Tiny 1B", Pricing: Pricing{Prompt: "1", Completion: "1"}},
+			policy:   FreePolicy{MinParamsB: 120, Allowlist: []string{"vendor/kept"}},
+			wantFree: true,
+			wantRule: RuleAllowlist,
+		},
 	}
 
 	for _, tc := range tests {

@@ -110,6 +110,7 @@ const columns = computed(() => {
   { key: 'state',     label: '状态', html: true },
   { key: 'evidence',  label: '免费依据' },
   { key: 'ctx',       label: 'ctx',     align: 'right' },
+  { key: 'params',    label: '参数',    align: 'right' },
   { key: 'calls',     label: '调用',   align: 'right' },
   { key: 'okRate',    label: '成功率', align: 'right' },
   { key: 'p50',       label: 'p50',    align: 'right' },
@@ -123,6 +124,15 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ))
+}
+
+// formatParams renders an estimated parameter count: integers stay whole
+// ("120"), fractions keep one decimal ("1.7"). The unit ("B") is added by the
+// caller so the column header and the cell cannot drift apart.
+function formatParams(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '?'
+  return Number.isInteger(n) ? String(n) : n.toFixed(1)
 }
 
 function stateBadge(m) {
@@ -146,6 +156,11 @@ const rows = computed(() => {
     state: stateBadge(m),
     evidence: esc(m.free_evidence || '—'),
     ctx: m.context_length || '—',
+    // 参数量是估算值（hugging_face_id / 名称 / 描述），未知时留空——空和"很小"
+    // 是两件事，界面上不能看起来一样。
+    params: m.estimated_params_b
+      ? `<span title="${esc(m.size_evidence || '')}">${esc(formatParams(m.estimated_params_b))}B</span>`
+      : '—',
     calls: m.calls || 0,
     okRate: m.calls ? `${Math.round((100 * m.success) / m.calls)}%` : '—',
     p50: m.p50_ms ? `${m.p50_ms}ms` : '—',

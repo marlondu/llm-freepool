@@ -124,6 +124,26 @@ type Source struct {
 	Weight float64 `json:"weight"`
 
 	FreeRules FreeRules `json:"free_rules"`
+
+	// Probe overrides the deployment-wide probe budget for this source. It
+	// exists because sources differ in what a probe costs: an OpenRouter free
+	// probe can be free (L1) while every ModelScope probe spends the source's
+	// small daily grant.
+	Probe SourceProbe `json:"probe"`
+}
+
+// SourceProbe holds per-source probe overrides.
+type SourceProbe struct {
+	// DailyL2Limit overrides probe.daily_l2_limit_per_source when non-nil.
+	DailyL2Limit *int `json:"daily_l2_limit"`
+}
+
+// EffectiveL2Limit returns the per-source cap, falling back to the global one.
+func (s Source) EffectiveL2Limit(global int) int {
+	if s.Probe.DailyL2Limit != nil {
+		return *s.Probe.DailyL2Limit
+	}
+	return global
 }
 
 // IsEnabled reports the effective enabled flag.
@@ -163,7 +183,37 @@ type FreeRules struct {
 	// Non-chat entries (embeddings, image editors) must never enter the pool:
 	// they would occupy probe budget and fail every probe.
 	ExcludeIDPatterns []string `json:"exclude_id_patterns"`
+
+	// MinParamsB drops otherwise-free models whose estimated total parameter
+	// count is below this many billions. Zero disables the gate. The estimate
+	// comes from hugging_face_id, then id/name, then description (FR-2.4).
+	MinParamsB float64 `json:"min_params_b"`
+
+	// UnknownParamsKeep keeps models whose size cannot be estimated. The default
+	// (false) drops them, which is the strict reading of "only large models".
+	UnknownParamsKeep bool `json:"unknown_params_keep"`
+
+	// AnonymousIDPatterns are id substrings whose models bypass the size gate.
+	// Stealth and router-alias models hide their size on purpose but are often
+	// worth keeping.
+	AnonymousIDPatterns []string `json:"anonymous_id_patterns"`
+
+	// PruneMissing removes pool entries that discovery no longer qualifies:
+	// models that vanished from the catalog, turned paid, or fell below the size
+	// threshold. Entries the operator locked, pinned or added by hand are never
+	// pruned. Defaults to true.
+	PruneMissing *bool `json:"prune_missing"`
 }
+
+// DefaultAnonymousPatterns are the id markers that bypass the size gate unless
+// the operator replaces them.
+func DefaultAnonymousPatterns() []string {
+	return []string{"stealth/", "~", "openrouter/", "early-access/"}
+}
+
+// PruneMissingEnabled reports whether discovery may prune unqualified entries
+// (default true).
+func (f FreeRules) PruneMissingEnabled() bool { return f.PruneMissing == nil || *f.PruneMissing }
 
 // Probe configures availability probing (FR-3).
 type Probe struct {
@@ -181,6 +231,24 @@ type Probe struct {
 	Levels []string `json:"levels"`
 	// Interval is how often the probe job runs.
 	IntervalSeconds int `json:"interval_seconds"`
+
+	// ReserveFreeRequests is how many of the account's daily free-model requests
+	// to leave for real serving traffic. Probing stops spending once the
+	// remaining free allowance drops to this number. It only applies to relays
+	// that report a free-model counter (OpenRouter GET /key).
+	//
+	// Probe requests also share the per-source RPM limiter with serving traffic
+	// (sources[].rpm_limit), so raising the daily budget does not burst past the
+	// relay's per-minute cap.
+	ReserveFreeRequests *int `json:"reserve_free_requests"`
+}
+
+// ReserveFree returns the effective serving reserve (default 100).
+func (p Probe) ReserveFree() int {
+	if p.ReserveFreeRequests == nil {
+		return 100
+	}
+	return *p.ReserveFreeRequests
 }
 
 // IsEnabled reports the effective enabled flag (default true).
@@ -464,13 +532,14 @@ func Default() Config {
 		StateDir:      "state",
 		Server:        Server{Bind: "127.0.0.1", Port: 8787},
 		Probe: Probe{
-			Enabled:         &enabled,
-			DailyL2Limit:    intPtr(10),
-			Concurrency:     3,
-			TimeoutMS:       20000,
-			TrustL1:         &enabled,
-			Levels:          []string{"L0", "L1", "L2"},
-			IntervalSeconds: 600,
+			Enabled:             &enabled,
+			DailyL2Limit:        intPtr(10),
+			Concurrency:         3,
+			TimeoutMS:           20000,
+			TrustL1:             &enabled,
+			Levels:              []string{"L0", "L1", "L2"},
+			IntervalSeconds:     600,
+			ReserveFreeRequests: intPtr(100),
 		},
 		Policy: Policy{OnlyFree: &enabled, RequireProbePass: &enabled, MaxAttempts: 2},
 		Schedule: Schedule{
@@ -578,6 +647,21 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Probe.IntervalSeconds == 0 {
 		c.Probe.IntervalSeconds = def.Probe.IntervalSeconds
+	}
+	if c.Probe.ReserveFreeRequests == nil {
+		c.Probe.ReserveFreeRequests = def.Probe.ReserveFreeRequests
+	}
+
+	// Per-source free-rule defaults. They are filled here rather than baked into
+	// Default().Sources so a source added at runtime gets them too.
+	for i := range c.Sources {
+		fr := &c.Sources[i].FreeRules
+		if fr.AnonymousIDPatterns == nil {
+			fr.AnonymousIDPatterns = DefaultAnonymousPatterns()
+		}
+		if fr.PruneMissing == nil {
+			fr.PruneMissing = boolPtr(true)
+		}
 	}
 
 	if c.Policy.OnlyFree == nil {
@@ -702,6 +786,9 @@ func (c *Config) Validate() error {
 				problems = append(problems, where+": count_tokens requires the anthropic protocol")
 			}
 		}
+		if s.FreeRules.MinParamsB < 0 {
+			problems = append(problems, where+": free_rules.min_params_b cannot be negative")
+		}
 	}
 
 	for _, l := range c.Probe.Levels {
@@ -730,6 +817,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Probe.Concurrency < 0 {
 		problems = append(problems, "probe.concurrency cannot be negative")
+	}
+	if c.Probe.ReserveFree() < 0 {
+		problems = append(problems, "probe.reserve_free_requests cannot be negative")
 	}
 	if c.Security.EventMaxBytes < 0 {
 		// Rotation is what keeps one append-only file from growing without
@@ -875,6 +965,8 @@ func (c *Config) ApplyEnvOverrides() {
 
 func intPtr(v int) *int { return &v }
 
+func boolPtr(v bool) *bool { return &v }
+
 // KeyName returns the credential name for this source in the secret store.
 //
 // The pre-D23 env-var spelling is folded in so an existing config keeps
@@ -930,9 +1022,13 @@ func durationOrDefault(seconds int, def time.Duration) time.Duration {
 }
 
 // Sample returns the example configuration written by `freepool init`.
+//
+// It runs applyDefaults so the generated file spells out the per-source free
+// rule defaults (anonymous patterns, pruning) instead of leaving them absent.
 func Sample() Config {
 	cfg := Default()
 	cfg.SchemaVersion = SchemaVersion
+	cfg.applyDefaults()
 	return cfg
 }
 

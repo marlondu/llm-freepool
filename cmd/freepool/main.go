@@ -557,7 +557,12 @@ func sourceSelfCheck(ctx context.Context, provider catalog.Provider) (sourceChec
 }
 
 // discoverSource refreshes the pool from one source's catalog (FR-2.1/FR-2.5).
-func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, secrets *secretstore.Store, p *pool.Pool, state pool.State) (inserted, updated, free int, err error) {
+//
+// It also prunes: an entry this source no longer qualifies (the model vanished,
+// turned paid, or fell below the size gate) is removed, unless the operator
+// locked, pinned or added it by hand. Discovery is the only writer that knows
+// the whole catalog, so this is the only place the reconciliation can happen.
+func discoverSource(ctx context.Context, log logger, cfg config.Config, s config.Source, secrets *secretstore.Store, p *pool.Pool, state pool.State) (inserted, updated, free, pruned int, err error) {
 	provider := catalog.ProviderFor(catalog.KindForType(s.Type), catalogOptions(s, secrets, nil))
 	policy := catalog.FreePolicy{
 		Allowlist:          s.FreeRules.Allowlist,
@@ -565,14 +570,19 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 		EnableNameRule:     s.FreeRules.EnableNameRule,
 		DenyNonZeroRequest: s.FreeRules.DenyPaidRequest,
 		AssumeAllFree:      s.FreeRules.AssumeAllFree,
+		MinParamsB:         s.FreeRules.MinParamsB,
+		UnknownParamsKeep:  s.FreeRules.UnknownParamsKeep,
+		AnonymousPatterns:  s.FreeRules.AnonymousIDPatterns,
 	}
 
 	models, err := provider.ListModels(ctx)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("source %s: %w", s.ID, err)
+		return 0, 0, 0, 0, fmt.Errorf("source %s: %w", s.ID, err)
 	}
 	freeModels, evidence := catalog.FilterFree(models, policy)
+	qualify := make(map[string]bool, len(freeModels))
 	for _, m := range freeModels {
+		est := catalog.EstimateParams(m)
 		e := pool.Entry{
 			ID:            pool.EntryID(s.ID, m.ID),
 			Source:        pool.Source{ID: s.ID, Name: s.Name, BaseURL: s.BaseURL, Disabled: !s.IsEnabled()},
@@ -588,13 +598,44 @@ func discoverSource(ctx context.Context, log logger, cfg config.Config, s config
 			JSON:          m.SupportsJSON(),
 			State:         state,
 		}
+		if est.Known {
+			e.EstimatedParamsB = est.Billions
+			e.SizeEvidence = fmt.Sprintf("%s:%.4gB", est.Source, est.Billions)
+		}
+		qualify[e.ID] = true
 		if p.Upsert(e) {
 			inserted++
 		} else {
 			updated++
 		}
 	}
-	return inserted, updated, len(freeModels), nil
+
+	if s.FreeRules.PruneMissingEnabled() {
+		pruned = pruneUnqualified(p, s.ID, qualify)
+	}
+	return inserted, updated, len(freeModels), pruned, nil
+}
+
+// pruneUnqualified removes this source's discovery-managed entries that the
+// latest catalog run no longer qualifies (model gone, turned paid, or below the
+// size threshold). Operator intent wins: locked, pinned and hand-added entries
+// are never removed.
+func pruneUnqualified(p *pool.Pool, sourceID string, qualify map[string]bool) int {
+	removed := 0
+	for _, e := range p.All() {
+		if e.Source.ID != sourceID || qualify[e.ID] {
+			continue
+		}
+		// Hand-added entries carry no discovery rule (the console and the
+		// -models seed both write "manual").
+		if e.Manual.Locked || e.Manual.Pinned || e.FreeEvidence == "" || e.FreeEvidence == "manual" {
+			continue
+		}
+		if p.Delete(e.ID) {
+			removed++
+		}
+	}
+	return removed
 }
 
 // openSecrets opens the encrypted credential store, seeding it from the
@@ -672,6 +713,7 @@ func cmdDiscover(args []string) error {
 		Free     int    `json:"free"`
 		Inserted int    `json:"inserted"`
 		Updated  int    `json:"updated"`
+		Pruned   int    `json:"pruned"`
 		Error    string `json:"error,omitempty"`
 	}
 	results := make([]result, 0, len(cfg.Sources))
@@ -685,13 +727,13 @@ func cmdDiscover(args []string) error {
 			log.Info("source disabled; skipping", "source", s.ID)
 			continue
 		}
-		inserted, updated, free, err := discoverSource(ctx, log, cfg, s, secrets, p, state)
-		r := result{Source: s.ID, Free: free, Inserted: inserted, Updated: updated}
+		inserted, updated, free, pruned, err := discoverSource(ctx, log, cfg, s, secrets, p, state)
+		r := result{Source: s.ID, Free: free, Inserted: inserted, Updated: updated, Pruned: pruned}
 		if err != nil {
 			r.Error = err.Error()
 			log.Warn("discovery failed", "source", s.ID, "err", err)
 		} else {
-			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated)
+			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated, "pruned", pruned)
 		}
 		results = append(results, r)
 	}
@@ -711,10 +753,27 @@ func cmdDiscover(args []string) error {
 			fmt.Printf("  %-16s ERROR %s\n", r.Source, r.Error)
 			continue
 		}
-		fmt.Printf("  %-16s free=%-4d new=%-4d updated=%-4d\n", r.Source, r.Free, r.Inserted, r.Updated)
+		fmt.Printf("  %-16s free=%-4d new=%-4d updated=%-4d pruned=%-4d\n", r.Source, r.Free, r.Inserted, r.Updated, r.Pruned)
 	}
 	fmt.Printf("states: %s\n", formatCounts(counts))
 	return nil
+}
+
+// sourceL2Limit builds the per-source probe budget resolver for a config
+// snapshot. It is rebuilt on every config change, so a source added or edited at
+// runtime gets its override without a restart.
+func sourceL2Limit(cfg config.Config) func(string) int {
+	global := cfg.Probe.Limit()
+	limits := make(map[string]int, len(cfg.Sources))
+	for _, s := range cfg.Sources {
+		limits[s.ID] = s.EffectiveL2Limit(global)
+	}
+	return func(sourceID string) int {
+		if v, ok := limits[sourceID]; ok {
+			return v
+		}
+		return global
+	}
 }
 
 // discoveredState decides what state freshly discovered models get. When
@@ -1247,8 +1306,13 @@ func cmdCheckKey(args []string) error {
 			continue
 		}
 		if res.hasKey {
-			fmt.Printf("%-16s label=%s free_tier=%v remaining=%.4f limit=%.4f\n",
+			fmt.Printf("%-16s label=%s free_tier=%v remaining=%.4f limit=%.4f",
 				s.ID, res.key.Label, res.key.IsFreeTier, res.key.LimitRemaining, res.key.Limit)
+			if res.key.FreeDaily.Limit > 0 {
+				fmt.Printf(" free_daily=%d/%d remaining=%d",
+					res.key.FreeDaily.Used, res.key.FreeDaily.Limit, res.key.FreeDaily.Remaining)
+			}
+			fmt.Println()
 			continue
 		}
 		fmt.Printf("%-16s type=%-18s catalog=%d usable=%d credential_verified=%v (%s)\n",
@@ -1365,6 +1429,8 @@ func cmdServe(args []string) error {
 		Concurrency:  cfg.Probe.Concurrency,
 		Timeout:      cfg.ProbeTimeout(),
 		DailyL2Limit: cfg.Probe.Limit(),
+		L2Limit:      sourceL2Limit(cfg),
+		ReserveFree:  cfg.Probe.ReserveFree(),
 		TrustL1:      cfg.Probe.TrustL1Enabled(),
 		Levels:       cfg.Probe.Levels,
 	}
@@ -1582,13 +1648,13 @@ func cmdServe(args []string) error {
 			if !s.IsEnabled() {
 				continue
 			}
-			inserted, updated, free, err := discoverSource(ctx, log, cfg, s, secrets, p, discoveredState(cfg))
+			inserted, updated, free, pruned, err := discoverSource(ctx, log, cfg, s, secrets, p, discoveredState(cfg))
 			if err != nil {
 				log.Warn("discovery failed", "source", s.ID, "err", err)
 				continue
 			}
 			total += free
-			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated)
+			log.Info("discovery complete", "source", s.ID, "free_models", free, "inserted", inserted, "updated", updated, "pruned", pruned)
 		}
 		if total == 0 {
 			return errors.New("no free models discovered from any enabled source")

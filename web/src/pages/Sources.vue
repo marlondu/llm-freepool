@@ -97,8 +97,14 @@ async function onOps(e) {
     btn.disabled = true
     try {
       const res = await api('/sources/test', { method: 'POST', body: { id } })
-      if (res.ok) toast(`${id}：凭据有效（剩余 ${res.limit_remaining ?? '?'}）`)
-      else toastError(`${id}：${res.error || '测试失败'}`)
+      if (!res.ok) {
+        toastError(`${id}：${res.error || '测试失败'}`)
+      } else if (res.free_daily_limit) {
+        // 免费请求上限才是探测真正的刹车（OpenRouter 账号级，50 或 1000）。
+        toast(`${id}：凭据有效（免费请求 ${res.free_daily_used}/${res.free_daily_limit}，剩 ${res.free_daily_remaining}）`)
+      } else {
+        toast(`${id}：凭据有效（剩余 ${res.limit_remaining ?? '?'}）`)
+      }
     } catch (err) {
       toastError(err.message)
     } finally {

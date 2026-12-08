@@ -79,6 +79,8 @@ func (o *adminOps) ApplyConfig() error {
 
 	// Probing parameters that the prober reads per run.
 	o.prober.DailyL2Limit = cfg.Probe.Limit()
+	o.prober.L2Limit = sourceL2Limit(cfg)
+	o.prober.ReserveFree = cfg.Probe.ReserveFree()
 	o.prober.TrustL1 = cfg.Probe.TrustL1Enabled()
 	o.prober.Levels = cfg.Probe.Levels
 	o.prober.Concurrency = cfg.Probe.Concurrency
@@ -102,7 +104,7 @@ func (o *adminOps) Discover(ctx context.Context, sourceID string) (admin.Discove
 		if !src.IsEnabled() {
 			continue
 		}
-		inserted, updated, free, err := discoverSource(ctx, o.log, cfg, src, o.secrets, o.pool, state)
+		inserted, updated, free, pruned, err := discoverSource(ctx, o.log, cfg, src, o.secrets, o.pool, state)
 		if err != nil {
 			return result, err
 		}
@@ -110,6 +112,7 @@ func (o *adminOps) Discover(ctx context.Context, sourceID string) (admin.Discove
 		result.Free += free
 		result.Inserted += inserted
 		result.Updated += updated
+		result.Pruned += pruned
 	}
 	if result.Source == "" && sourceID != "" {
 		return result, fmt.Errorf("unknown or disabled source %q", sourceID)
@@ -159,6 +162,9 @@ func (o *adminOps) TestSource(ctx context.Context, sourceID string) (admin.Sourc
 			result.FreeTier = &res.key.IsFreeTier
 			result.LimitRemaining = res.key.LimitRemaining
 			result.Limit = res.key.Limit
+			result.FreeDailyUsed = res.key.FreeDaily.Used
+			result.FreeDailyLimit = res.key.FreeDaily.Limit
+			result.FreeDailyRemaining = res.key.FreeDaily.Remaining
 			result.CredentialVerified = true
 			result.Detail = "quota endpoint answered"
 			return result, nil

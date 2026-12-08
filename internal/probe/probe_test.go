@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,10 @@ type relay struct {
 	chatBody     string
 	endpointsFor map[string]bool // model id -> has a healthy endpoint report
 	noEndpoints  bool            // return 404 for the endpoints route
+
+	// freeDailyLimit > 0 makes GET /key report an account-level free counter.
+	freeDailyLimit     int
+	freeDailyRemaining int
 }
 
 func newRelay(t *testing.T, r *relay) *relay {
@@ -65,10 +70,20 @@ func newRelay(t *testing.T, r *relay) *relay {
 		}
 		_, _ = io.WriteString(w, `{"data":{"id":"`+id+`","endpoints":[{"name":"e","status":0,"uptime_last_30m":0.97}]}}`)
 	})
+	if r.freeDailyLimit > 0 {
+		mux.HandleFunc("GET /key", func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":{"free_model_daily_requests":{"used":`+
+				itoa(r.freeDailyLimit-r.freeDailyRemaining)+`,"limit":`+itoa(r.freeDailyLimit)+
+				`,"remaining":`+itoa(r.freeDailyRemaining)+`}}}`)
+		})
+	}
 	r.srv = httptest.NewServer(mux)
 	t.Cleanup(r.srv.Close)
 	return r
 }
+
+func itoa(v int) string { return strconv.Itoa(v) }
 
 func newProber(t *testing.T, r *relay, entries ...pool.Entry) (*Prober, *pool.Pool, *Budget) {
 	t.Helper()
@@ -332,6 +347,39 @@ func TestProbeOneEntrySpendsOnlyItsBudget(t *testing.T) {
 	other, _ := p.Get(pool.EntryID("src", "other"))
 	if wanted.State != pool.StateAvailable || other.State != pool.StateCandidate {
 		t.Fatalf("states = %q / %q, want available / candidate", wanted.State, other.State)
+	}
+}
+
+// TestAccountFreeReserveStopsPaidProbes covers the second ceiling: the local
+// budget may still have room, but the relay reports that the account's free
+// allowance is down to the reserve kept for serving traffic. L2 must not run.
+func TestAccountFreeReserveStopsPaidProbes(t *testing.T) {
+	r := newRelay(t, &relay{noEndpoints: true, freeDailyLimit: 1000, freeDailyRemaining: 5})
+	pr, _, _ := newProber(t, r, cand("a"), cand("b"))
+	pr.ReserveFree = 5
+
+	report := pr.Run(context.Background(), Options{})
+	if report.Probed != 0 {
+		t.Fatalf("probed = %d, want 0 (reserve reached)", report.Probed)
+	}
+	if r.chatHits.Load() != 0 {
+		t.Fatalf("chat hits = %d, want 0", r.chatHits.Load())
+	}
+	if report.SkippedBudget != 2 {
+		t.Fatalf("skipped_budget = %d, want 2", report.SkippedBudget)
+	}
+}
+
+// TestAccountFreeAllowsL2WhenRoomRemains is the other half: with room above the
+// reserve the paid probe runs.
+func TestAccountFreeAllowsL2WhenRoomRemains(t *testing.T) {
+	r := newRelay(t, &relay{noEndpoints: true, freeDailyLimit: 1000, freeDailyRemaining: 500})
+	pr, _, _ := newProber(t, r, cand("a"))
+	pr.ReserveFree = 100
+
+	report := pr.Run(context.Background(), Options{})
+	if report.Probed != 1 || r.chatHits.Load() != 1 {
+		t.Fatalf("report = %+v chat hits = %d, want one L2 probe", report, r.chatHits.Load())
 	}
 }
 

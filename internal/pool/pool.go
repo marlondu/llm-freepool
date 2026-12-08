@@ -161,6 +161,12 @@ type Entry struct {
 	Vision        bool   `json:"vision,omitempty"`
 	JSON          bool   `json:"json,omitempty"`
 
+	// EstimatedParamsB is the model's estimated total parameter count in
+	// billions, and SizeEvidence says where that estimate came from. They are
+	// recorded so the console can show why a model survived the size gate.
+	EstimatedParamsB float64 `json:"estimated_params_b,omitempty"`
+	SizeEvidence     string  `json:"size_evidence,omitempty"`
+
 	State       State  `json:"state"`
 	StateReason string `json:"state_reason,omitempty"`
 
@@ -314,6 +320,8 @@ func (p *Pool) upsertLocked(e Entry, now time.Time) bool {
 	existing.Tools = e.Tools
 	existing.Vision = e.Vision
 	existing.JSON = e.JSON
+	existing.EstimatedParamsB = e.EstimatedParamsB
+	existing.SizeEvidence = e.SizeEvidence
 	existing.Source = e.Source
 	existing.UpdatedAt = now
 	return false

@@ -3,7 +3,7 @@
 本文记录 llm-freepool 的核心机制：免费模型判定、探测与预算、状态机、协议兼容与翻译、
 路由打分、熔断。需求编号（FR-x.y）对应 [`requirements.md`](requirements.md)。
 
-## 免费模型判定（R1–R6）
+## 免费模型判定（R1–R7）
 
 按序求值，白/黑名单优先级最高，每条判定都记录 `free_evidence`：
 
@@ -15,9 +15,22 @@
 | R3 | 每请求价 `pricing.request` 为 0（配合 `deny_nonzero_request_price`） |
 | R4 | 名称含 "free"（默认**关闭**，避免误纳付费模型） |
 | R6 | `assume_all_free`（目录无价格字段的源，如 ModelScope） |
+| R7 | 尺寸门：`min_params_b`（默认 0 = 关闭）过滤已知小模型 |
 
 价格字段为空或无法解析时**不视为免费**；`-1`（动态定价）同样不算，避免池被静默放大。
-实测 OpenRouter：447 个模型里 25 个免费（R1 命中 22、R2 命中 3）。
+
+**R7 尺寸门**（可选，避免免费目录被大量小模型占满探测预算）：
+- 参数量估算顺序：`hugging_face_id`（如 `...-120B-A12B-BF16`）→ `id`/`name`（`35B`、
+  `8x7B`）→ `description`（“120B total”）。active 参数（`A12B`）和量化标签（`BF16`）
+  不计入。
+- `min_params_b > 0` 时：已知参数 < 阈值 → 丢弃；未知 → 由 `unknown_params_keep`
+  决定（默认丢弃，宽松可设为保留）。
+- `anonymous_id_patterns`（默认 `stealth/`、`~`、`openrouter/`、`early-access/`）命中即
+  绕过尺寸门；`allowlist` 同样绕过。
+- discovery 会**对账**：本源已消失、转收费或低于阈值的条目会被删除；`manual.locked`、
+  置顶、手工添加（`free_evidence` 为空）的条目豁免（`prune_missing`，默认 true）。
+
+非 chat 条目（输出模态不含 `text`，如音乐生成）在适配器层过滤，不进入池。
 
 ## 探测与预算（关键约束）
 
@@ -30,8 +43,13 @@
 | **L1** | 查询中转站的端点统计（如 `/models/{author}/{slug}/endpoints`），有健康证据即通过 | **否** |
 | **L2** | 发一次最小对话请求（`max_tokens=1`，"ping"） | 是，每次 1 次额度 |
 
-- `daily_l2_limit_per_source` 限制每源每日 L2 次数；**默认 10**（可按账号档位调整，
-  设为负数表示不限）。预算耗尽时该轮探测自动跳过并报告 `skipped_budget`。
+- `daily_l2_limit_per_source` 限制每源每日 L2 次数；默认 10，示例配置按“已充值
+  $10（1000 请求/日）”把 OpenRouter 设为 200、ModelScope 设为 10（`sources[].probe.daily_l2_limit`
+  可逐源覆盖；负数表示不限）。预算耗尽时该轮探测自动跳过并报告 `skipped_budget`。
+- `reserve_free_requests`（默认 100）为真实服务保留的账号级免费请求数。对报告
+  `free_model_daily_requests` 的源（OpenRouter `GET /key`），探测前读取剩余额度，
+  降到 reserve 即只跑免费的 L0/L1，不再消耗额度。
+- 探测与真实服务共享 `sources[].rpm_limit` 限速，提升日额度不会突破中转站的每分钟上限。
 - `trust_l1: true`（默认）允许 L1 证据直接判定可用；设为 false 则一律走 L2。
 - 探测优先级（FR-3.2）：从未验证的候选 → 失败且到期的 → 例行复检。
 - 单源出现 401/403 或配额耗尽时，该源在**本轮**停止探测，避免继续浪费请求。

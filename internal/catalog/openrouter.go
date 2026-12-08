@@ -83,7 +83,17 @@ type KeyInfo struct {
 	Limit          float64 `json:"limit"`
 	LimitRemaining float64 `json:"limit_remaining"`
 	IsFreeTier     bool    `json:"is_free_tier"`
-	RateLimit      struct {
+	// UsageDaily is the credits spent today (paid inference only).
+	UsageDaily float64 `json:"usage_daily"`
+	// FreeDaily is the account-level `:free` request counter for the current UTC
+	// day. It is the authoritative cap probing must respect: our own per-source
+	// counter cannot see serving traffic, and the account cap is shared.
+	FreeDaily struct {
+		Used      int `json:"used"`
+		Limit     int `json:"limit"`
+		Remaining int `json:"remaining"`
+	} `json:"free_model_daily_requests"`
+	RateLimit struct {
 		Requests int    `json:"requests"`
 		Interval string `json:"interval"`
 	} `json:"rate_limit"`

@@ -171,7 +171,7 @@ func (p *listProvider) ListModels(ctx context.Context) ([]Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	return filterModels(models, p.exclude), nil
+	return filterNonChat(filterModels(models, p.exclude)), nil
 }
 
 func (p *listProvider) ListEndpoints(ctx context.Context, modelID string) (Endpoints, error) {
@@ -194,7 +194,7 @@ func (p *listProvider) SelfCheck(ctx context.Context) (SourceCheck, error) {
 	if err != nil {
 		return SourceCheck{}, err
 	}
-	usable := filterModels(models, p.exclude)
+	usable := filterNonChat(filterModels(models, p.exclude))
 	return SourceCheck{
 		OK:                 true,
 		CatalogModels:      len(models),
@@ -202,4 +202,18 @@ func (p *listProvider) SelfCheck(ctx context.Context) (SourceCheck, error) {
 		CredentialVerified: false,
 		Detail:             "catalog reachable; credential not verified by this check",
 	}, nil
+}
+
+// filterNonChat drops entries that cannot produce text, such as music or image
+// generators. They carry zero prices on OpenRouter and would otherwise pass the
+// free rules and burn probe budget failing every chat probe. An empty modality
+// list means "unknown" and is kept: thin catalogs omit it entirely.
+func filterNonChat(models []Model) []Model {
+	out := make([]Model, 0, len(models))
+	for _, m := range models {
+		if m.SupportsTextOutput() {
+			out = append(out, m)
+		}
+	}
+	return out
 }

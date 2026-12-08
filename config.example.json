@@ -19,7 +19,7 @@
       ],
       "count_tokens": false,
       "enabled": true,
-      "rpm_limit": 0,
+      "rpm_limit": 20,
       "weight": 0,
       "free_rules": {
         "allowlist": null,
@@ -27,7 +27,19 @@
         "enable_name_rule": false,
         "deny_nonzero_request_price": false,
         "assume_all_free": false,
-        "exclude_id_patterns": null
+        "exclude_id_patterns": null,
+        "min_params_b": 120,
+        "unknown_params_keep": true,
+        "anonymous_id_patterns": [
+          "stealth/",
+          "~",
+          "openrouter/",
+          "early-access/"
+        ],
+        "prune_missing": true
+      },
+      "probe": {
+        "daily_l2_limit": 200
       }
     },
     {
@@ -53,7 +65,19 @@
           "-Image",
           "Embedding",
           "rerank"
-        ]
+        ],
+        "min_params_b": 120,
+        "unknown_params_keep": true,
+        "anonymous_id_patterns": [
+          "stealth/",
+          "~",
+          "openrouter/",
+          "early-access/"
+        ],
+        "prune_missing": true
+      },
+      "probe": {
+        "daily_l2_limit": 10
       }
     }
   ],
@@ -68,7 +92,8 @@
       "L1",
       "L2"
     ],
-    "interval_seconds": 600
+    "interval_seconds": 600,
+    "reserve_free_requests": 100
   },
   "policy": {
     "only_free": true,

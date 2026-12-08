@@ -48,6 +48,9 @@ type DiscoverResult struct {
 	Free     int    `json:"free"`
 	Inserted int    `json:"inserted"`
 	Updated  int    `json:"updated"`
+	// Pruned counts entries discovery removed because the catalog no longer
+	// qualifies them (gone, turned paid, or below the size threshold).
+	Pruned int `json:"pruned"`
 }
 
 // SourceTest reports a source's health.
@@ -61,6 +64,12 @@ type SourceTest struct {
 	FreeTier       *bool   `json:"free_tier,omitempty"`
 	LimitRemaining float64 `json:"limit_remaining,omitempty"`
 	Limit          float64 `json:"limit,omitempty"`
+	// FreeDailyUsed/Limit/Remaining report the account-level `:free` request
+	// counter when the relay publishes one (OpenRouter). They are the real cap
+	// probing must respect, unlike the gateway's own per-source counter.
+	FreeDailyUsed      int `json:"free_daily_used,omitempty"`
+	FreeDailyLimit     int `json:"free_daily_limit,omitempty"`
+	FreeDailyRemaining int `json:"free_daily_remaining,omitempty"`
 	// CatalogModels and UsableModels are filled for relays checked through their
 	// catalog instead of a quota endpoint.
 	CatalogModels int `json:"catalog_models,omitempty"`
